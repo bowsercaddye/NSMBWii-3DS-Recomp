@@ -39,6 +39,59 @@ void gfx_draw_indexed(const GXVertex *v, uint32_t n, const uint32_t *i, uint32_t
 
 #include "gx_vertex.c"
 
+/* The lighting routine exactly as it was before it was split into a shared
+ * per-light factor and a combined colour+alpha pass. transform() must still
+ * produce what this produces, whichever path it takes. */
+static void light_channel_ref(const ChanComp *c, const float *vcol, const float *pos, const float *nrm, int alpha, float *out)
+{
+    const float *mat = c->mat ? c->mat : vcol;
+    if (!c->lit) {
+        if (alpha) out[3] = mat[3];
+        else memcpy(out, mat, 3 * sizeof(float));
+        return;
+    }
+    const float *amb = c->amb ? c->amb : vcol;
+    float acc[4] = {amb[0], amb[1], amb[2], amb[3]};
+    for (int j = 0; j < c->n; j++) {
+        const PLight *l = &s_light[c->idx[j]];
+        float ldir[3], attn = 1.0f;
+        if (c->attnfn == 1) {                      /* specular */
+            ldir[0] = l->spec[0]; ldir[1] = l->spec[1]; ldir[2] = l->spec[2];
+            float nd = nrm[0] * ldir[0] + nrm[1] * ldir[1] + nrm[2] * ldir[2];
+            float h = nd >= 0 ? nrm[0] * l->dir[0] + nrm[1] * l->dir[1] + nrm[2] * l->dir[2] : 0;
+            if (h < 0) h = 0;
+            float ca = l->a[0] + l->a[1] * h + l->a[2] * h * h;
+            float da = l->k[0] + l->k[1] * h + l->k[2] * h * h;
+            attn = (ca < 0 ? 0 : ca) / (da != 0 ? da : 1);
+        } else if (c->attnfn == 3) {               /* spotlight with distance attenuation */
+            ldir[0] = l->pos[0] - pos[0]; ldir[1] = l->pos[1] - pos[1]; ldir[2] = l->pos[2] - pos[2];
+            float d2 = ldir[0] * ldir[0] + ldir[1] * ldir[1] + ldir[2] * ldir[2], d = sqrtf(d2);
+            if (d > 0) { float r = 1.0f / d; ldir[0] *= r; ldir[1] *= r; ldir[2] *= r; }
+            float cs = ldir[0] * l->dir[0] + ldir[1] * l->dir[1] + ldir[2] * l->dir[2];
+            if (cs < 0) cs = 0;
+            float ca = l->a[0] + l->a[1] * cs + l->a[2] * cs * cs;
+            float da = l->k[0] + l->k[1] * d + l->k[2] * d2;
+            attn = (ca < 0 ? 0 : ca) / (da != 0 ? da : 1);
+        } else {                                   /* none / directional */
+            ldir[0] = l->pos[0] - pos[0]; ldir[1] = l->pos[1] - pos[1]; ldir[2] = l->pos[2] - pos[2];
+            normalize3(ldir);
+        }
+        float k = attn;
+        if (c->diffuse) {
+            float nd = nrm[0] * ldir[0] + nrm[1] * ldir[1] + nrm[2] * ldir[2];
+            if (c->diffuse == 2 && nd < 0) nd = 0;
+            k *= nd;
+        }
+        acc[0] += k * l->col[0];
+        acc[1] += k * l->col[1];
+        acc[2] += k * l->col[2];
+        acc[3] += k * l->col[3];
+    }
+    if (alpha) out[3] = mat[3] * clamp01(acc[3]);
+    else for (int i = 0; i < 3; i++) out[i] = mat[i] * clamp01(acc[i]);
+}
+
+
 /* ---- randomized GX state ---- */
 static uint32_t rs = 123456789;
 static uint32_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5; return rs; }
@@ -63,7 +116,11 @@ static void randomize_state(void)
         g_gx.xf_regs[XF_AMBIENT0 + i] = rnd();
         g_gx.xf_regs[XF_MATERIAL0 + i] = rnd();
         g_gx.xf_regs[XF_COLOR0_CNTRL + i] = rnd() & 0x7FFF;
-        g_gx.xf_regs[XF_ALPHA0_CNTRL + i] = rnd() & 0x7FFF;
+        /* half the time give the alpha component the same lights and functions
+         * as the colour component, which is how the game usually sets a channel
+         * up and is the case transform() takes in one pass */
+        g_gx.xf_regs[XF_ALPHA0_CNTRL + i] = (rnd() & 1) ? g_gx.xf_regs[XF_COLOR0_CNTRL + i]
+                                                        : (rnd() & 0x7FFF);
     }
     for (int i = 0; i < 8; i++) {
         /* texgen: keep the type field in range, any source row */
@@ -82,7 +139,8 @@ int main(void)
     for (int i = 0; i < 65536; i++)
         g_memmap[i] = mem;
 
-    long checked = 0, skipped_outputs = 0, proved_skipped = 0, expansions = 0, lit_checked = 0;
+    long checked = 0, skipped_outputs = 0, proved_skipped = 0, expansions = 0,
+         lit_checked = 0, combined_path = 0;
     for (int iter = 0; iter < 200000; iter++) {
         randomize_state();
         g_gx_state_gen++;
@@ -146,8 +204,8 @@ int main(void)
             }
             float ref[4];
             memset(ref, 0, sizeof ref);
-            light_channel(&s_comp[ch][0], raw.col[ch], view, nrm, 0, ref);
-            light_channel(&s_comp[ch][1], raw.col[ch], view, nrm, 1, ref);
+            light_channel_ref(&s_comp[ch][0], raw.col[ch], view, nrm, 0, ref);
+            light_channel_ref(&s_comp[ch][1], raw.col[ch], view, nrm, 1, ref);
             if (memcmp(ref, masked.color[ch], sizeof ref)) {
                 printf("iter %d: channel %d disagrees with light_channel: "
                        "%g %g %g %g vs %g %g %g %g\n", iter, ch,
@@ -156,6 +214,8 @@ int main(void)
                 return 1;
             }
             lit_checked++;
+            if (s_comp_alike[ch] && s_comp[ch][0].lit)
+                combined_path++;
         }
         for (int ch = 0; ch < 2; ch++) {
             if (!((g_need_chan >> ch) & 1)) { skipped_outputs++; continue; }
@@ -193,8 +253,13 @@ int main(void)
     printf("OK: %ld needed outputs bit-identical, %ld skipped, of which %ld\n"
            "    provably would have been computed before (the mask is active);\n"
            "    %ld outputs pulled back in by the dependency expansion;\n"
-           "    %ld channel colours agree with light_channel\n",
-           checked, skipped_outputs, proved_skipped, expansions, lit_checked);
+           "    %ld channel colours agree with the original light_channel,\n"
+           "    %ld of them computed by the combined colour+alpha pass\n",
+           checked, skipped_outputs, proved_skipped, expansions, lit_checked, combined_path);
+    if (combined_path < 1000) {
+        printf("FAIL: the combined lighting pass was barely exercised\n");
+        return 1;
+    }
     if (proved_skipped < 1000) {
         printf("FAIL: the mask barely skipped anything; the test is not exercising it\n");
         return 1;

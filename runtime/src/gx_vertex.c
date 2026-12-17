@@ -386,6 +386,8 @@ typedef struct {
 
 static PLight s_light[8];
 static ChanComp s_comp[2][2];   /* channel, rgb/alpha */
+static int s_comp_alike[2];     /* the channel's two components light the same way */
+static int comp_alike(const ChanComp *a, const ChanComp *b);
 
 static void prep_lights(void)
 {
@@ -408,6 +410,8 @@ static void prep_lights(void)
                     c->idx[c->n++] = (uint8_t)i;
             used |= mask;
         }
+    for (int ch = 0; ch < 2; ch++)
+        s_comp_alike[ch] = comp_alike(&s_comp[ch][0], &s_comp[ch][1]);
     for (int i = 0; i < 8; i++) {
         if (!(used & (1u << i)))
             continue;
@@ -425,6 +429,42 @@ static void prep_lights(void)
     }
 }
 
+/* The per-light factor: attenuation and the diffuse term, which is all that
+ * depends on the light and the vertex. Shared by the two routines below so the
+ * attenuation cases live in one place. */
+static float light_factor(const ChanComp *c, const PLight *l, const float *pos, const float *nrm)
+{
+    float ldir[3], attn = 1.0f;
+    if (c->attnfn == 1) {                      /* specular */
+        ldir[0] = l->spec[0]; ldir[1] = l->spec[1]; ldir[2] = l->spec[2];
+        float nd = nrm[0] * ldir[0] + nrm[1] * ldir[1] + nrm[2] * ldir[2];
+        float h = nd >= 0 ? nrm[0] * l->dir[0] + nrm[1] * l->dir[1] + nrm[2] * l->dir[2] : 0;
+        if (h < 0) h = 0;
+        float ca = l->a[0] + l->a[1] * h + l->a[2] * h * h;
+        float da = l->k[0] + l->k[1] * h + l->k[2] * h * h;
+        attn = (ca < 0 ? 0 : ca) / (da != 0 ? da : 1);
+    } else if (c->attnfn == 3) {               /* spotlight with distance attenuation */
+        ldir[0] = l->pos[0] - pos[0]; ldir[1] = l->pos[1] - pos[1]; ldir[2] = l->pos[2] - pos[2];
+        float d2 = ldir[0] * ldir[0] + ldir[1] * ldir[1] + ldir[2] * ldir[2], d = sqrtf(d2);
+        if (d > 0) { float r = 1.0f / d; ldir[0] *= r; ldir[1] *= r; ldir[2] *= r; }
+        float cs = ldir[0] * l->dir[0] + ldir[1] * l->dir[1] + ldir[2] * l->dir[2];
+        if (cs < 0) cs = 0;
+        float ca = l->a[0] + l->a[1] * cs + l->a[2] * cs * cs;
+        float da = l->k[0] + l->k[1] * d + l->k[2] * d2;
+        attn = (ca < 0 ? 0 : ca) / (da != 0 ? da : 1);
+    } else {                                   /* none / directional */
+        ldir[0] = l->pos[0] - pos[0]; ldir[1] = l->pos[1] - pos[1]; ldir[2] = l->pos[2] - pos[2];
+        normalize3(ldir);
+    }
+    float k = attn;
+    if (c->diffuse) {
+        float nd = nrm[0] * ldir[0] + nrm[1] * ldir[1] + nrm[2] * ldir[2];
+        if (c->diffuse == 2 && nd < 0) nd = 0;
+        k *= nd;
+    }
+    return k;
+}
+
 /* lighting for one channel component set (rgb or alpha) */
 static void light_channel(const ChanComp *c, const float *vcol, const float *pos, const float *nrm, int alpha, float *out)
 {
@@ -438,34 +478,7 @@ static void light_channel(const ChanComp *c, const float *vcol, const float *pos
     float acc[4] = {amb[0], amb[1], amb[2], amb[3]};
     for (int j = 0; j < c->n; j++) {
         const PLight *l = &s_light[c->idx[j]];
-        float ldir[3], attn = 1.0f;
-        if (c->attnfn == 1) {                      /* specular */
-            ldir[0] = l->spec[0]; ldir[1] = l->spec[1]; ldir[2] = l->spec[2];
-            float nd = nrm[0] * ldir[0] + nrm[1] * ldir[1] + nrm[2] * ldir[2];
-            float h = nd >= 0 ? nrm[0] * l->dir[0] + nrm[1] * l->dir[1] + nrm[2] * l->dir[2] : 0;
-            if (h < 0) h = 0;
-            float ca = l->a[0] + l->a[1] * h + l->a[2] * h * h;
-            float da = l->k[0] + l->k[1] * h + l->k[2] * h * h;
-            attn = (ca < 0 ? 0 : ca) / (da != 0 ? da : 1);
-        } else if (c->attnfn == 3) {               /* spotlight with distance attenuation */
-            ldir[0] = l->pos[0] - pos[0]; ldir[1] = l->pos[1] - pos[1]; ldir[2] = l->pos[2] - pos[2];
-            float d2 = ldir[0] * ldir[0] + ldir[1] * ldir[1] + ldir[2] * ldir[2], d = sqrtf(d2);
-            if (d > 0) { float r = 1.0f / d; ldir[0] *= r; ldir[1] *= r; ldir[2] *= r; }
-            float cs = ldir[0] * l->dir[0] + ldir[1] * l->dir[1] + ldir[2] * l->dir[2];
-            if (cs < 0) cs = 0;
-            float ca = l->a[0] + l->a[1] * cs + l->a[2] * cs * cs;
-            float da = l->k[0] + l->k[1] * d + l->k[2] * d2;
-            attn = (ca < 0 ? 0 : ca) / (da != 0 ? da : 1);
-        } else {                                   /* none / directional */
-            ldir[0] = l->pos[0] - pos[0]; ldir[1] = l->pos[1] - pos[1]; ldir[2] = l->pos[2] - pos[2];
-            normalize3(ldir);
-        }
-        float k = attn;
-        if (c->diffuse) {
-            float nd = nrm[0] * ldir[0] + nrm[1] * ldir[1] + nrm[2] * ldir[2];
-            if (c->diffuse == 2 && nd < 0) nd = 0;
-            k *= nd;
-        }
+        float k = light_factor(c, l, pos, nrm);
         acc[0] += k * l->col[0];
         acc[1] += k * l->col[1];
         acc[2] += k * l->col[2];
@@ -473,6 +486,45 @@ static void light_channel(const ChanComp *c, const float *vcol, const float *pos
     }
     if (alpha) out[3] = mat[3] * clamp01(acc[3]);
     else for (int i = 0; i < 3; i++) out[i] = mat[i] * clamp01(acc[i]);
+}
+
+/* Both components of a channel in one pass over its lights. The colour and
+ * alpha components of a channel are usually given the same lights and the same
+ * diffuse and attenuation functions, and then the per-light factor is the same
+ * for both: computing it once halves the lighting work, which is the largest
+ * per-vertex cost there is (one light already doubles the cost of a vertex).
+ * Only the material and ambient colours still differ between the two. */
+static void light_channel_both(const ChanComp *rgb, const ChanComp *alpha, const float *vcol,
+                               const float *pos, const float *nrm, float *out)
+{
+    const float *mrgb = rgb->mat ? rgb->mat : vcol;
+    const float *malpha = alpha->mat ? alpha->mat : vcol;
+    const float *argb = rgb->amb ? rgb->amb : vcol;
+    const float *aalpha = alpha->amb ? alpha->amb : vcol;
+    float acc[4] = {argb[0], argb[1], argb[2], aalpha[3]};
+    for (int j = 0; j < rgb->n; j++) {
+        const PLight *l = &s_light[rgb->idx[j]];
+        float k = light_factor(rgb, l, pos, nrm);
+        acc[0] += k * l->col[0];
+        acc[1] += k * l->col[1];
+        acc[2] += k * l->col[2];
+        acc[3] += k * l->col[3];
+    }
+    out[0] = mrgb[0] * clamp01(acc[0]);
+    out[1] = mrgb[1] * clamp01(acc[1]);
+    out[2] = mrgb[2] * clamp01(acc[2]);
+    out[3] = malpha[3] * clamp01(acc[3]);
+}
+
+/* do the two components of a channel light identically? */
+static int comp_alike(const ChanComp *a, const ChanComp *b)
+{
+    if (a->lit != b->lit || a->n != b->n || a->diffuse != b->diffuse || a->attnfn != b->attnfn)
+        return 0;
+    for (int i = 0; i < a->n; i++)
+        if (a->idx[i] != b->idx[i])
+            return 0;
+    return 1;
 }
 
 /* regular texgen: a texture matrix times a position, normal, color or
@@ -527,8 +579,12 @@ void gx_light_color(const GXRawVertex *in, int ch, float out[4])
         mul33n(in->pnmtx, in->nrm[0], n);
         normalize3(n);
     }
-    light_channel(&s_comp[ch][0], in->col[ch], view, n, 0, out);
-    light_channel(&s_comp[ch][1], in->col[ch], view, n, 1, out);
+    if (s_comp_alike[ch])
+        light_channel_both(&s_comp[ch][0], &s_comp[ch][1], in->col[ch], view, n, out);
+    else {
+        light_channel(&s_comp[ch][0], in->col[ch], view, n, 0, out);
+        light_channel(&s_comp[ch][1], in->col[ch], view, n, 1, out);
+    }
 }
 
 int g_gx_debug_vertex;
@@ -621,8 +677,12 @@ static void transform(const RawVertex *in, GXVertex *out)
             o[3] = ca[3];
             continue;
         }
-        light_channel(rgb, in->col[ch], view, n, 0, o);
-        light_channel(alpha, in->col[ch], view, n, 1, o);
+        if (s_comp_alike[ch])
+            light_channel_both(rgb, alpha, in->col[ch], view, n, o);
+        else {
+            light_channel(rgb, in->col[ch], view, n, 0, o);
+            light_channel(alpha, in->col[ch], view, n, 1, o);
+        }
     }
 
     /* texture coordinate generation */
