@@ -21,6 +21,22 @@ static inline uint32_t ppc_clz(uint32_t v) { return v ? __builtin_clz(v) : 32; }
 #define RT_INLINE static inline __attribute__((always_inline))
 #endif
 
+/* Recompiled functions take the guest context as a restrict pointer. Guest
+ * memory is a separate allocation reached through g_memmap, never the host
+ * context struct, so no guest store can touch *c -- but a store through a
+ * uint8_t * may alias anything as far as the compiler knows, which forced it
+ * to write back and reload c->r[] around every one of the ~468,000 guest
+ * loads and stores. With the promise stated it keeps guest registers in host
+ * registers instead. Functions that call a returns_twice helper
+ * (OSSaveContext) are emitted without it. -DRT_NO_RESTRICT turns it off. */
+#if defined(RT_NO_RESTRICT)
+#define RT_RESTRICT
+#elif defined(_MSC_VER)
+#define RT_RESTRICT __restrict
+#else
+#define RT_RESTRICT __restrict__
+#endif
+
 typedef union { double d; uint64_t u; } fpr_t;
 typedef struct { uint8_t lt, gt, eq, so; } crf_t;
 

@@ -56,6 +56,7 @@ class FunctionLifter:
         self.overrides = overrides
         self.returns_twice = returns_twice
         self.out = []
+        self.has_setjmp = False
         self.hw_func = (SDK_RANGE[0] <= fn.start < SDK_RANGE[1] or
                         any(i.opcd == 15 and ((i.simm << 16) & 0xFE000000) == 0xCC000000
                             for i in fn.insns))
@@ -92,6 +93,7 @@ class FunctionLifter:
         if target in self.returns_twice:
             # OSSaveContext: the setjmp must live in this (caller's) frame so a
             # later OSLoadContext can resume here with r3 = 1.
+            self.has_setjmp = True
             self.emit("if (setjmp(*rt_save_context(c))) {}")
         elif target in self.starts:
             self.emit(f"f_{target:08X}(c);")
@@ -138,12 +140,19 @@ class FunctionLifter:
         return " && ".join(parts) if parts else None
 
     # --------------------------------------------------------------- lifting
+    def header(self):
+        # A function whose frame holds a setjmp keeps the plain pointer: the
+        # context must be re-read after a longjmp resumes it, and that is one
+        # place where promising no aliasing could let the compiler keep a stale
+        # guest register in a host one.
+        q = "PPCContext *c" if self.has_setjmp else "PPCContext *RT_RESTRICT c"
+        return f"void f_{self.fn.start:08X}({q}) {{"
+
     def lift(self):
         fn = self.fn
-        name = f"f_{fn.start:08X}"
-        hdr = f"void {name}(PPCContext *c) {{"
         if fn.start in self.overrides:
-            return [hdr, f"\tRT_TRACE({h32(fn.start)});", f"\t{self.overrides[fn.start]}(c);", "}", ""]
+            return [self.header(), f"\tRT_TRACE({h32(fn.start)});",
+                    f"\t{self.overrides[fn.start]}(c);", "}", ""]
         self.emit(f"RT_TRACE({h32(fn.start)});")
         # trim trailing padding after the last block-ending instruction
         insns = fn.insns
@@ -162,7 +171,7 @@ class FunctionLifter:
                 self.emit(f"f_{fn.end:08X}(c);")
             else:
                 self.emit(f"ppc_fell_off(c, {h32(fn.end)});")
-        return [hdr] + self.out + ["}", ""]
+        return [self.header()] + self.out + ["}", ""]
 
     def insn(self, i):
         op = i.opcd
