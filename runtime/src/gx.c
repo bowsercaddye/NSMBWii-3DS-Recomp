@@ -34,10 +34,16 @@ uint32_t g_gx_state_gen, g_gx_xfmem_gen;
 static void cp_write(uint8_t reg, uint32_t v)
 {
     g_gx_vtx_dirty = 1;
-    if (reg == 0x30 || reg == 0x40)
-        g_gx_state_gen++;
-    if (reg == 0x30) g_gx.cp_matidx_a = v;
-    else if (reg == 0x40) g_gx.cp_matidx_b = v;
+    if (reg == 0x30) {
+        if (g_gx.cp_matidx_a != v)
+            g_gx_state_gen++;
+        g_gx.cp_matidx_a = v;
+    }
+    else if (reg == 0x40) {
+        if (g_gx.cp_matidx_b != v)
+            g_gx_state_gen++;
+        g_gx.cp_matidx_b = v;
+    }
     else if (reg == 0x50) g_gx.cp_vcd_lo = v;
     else if (reg == 0x60) g_gx.cp_vcd_hi = v;
     else if (reg >= 0x70 && reg < 0xA0) g_gx.cp_vat[(reg - 0x70) >> 4][reg & 7] = v;
@@ -45,14 +51,22 @@ static void cp_write(uint8_t reg, uint32_t v)
     else if (reg >= 0xB0 && reg < 0xC0) g_gx.cp_array_stride[reg & 15] = v & 0xFF;
 }
 
+/* The generation counters say "the state a draw is built from may have
+ * changed". A write that stores the value already there changes nothing, and
+ * the game makes plenty of them: bumping anyway sends every following
+ * primitive through the full signature comparison in the backend. */
 static void xf_write(uint32_t addr, uint32_t v)
 {
     if (addr < 0x1000) {
+        if (g_gx.xf_mem[addr] == v)
+            return;
         g_gx.xf_mem[addr] = v;
         g_gx.xf_memf[addr] = gx_xf_float(v);
         g_gx_xfmem_gen++;
     }
     else if (addr < 0x1058) {
+        if (g_gx.xf_regs[addr - 0x1000] == v)
+            return;
         g_gx.xf_regs[addr - 0x1000] = v;
         g_gx_vtx_dirty = 1;
         g_gx_state_gen++;
@@ -117,9 +131,12 @@ static void bp_write(uint32_t reg, uint32_t v)
         s_bp_mask = v & 0xFFFFFF;
         return;
     }
-    g_gx.bp[reg] = (g_gx.bp[reg] & ~s_bp_mask) | (v & s_bp_mask);
+    uint32_t prev = g_gx.bp[reg];
+    g_gx.bp[reg] = (prev & ~s_bp_mask) | (v & s_bp_mask);
     s_bp_mask = 0xFFFFFF;
-    if (reg < 0x45 || reg > 0x53)            /* tokens and EFB copy setup are not draw state */
+    /* tokens and EFB copy setup are not draw state; neither is a rewrite of
+     * the value already there (the side effects below still run) */
+    if ((reg < 0x45 || reg > 0x53) && g_gx.bp[reg] != prev)
         g_gx_state_gen++;
     v = g_gx.bp[reg];
     switch (reg) {

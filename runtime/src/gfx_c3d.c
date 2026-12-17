@@ -1263,14 +1263,16 @@ typedef struct {
 
 static Batch s_batch;
 static uint32_t s_sig[SIG_MAX];
-static int s_nsig;
+static int s_nsig_regs, s_nsig;      /* registers only, and with the post matrices */
 static uint32_t s_sig_gen = ~0u, s_sig_xgen = ~0u;   /* counters s_sig was taken at */
 static int s_fallback = 3;      /* reason of the last CPU fallback */
 
-static int state_sig(uint32_t *k, int texmtx_direct)
+/* Register state a draw's GPU setup is derived from: BP (minus the token and
+ * EFB copy registers), the XF registers and the CP matrix indices. */
+static int state_sig_regs(uint32_t *k)
 {
     int n = 0;
-    k[n++] = (uint32_t)texmtx_direct;
+    k[n++] = 0;
     memcpy(&k[n], g_gx.bp, sizeof g_gx.bp);
     memset(&k[n + 0x45], 0, (0x53 - 0x45 + 1) * 4);    /* tokens, EFB copy setup */
     k[n + 0xFE] = 0;                                    /* BP write mask */
@@ -1279,14 +1281,21 @@ static int state_sig(uint32_t *k, int texmtx_direct)
     n += (int)(sizeof g_gx.xf_regs / 4);
     k[n++] = g_gx.cp_matidx_a;
     k[n++] = g_gx.cp_matidx_b;
+    return n;
+}
+
+/* The GPU transform reads the post matrices of its texgens as uniforms, so a
+ * change to one ends the batch. */
+static int state_sig_post(uint32_t *k)
+{
+    if (!(g_gx.xf_regs[XF_DUALTEX] & 1))
+        return 0;
     uint32_t ngen = g_gx.xf_regs[XF_NUM_TEXGENS] & 15;
-    int dual = g_gx.xf_regs[XF_DUALTEX] & 1;
+    int n = 0;
     for (uint32_t g = 0; g < ngen && g < 8; g++) {
-        if (dual) {
-            uint32_t post = BITS(g_gx.xf_regs[XF_POSTMTX0 + g], 0, 6);
-            memcpy(&k[n], &g_gx.xf_memf[0x500 + post * 4], 12 * 4);
-            n += 12;
-        }
+        uint32_t post = BITS(g_gx.xf_regs[XF_POSTMTX0 + g], 0, 6);
+        memcpy(&k[n], &g_gx.xf_memf[0x500 + post * 4], 12 * 4);
+        n += 12;
     }
     return n;
 }
@@ -1295,21 +1304,30 @@ static void current_sig(void)
 {
     if (s_sig_gen == g_gx_state_gen && s_sig_xgen == g_gx_xfmem_gen)
         return;
-    s_nsig = state_sig(s_sig, 0);
+    s_nsig_regs = state_sig_regs(s_sig);
+    s_nsig = s_nsig_regs + state_sig_post(s_sig + s_nsig_regs);
     s_sig_gen = g_gx_state_gen;
     s_sig_xgen = g_gx_xfmem_gen;
 }
 
-/* the open batch has the current state: no register written since it was
- * checked (most primitives), else compare signatures */
+/* The open batch has the current state: nothing it depends on written since it
+ * was checked (most primitives), else compare signatures.
+ *
+ * A CPU transform batch does not depend on XF memory: its matrices are already
+ * baked into the vertices that were written, and nothing in its GPU setup
+ * (TEV program, fragment ops, scissor, textures) is derived from them. XF
+ * memory is where the game writes a matrix per object, so counting it would
+ * send nearly every primitive down the slow path for nothing. */
 static int batch_matches(int tl)
 {
     if (!s_batch.open || s_batch.tl != tl)
         return 0;
-    if (s_batch.sgen == g_gx_state_gen && s_batch.xgen == g_gx_xfmem_gen)
+    if (s_batch.sgen == g_gx_state_gen && (!tl || s_batch.xgen == g_gx_xfmem_gen))
         return 1;
     current_sig();
-    if (s_batch.nsig != s_nsig || memcmp(s_batch.sig, s_sig, (size_t)s_nsig * 4))
+    if (tl && s_batch.nsig != s_nsig)
+        return 0;
+    if (memcmp(s_batch.sig, s_sig, (size_t)(tl ? s_nsig : s_nsig_regs) * 4))
         return 0;
     s_batch.sgen = g_gx_state_gen;
     s_batch.xgen = g_gx_xfmem_gen;
