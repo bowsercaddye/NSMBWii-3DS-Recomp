@@ -165,7 +165,17 @@ int plat_service_thread_start(void (*fn)(void *), void *arg, uint32_t stack_size
 
 uint64_t plat_time_us(void)
 {
-    return svcGetSystemTick() / (SYSCLOCK_ARM11 / 1000000);
+    /* ticks * 1e6 / SYSCLOCK_ARM11, as a multiply and a shift. The ARM11 has
+     * no divider, so dividing a 64-bit tick count called __aeabi_uldivmod on
+     * every time query, and the clock is read often. Splitting the tick count
+     * keeps both products inside 64 bits for any tick value.
+     *
+     * M = round(2^32 * 1e6 / SYSCLOCK_ARM11). This is also more accurate than
+     * dividing by the truncated 268 ticks/us: about 2 ms of drift a day
+     * instead of 36 s. */
+    uint64_t t = svcGetSystemTick();
+    const uint64_t M = 16019311u;
+    return (t >> 32) * M + (((t & 0xFFFFFFFFu) * M) >> 32);
 }
 
 void plat_sleep_us(uint32_t us) { svcSleepThread((s64)us * 1000); }
