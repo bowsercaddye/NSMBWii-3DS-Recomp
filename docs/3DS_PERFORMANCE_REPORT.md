@@ -513,3 +513,94 @@ Ordering rationale:
   (with S4's parallelism) moves it substantially.
 - A steady 60 FPS on a New 3DS is not something this plan can promise.
   30 FPS in most scenes is a realistic target to aim and measure for.
+
+---
+
+## 8. Round of 2026-12-17: the CPU transform path (`cpu_tl`)
+
+Aimed at the mode where `sdmc:/3ds/nsmbw/cpu_tl` exists and every draw takes
+the CPU transform, so the GPU transform of §5 does not apply. **None of this has
+been run on a console or in Azahar yet** — it is verified by a cross-compile for
+ARMv6k, a property test, and a microbenchmark under qemu, which models no cache
+and no SVC cost. Treat the frame-rate consequence as unknown until `log.txt`
+says otherwise.
+
+### 8.1 What changed
+
+| Change | Where | Verified by |
+|---|---|---|
+| The transform computes only the texgens and the colour channel a draw is sampled with (`gfx_cpu_need`), expanding the set for texgens that read another output | `gfx_c3d.c`, `gx_vertex.c` | `tools/test_transform.c` |
+| An unlit channel's colour is taken at the call site instead of through two calls per vertex | `gx_vertex.c` | same test, against the original `light_channel` |
+| A channel's colour and alpha are lit in one pass over its lights when both are configured alike | `gx_vertex.c` | same test, 35,190 combined-pass colours bit-identical |
+| A CPU batch is no longer compared against the XF memory generation; the state signature is split into registers and post matrices | `gfx_c3d.c` | reasoning only — see 8.3 |
+| Generation counters bump only when a register value actually changes | `gx.c` | reasoning only |
+| The guest context is a `restrict` pointer, so guest stores no longer force `c->r[]` to be reloaded | `ppc_context.h`, `recomp/lift.py` | ARM codegen; `setjmp` frames excluded |
+| `plat_time_us` converts ticks with a multiply instead of `__aeabi_uldivmod` | `platform_3ds.c` | ARM codegen |
+| Per-primitive profiling samples 1 primitive in 64, not 1 in 8 | `runtime.h` | — |
+| `[prof]`/`[tl]`/`[mem]` report every 10 s as well as every 120 frames, plus a `[frame]` histogram | `hle_os.c`, `gfx_c3d.c` | — |
+
+### 8.2 Per-vertex cost after the change
+
+ARMv6k under qemu, three texgens set up, one channel sampled **[measured, but
+not on hardware]**:
+
+| Configuration | ns/vertex | vs unlit |
+|---|---|---|
+| unlit, no dual texgen | 333 | 1.00x |
+| unlit, dual texgen | 508 | 1.53x |
+| lit (1 light), no dual texgen | 739 | 2.22x |
+| lit (1 light), dual texgen | 921 | 2.77x |
+| unlit, 2 channels declared, 1 sampled | 329 | 0.99x |
+| unlit, 8 texgens set up, 3 sampled | 344 | 1.03x |
+| `load_vertex` alone (direct float attributes) | 127 | 0.38x |
+
+What this says:
+
+- **Lighting dominates.** One light more than doubles a vertex. It was 851 ns
+  before the combined pass, so that change is worth 13% on lit vertices and
+  more with several lights.
+- **The needed-output mask only pays where there is something to skip.** Eight
+  texgens set up now cost 1.03x three, where before the mask the same draw cost
+  about 2x **[measured]**. On draws that set up three or fewer it saves nothing.
+  How many NSMBW actually sets up is **still unmeasured** — the `[tl]` line and
+  a counter on `s_xp.ngen` would settle it, and it decides whether this change
+  is worth anything in practice.
+- **`load_vertex` is 38% of an unlit vertex**, mostly clearing attribute slots
+  nothing reads. Narrowing it to the slots some texgen references is the
+  obvious next step and was deliberately not taken yet (8.4).
+
+### 8.3 What is not verified
+
+The two changes that could show up as wrong textures or blending rather than a
+crash are reachable at run time, so one build can bisect them. Each is an empty
+file next to `log.txt`:
+
+| File | Effect |
+|---|---|
+| `no_need_mask` | the transform computes all eight texgens and both channels again |
+| `no_sig_split` | a CPU batch is compared against the full signature and the XF memory generation again |
+
+`-DRT_NO_RESTRICT` likewise reverts the lifter change, though that one would
+show as a crash or wrong behaviour, not wrong pixels.
+
+The batch signature split rests on an argument rather than a test: a CPU
+transform batch bakes its matrices into the vertices already written, and
+nothing in its GPU setup — TEV program, fragment ops, scissor, textures — is
+derived from XF memory. If that is wrong somewhere, `no_sig_split` says so
+immediately.
+
+### 8.4 Next, in order
+
+1. **Measure.** `[prof]`, `[frame]` and `[tl]` in `cpu_tl` mode over the four
+   scenes of §6.4, with Azahar at 300% CPU and New 3DS mode on. Everything
+   below is guesswork until then, including whether the renderer or the
+   recompiled game is the limit.
+2. **Confirm correctness** with the two switches above before building on any
+   of it.
+3. **Narrow `load_vertex`** to the attribute slots some texgen references
+   (38% of an unlit vertex, mostly clearing what nothing reads).
+4. **Fuse `transform` and `to_rt`**, which currently write and re-read a
+   144-byte `GXVertex` per vertex.
+5. **Lighting** is the largest remaining per-vertex cost and has no cheap fix
+   left on the CPU; on the GPU transform path P2 moves it to the vertex shader,
+   which `cpu_tl` by definition cannot use.
