@@ -338,9 +338,19 @@ static const uint8_t *load_vertex(const VtxPlan *pl, const uint8_t *p, RawVertex
 
 static void mul34(uint32_t base, const float *in, float *out)   /* 3x4 matrix rows at xf base */
 {
-    for (int r = 0; r < 3; r++)
-        out[r] = xf(base + r * 4) * in[0] + xf(base + r * 4 + 1) * in[1] +
-                 xf(base + r * 4 + 2) * in[2] + xf(base + r * 4 + 3) * in[3];
+    /* one bounds mask and one base address for the whole matrix: the rows are
+     * contiguous, and every caller passes a base well inside XF memory */
+    const float *m = &g_gx.xf_memf[base & 0xFFF];
+    for (int r = 0; r < 3; r++, m += 4)
+        out[r] = m[0] * in[0] + m[1] * in[1] + m[2] * in[2] + m[3] * in[3];
+}
+
+/* eye space normal: the 3x3 normal matrix of a position matrix index */
+static void mul33n(uint32_t pnmtx, const float *in, float *out)
+{
+    const float *m = &g_gx.xf_memf[(0x400 + pnmtx * 3) & 0xFFF];
+    for (int r = 0; r < 3; r++, m += 3)
+        out[r] = m[0] * in[0] + m[1] * in[1] + m[2] * in[2];
 }
 
 static void normalize3(float *v)
@@ -485,11 +495,11 @@ static void texgen_regular(const RawVertex *in, int i, uint32_t info, float *o)
     }
     if (!form)
         src[2] = 1.0f;
-    uint32_t m = in->texmtx[i] * 4;
+    const float *m = &g_gx.xf_memf[(in->texmtx[i] * 4) & 0xFFF];
     float r[3];
-    r[0] = xf(m) * src[0] + xf(m + 1) * src[1] + xf(m + 2) * src[2] + xf(m + 3) * src[3];
-    r[1] = xf(m + 4) * src[0] + xf(m + 5) * src[1] + xf(m + 6) * src[2] + xf(m + 7) * src[3];
-    r[2] = proj ? xf(m + 8) * src[0] + xf(m + 9) * src[1] + xf(m + 10) * src[2] + xf(m + 11) * src[3] : 1.0f;
+    r[0] = m[0] * src[0] + m[1] * src[1] + m[2] * src[2] + m[3] * src[3];
+    r[1] = m[4] * src[0] + m[5] * src[1] + m[6] * src[2] + m[7] * src[3];
+    r[2] = proj ? m[8] * src[0] + m[9] * src[1] + m[10] * src[2] + m[11] * src[3] : 1.0f;
     if (s_xp.dual) {
         uint32_t post = s_xp.post[i];
         if (BITS(post, 8, 1))
@@ -505,7 +515,8 @@ void gx_texgen(const GXRawVertex *in, int i, float out[3])
     texgen_regular(in, i, s_xp.gen[i], out);
 }
 
-void gx_prep_lights(void) { prep_lights(); }
+static void prep_lights_cached(void);
+void gx_prep_lights(void) { prep_lights_cached(); }
 
 /* lit color of channel ch (rgb and alpha), needs gx_prep_lights() */
 void gx_light_color(const GXRawVertex *in, int ch, float out[4])
@@ -513,9 +524,7 @@ void gx_light_color(const GXRawVertex *in, int ch, float out[4])
     float p4[4] = {in->pos[0], in->pos[1], in->pos[2], 1.0f}, view[3], n[3] = {0, 0, 0};
     mul34(in->pnmtx * 4, p4, view);
     if (s_xp.need_normal) {
-        uint32_t nb = 0x400 + in->pnmtx * 3;
-        for (int r = 0; r < 3; r++)
-            n[r] = xf(nb + r * 3) * in->nrm[0][0] + xf(nb + r * 3 + 1) * in->nrm[0][1] + xf(nb + r * 3 + 2) * in->nrm[0][2];
+        mul33n(in->pnmtx, in->nrm[0], n);
         normalize3(n);
     }
     light_channel(&s_comp[ch][0], in->col[ch], view, n, 0, out);
@@ -523,6 +532,49 @@ void gx_light_color(const GXRawVertex *in, int ch, float out[4])
 }
 
 int g_gx_debug_vertex;
+
+/* Outputs the render backend will read of each transformed vertex. GX computes
+ * 8 texgens and 2 color channels; a backend usually samples far fewer, and a
+ * texgen is a matrix multiply per vertex. Backends that read everything leave
+ * these at "all". */
+static uint32_t s_need_tex = 0xFF, s_need_chan = 3;
+
+/* A needed texgen can depend on another output: emboss reads the texgen it is
+ * based on, a color texgen reads a lit color channel. */
+static void set_need(uint32_t tex, uint32_t chan)
+{
+    uint32_t ngen = (uint32_t)s_xp.ngen;
+    tex &= 0xFF;
+    for (int pass = 0; pass < 8; pass++) {
+        uint32_t add = 0;
+        for (uint32_t i = 0; i < ngen; i++) {
+            if (!((tex >> i) & 1))
+                continue;
+            uint32_t type = BITS(s_xp.gen[i], 4, 3);
+            if (type == 1)
+                add |= 1u << BITS(s_xp.gen[i], 12, 3);
+            else if (type == 2 || type == 3)
+                chan |= 1u << (type - 2);
+        }
+        add &= 0xFF;
+        if (!(add & ~tex))
+            break;
+        tex |= add;
+    }
+    s_need_tex = tex;
+    s_need_chan = chan & 3;
+}
+
+/* lights and channel components only change with the transform state */
+static void prep_lights_cached(void)
+{
+    static uint32_t gen = ~0u, xgen = ~0u;
+    if (gen == g_gx_state_gen && xgen == g_gx_xfmem_gen)
+        return;
+    prep_lights();
+    gen = g_gx_state_gen;
+    xgen = g_gx_xfmem_gen;
+}
 
 static void transform(const RawVertex *in, GXVertex *out)
 {
@@ -546,16 +598,14 @@ static void transform(const RawVertex *in, GXVertex *out)
     /* normal (eye space) */
     float n[3] = {0, 0, 0};
     if (s_xp.need_normal) {
-        uint32_t nb = 0x400 + in->pnmtx * 3;
-        for (int r = 0; r < 3; r++)
-            n[r] = xf(nb + r * 3) * in->nrm[0][0] + xf(nb + r * 3 + 1) * in->nrm[0][1] + xf(nb + r * 3 + 2) * in->nrm[0][2];
+        mul33n(in->pnmtx, in->nrm[0], n);
         normalize3(n);
     }
 
     /* color channels */
     for (int ch = 0; ch < 2; ch++) {
         float *o = out->color[ch];
-        if (ch >= s_xp.nchan) {
+        if (ch >= s_xp.nchan || !((s_need_chan >> ch) & 1)) {
             o[0] = o[1] = o[2] = o[3] = 0;
             continue;
         }
@@ -565,12 +615,16 @@ static void transform(const RawVertex *in, GXVertex *out)
 
     /* texture coordinate generation */
     int ngen = s_xp.ngen;
-    for (int i = ngen; i < 8; i++) {
+    for (int i = 0; i < 8; i++) {
+        if (i < ngen && ((s_need_tex >> i) & 1))
+            continue;
         float *o = out->tex[i];
         o[0] = o[1] = 0;
         o[2] = 1;
     }
     for (int i = 0; i < ngen; i++) {
+        if (!((s_need_tex >> i) & 1))
+            continue;
         float *o = out->tex[i];
         uint32_t info = s_xp.gen[i];
         uint32_t type = BITS(info, 4, 3);
@@ -679,7 +733,15 @@ void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
 #endif
     {
         PROF_SBEGIN(tl);
-        prep_lights();
+#ifdef __3DS__
+        {
+            /* only the texgens and the color channel this draw is sampled with */
+            GXCpuNeed need;
+            gfx_cpu_need(&need);
+            set_need(need.tex, need.chan);
+        }
+#endif
+        prep_lights_cached();
         for (uint32_t i = 0; i < count; i++)
             transform(&s_raw[i], &s_verts[i]);
         PROF_SEND(tl, PROF_TL);

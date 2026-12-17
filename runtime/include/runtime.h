@@ -60,12 +60,23 @@ uint64_t plat_time_us(void);
 extern uint64_t g_prof_us[PROF_SLOTS];
 #define PROF_BEGIN(name) uint64_t prof_t0_##name = plat_time_us()
 #define PROF_END(name, slot) (g_prof_us[slot] += plat_time_us() - prof_t0_##name)
-/* per-primitive sections: the clock is an SVC, so time one primitive in 8
- * (g_prof_tick, advanced per primitive) and scale */
+/* Per-primitive sections: the clock is an SVC, several hundred cycles on
+ * hardware and far more under Azahar, so only one primitive in RT_PROF_EVERY
+ * (a power of two) is timed and the result scaled. At thousands of primitives
+ * a frame even that adds up: -DRT_PROF_EVERY=0 drops the timestamps and with
+ * them the T&L / submit split of the [prof] line. */
+#ifndef RT_PROF_EVERY
+#define RT_PROF_EVERY 64
+#endif
 extern uint32_t g_prof_tick;
-#define PROF_SBEGIN(name) uint64_t prof_t0_##name = (g_prof_tick & 7) ? 0 : plat_time_us()
+#if RT_PROF_EVERY
+#define PROF_SBEGIN(name) uint64_t prof_t0_##name = (g_prof_tick & (RT_PROF_EVERY - 1)) ? 0 : plat_time_us()
 #define PROF_SEND(name, slot) \
-    (prof_t0_##name ? (void)(g_prof_us[slot] += (plat_time_us() - prof_t0_##name) * 8) : (void)0)
+    (prof_t0_##name ? (void)(g_prof_us[slot] += (plat_time_us() - prof_t0_##name) * RT_PROF_EVERY) : (void)0)
+#else
+#define PROF_SBEGIN(name) ((void)0)
+#define PROF_SEND(name, slot) ((void)0)
+#endif
 #else
 #define PROF_BEGIN(name) ((void)0)
 #define PROF_END(name, slot) ((void)0)

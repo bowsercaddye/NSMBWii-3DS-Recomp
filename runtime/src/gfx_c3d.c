@@ -1063,6 +1063,47 @@ static void ind_coord(const IndUnit *iu, const float *tc, float *s, float *t)
     *t = (iu->m[1][0] * ic[0] + iu->m[1][1] * ic[1] + iu->m[1][2] * ic[2]) * k * iu->inv_h;
 }
 
+/* Which texgens and which rasterized color channel a primitive will actually
+ * be drawn with, from the TEV stage configuration alone: no texture lookups,
+ * so this is cheap enough to ask per primitive, and the answer only changes
+ * when a BP register does. The CPU transform uses it to skip the texgens and
+ * the color channel nothing samples (gx_vertex.c). The unit and channel rules
+ * mirror setup_textures below, which decides the same thing for the GPU. */
+void gfx_cpu_need(GXCpuNeed *need)
+{
+    static GXCpuNeed s_cache;
+    static uint32_t s_cache_gen = ~0u;
+    if (s_cache_gen != g_gx_state_gen) {
+        uint32_t gen = g_gx.bp[BP_GENMODE];
+        int nstages = (int)BITS(gen, 10, 4) + 1, nind = (int)BITS(gen, 16, 3);
+        int used[8] = {0}, nunits = 0, use_chan[2] = {0, 0};
+        uint32_t tex = 0;
+        for (int s = 0; s < nstages; s++) {
+            uint32_t tref = g_gx.bp[BP_TREF(s)] >> ((s & 1) * 12);
+            uint32_t map = BITS(tref, 0, 3), coord = BITS(tref, 3, 3);
+            uint32_t en = BITS(tref, 6, 1), chan = BITS(tref, 7, 3);
+            if (chan < 2)
+                use_chan[chan] = 1;
+            if (!en || used[map] || nunits >= 3)
+                continue;
+            used[map] = 1;
+            nunits++;
+            tex |= 1u << coord;
+            /* a stage whose coordinate comes from an indirect lookup reads the
+             * indirect texgen as well (setup_indirect) */
+            if (nind) {
+                uint32_t bt = BITS(g_gx.bp[0x10 + s], 0, 2);
+                if ((int)bt < nind)
+                    tex |= 1u << BITS(g_gx.bp[0x27], bt * 6 + 3, 3);
+            }
+        }
+        s_cache.tex = tex & 0xFF;
+        s_cache.chan = 1u << (use_chan[1] && !use_chan[0] ? 1 : 0);
+        s_cache_gen = g_gx_state_gen;
+    }
+    *need = s_cache;
+}
+
 static void setup_textures(DrawSetup *ds, float scale[3][2])
 {
     uint32_t gen = g_gx.bp[BP_GENMODE];
@@ -1147,9 +1188,15 @@ static void to_rt(const GXVertex *v, const DrawSetup *ds, const float scale[3][2
                 ind_coord(&ds->ind[u], v->tex[ds->ind[u].icoord], &s, &tt);
             } else {
                 const float *t = v->tex[ds->unit_coord[u]];
-                float q = t[2] != 0 ? t[2] : 1.0f;
-                s = t[0] / q;
-                tt = t[1] / q;
+                float q = t[2];
+                if (q == 1.0f || q == 0.0f) {   /* texgen without projection */
+                    s = t[0];
+                    tt = t[1];
+                } else {
+                    float r = 1.0f / q;
+                    s = t[0] * r;
+                    tt = t[1] * r;
+                }
             }
             o->tc[u][0] = s * scale[u][0];
             o->tc[u][1] = tt * scale[u][1];
@@ -1549,6 +1596,7 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
         cpu_tl = f != NULL;
         if (f)
             fclose(f);
+        rt_log("gfx: vertex transform on the %s", cpu_tl ? "CPU (cpu_tl)" : "GPU");
     }
     (void)texmtx_direct;          /* texture matrix rows are per vertex */
     if (cpu_tl || !nidx || nverts > 0xFFFF) {
