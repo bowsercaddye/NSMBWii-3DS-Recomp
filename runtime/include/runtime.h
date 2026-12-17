@@ -83,7 +83,7 @@ extern uint32_t g_prof_tick;
 #define PROF_SBEGIN(name) ((void)0)
 #define PROF_SEND(name, slot) ((void)0)
 #endif
-void rt_prof_frame(void);
+uint32_t rt_prof_frame(void);   /* frames in the window just reported, else 0 */
 void rt_crash_report(void (*out)(const char *line));
 /* 3DS hang/crash reports: where the graphics backend is, and frames shown */
 extern volatile uint32_t g_gfx_stage, g_progress;

@@ -277,29 +277,64 @@ uint64_t g_prof_us[PROF_SLOTS];
 uint32_t g_prof_tick;
 #endif
 
-/* called once per presented frame by the 3DS backend */
-void rt_prof_frame(void)
+/* Called once per presented frame by the 3DS backend. Returns the number of
+ * frames in the window it just reported, 0 otherwise, so the backend can log
+ * its own per-frame counters over the same window.
+ *
+ * A window ends after 120 frames or 10 seconds, whichever comes first: at the
+ * frame rates being optimized against, 120 frames can be two minutes. */
+uint32_t rt_prof_frame(void)
 {
 #ifdef __3DS__
-    static uint64_t t0;
+    /* frame time buckets, to tell a steady frame rate from an average of fast
+     * and very slow frames */
+    static const uint32_t k_edge[7] = {17000, 34000, 50000, 67000, 100000, 200000, 500000};
+    static uint32_t s_bucket[8];
+    static uint64_t s_worst;
+    static uint64_t t0, tprev;
     static uint32_t n;
     uint64_t now = plat_time_us();
-    if (!t0)
+    if (!t0) {
         t0 = now;
-    if (++n < 120)
-        return;
-    double total = (double)(now - t0);
-    if (total > 0) {
-        rt_log("[prof] %.1f fps: T&L %.0f%%, draw submit %.0f%% (textures %.0f%%), audio %.0f%%, GPU wait %.0f%%, idle %.0f%%, game+rest %.0f%%",
-               120e6 / total, 100 * g_prof_us[PROF_TL] / total, 100 * g_prof_us[PROF_SUBMIT] / total,
-               100 * g_prof_us[PROF_TEX] / total, 100 * g_prof_us[PROF_AUDIO] / total,
-               100 * g_prof_us[PROF_GPUWAIT] / total, 100 * g_prof_us[PROF_IDLE] / total,
-               100 * (total - g_prof_us[PROF_TL] - g_prof_us[PROF_SUBMIT] - g_prof_us[PROF_AUDIO] -
-                      g_prof_us[PROF_GPUWAIT] - g_prof_us[PROF_IDLE]) / total);
+        tprev = now;
     }
+    uint64_t dt = now - tprev;
+    tprev = now;
+    {
+        int b = 7;
+        for (int i = 0; i < 7; i++)
+            if (dt < k_edge[i]) { b = i; break; }
+        s_bucket[b]++;
+        if (dt > s_worst)
+            s_worst = dt;
+    }
+    n++;
+    double total = (double)(now - t0);
+    if (n < 120 && total < 10e6)
+        return 0;
+    if (total <= 0)
+        return 0;
+    rt_log("[prof] %.1f fps: T&L %.0f%%, draw submit %.0f%% (textures %.0f%%), audio %.0f%%, GPU wait %.0f%%, idle %.0f%%, game+rest %.0f%%",
+           n * 1e6 / total, 100 * g_prof_us[PROF_TL] / total, 100 * g_prof_us[PROF_SUBMIT] / total,
+           100 * g_prof_us[PROF_TEX] / total, 100 * g_prof_us[PROF_AUDIO] / total,
+           100 * g_prof_us[PROF_GPUWAIT] / total, 100 * g_prof_us[PROF_IDLE] / total,
+           100 * (total - g_prof_us[PROF_TL] - g_prof_us[PROF_SUBMIT] - g_prof_us[PROF_AUDIO] -
+                  g_prof_us[PROF_GPUWAIT] - g_prof_us[PROF_IDLE]) / total);
+    rt_log("[frame] %lu frames, worst %lu ms; over 60/30/20/15/10/5/2 fps: "
+           "%lu %lu %lu %lu %lu %lu %lu, slower %lu",
+           (unsigned long)n, (unsigned long)(s_worst / 1000),
+           (unsigned long)s_bucket[0], (unsigned long)s_bucket[1], (unsigned long)s_bucket[2],
+           (unsigned long)s_bucket[3], (unsigned long)s_bucket[4], (unsigned long)s_bucket[5],
+           (unsigned long)s_bucket[6], (unsigned long)s_bucket[7]);
+    uint32_t frames = n;
     memset(g_prof_us, 0, sizeof g_prof_us);
+    memset(s_bucket, 0, sizeof s_bucket);
+    s_worst = 0;
     n = 0;
     t0 = now;
+    return frames;
+#else
+    return 0;
 #endif
 }
 

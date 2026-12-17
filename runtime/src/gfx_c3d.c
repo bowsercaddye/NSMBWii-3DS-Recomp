@@ -1940,16 +1940,19 @@ void gfx_present(void)
     s_frame++;
     g_progress++;
     g_gfx_stage = 0;
-    if (s_frame % 120 == 0) {
+    /* the same window as the [prof] line, so the counters and the frame rate
+     * they explain cover the same frames */
+    uint32_t nf = rt_prof_frame();
+    if (nf) {
         rt_log("[tl] per frame: %lu GPU draws for %lu primitives (%lu GPU transform, %lu of them lit on the CPU; "
                "CPU transform: %lu color/emboss texgen, %lu other, %lu forced), %.2f mid-frame splits",
-               (unsigned long)(s_tl_count[6] / 120),
-               (unsigned long)((s_tl_count[0] + s_tl_count[2] + s_tl_count[3] + s_tl_count[4]) / 120),
-               (unsigned long)(s_tl_count[0] / 120), (unsigned long)(s_tl_count[1] / 120),
-               (unsigned long)(s_tl_count[2] / 120), (unsigned long)(s_tl_count[3] / 120),
-               (unsigned long)(s_tl_count[4] / 120), s_tl_count[5] / 120.0);
-        rt_log("[tl] %lu vertices per frame, %lu with an indirect lookup", (unsigned long)(s_tl_verts[0] / 120),
-               (unsigned long)(s_tl_verts[1] / 120));
+               (unsigned long)(s_tl_count[6] / nf),
+               (unsigned long)((s_tl_count[0] + s_tl_count[2] + s_tl_count[3] + s_tl_count[4]) / nf),
+               (unsigned long)(s_tl_count[0] / nf), (unsigned long)(s_tl_count[1] / nf),
+               (unsigned long)(s_tl_count[2] / nf), (unsigned long)(s_tl_count[3] / nf),
+               (unsigned long)(s_tl_count[4] / nf), s_tl_count[5] / (double)nf);
+        rt_log("[tl] %lu vertices per frame, %lu with an indirect lookup", (unsigned long)(s_tl_verts[0] / nf),
+               (unsigned long)(s_tl_verts[1] / nf));
         memset(s_tl_verts, 0, sizeof s_tl_verts);
         struct mallinfo mi = mallinfo();
         rt_log("[mem] GPU %.1f ms drawing per frame, heap %lu/%lu KiB used, linear free %lu KiB, VRAM free %lu KiB, "
@@ -1959,7 +1962,6 @@ void gfx_present(void)
                (unsigned long)(s_gtex_bytes >> 10));
         memset(s_tl_count, 0, sizeof s_tl_count);
     }
-    rt_prof_frame();
     free_retired(0);
     gx_texture_frame();
 }
