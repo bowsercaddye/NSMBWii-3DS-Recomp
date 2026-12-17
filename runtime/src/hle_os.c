@@ -338,6 +338,17 @@ uint32_t rt_prof_frame(void)
 #endif
 }
 
+int rt_debug_flag(const char *name)
+{
+    char path[128];
+    snprintf(path, sizeof path, "%s%s", plat_data_dir(), name);
+    FILE *f = fopen(path, "rb");
+    if (f)
+        fclose(f);
+    rt_log("[debug] %s: %s", name, f ? "on" : "off");
+    return f != NULL;
+}
+
 /* ------------------------------------------------------- virtual clock */
 
 static uint64_t s_vt_base, s_rt_base, s_idle_us;

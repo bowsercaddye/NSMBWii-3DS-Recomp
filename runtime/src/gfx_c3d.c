@@ -1320,14 +1320,20 @@ static void current_sig(void)
  * send nearly every primitive down the slow path for nothing. */
 static int batch_matches(int tl)
 {
+    static int split = -1;
     if (!s_batch.open || s_batch.tl != tl)
         return 0;
-    if (s_batch.sgen == g_gx_state_gen && (!tl || s_batch.xgen == g_gx_xfmem_gen))
+    if (split < 0)
+        split = !rt_debug_flag("no_sig_split");
+    /* "no_sig_split" puts a CPU batch back on the full signature and the XF
+     * memory generation, to tell a rendering bug from this optimization */
+    int full = tl || !split;
+    if (s_batch.sgen == g_gx_state_gen && (!full || s_batch.xgen == g_gx_xfmem_gen))
         return 1;
     current_sig();
-    if (tl && s_batch.nsig != s_nsig)
+    if (full && s_batch.nsig != s_nsig)
         return 0;
-    if (memcmp(s_batch.sig, s_sig, (size_t)(tl ? s_nsig : s_nsig_regs) * 4))
+    if (memcmp(s_batch.sig, s_sig, (size_t)(full ? s_nsig : s_nsig_regs) * 4))
         return 0;
     s_batch.sgen = g_gx_state_gen;
     s_batch.xgen = g_gx_xfmem_gen;
@@ -1608,12 +1614,9 @@ static int tl_append(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx,
 
 int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uint32_t nidx, int texmtx_direct)
 {
-    static int cpu_tl = -1;       /* debug: sdmc:/3ds/nsmbw/cpu_tl keeps the transform on the CPU */
+    static int cpu_tl = -1;       /* the "cpu_tl" switch keeps the transform on the CPU */
     if (cpu_tl < 0) {
-        FILE *f = fopen("sdmc:/3ds/nsmbw/cpu_tl", "rb");
-        cpu_tl = f != NULL;
-        if (f)
-            fclose(f);
+        cpu_tl = rt_debug_flag("cpu_tl");
         rt_log("gfx: vertex transform on the %s", cpu_tl ? "CPU (cpu_tl)" : "GPU");
     }
     (void)texmtx_direct;          /* texture matrix rows are per vertex */

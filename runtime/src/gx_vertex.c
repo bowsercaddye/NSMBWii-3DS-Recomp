@@ -735,10 +735,19 @@ void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
         PROF_SBEGIN(tl);
 #ifdef __3DS__
         {
-            /* only the texgens and the color channel this draw is sampled with */
-            GXCpuNeed need;
-            gfx_cpu_need(&need);
-            set_need(need.tex, need.chan);
+            /* only the texgens and the color channel this draw is sampled with;
+             * "no_need_mask" computes all of them again, to tell a rendering
+             * bug from this optimization */
+            static int mask = -1;
+            if (mask < 0)
+                mask = !rt_debug_flag("no_need_mask");
+            if (mask) {
+                GXCpuNeed need;
+                gfx_cpu_need(&need);
+                set_need(need.tex, need.chan);
+            } else {
+                set_need(0xFF, 3);
+            }
         }
 #endif
         prep_lights_cached();
