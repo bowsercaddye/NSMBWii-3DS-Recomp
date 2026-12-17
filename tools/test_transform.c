@@ -1,0 +1,177 @@
+/* Property test for the "needed outputs" optimization in gx_vertex.c.
+ *
+ * transform() skips the texgens and the color channel a draw is not sampled
+ * with (gfx_cpu_need reports them). For that to be safe, every output the
+ * backend does read must come out exactly as the full transform produced it.
+ * This drives the real transform() over randomized GX state and vertices,
+ * once with the need mask and once with everything enabled, and compares.
+ *
+ * It includes gx_vertex.c to reach its static functions, so build it as:
+ *
+ *   gcc -O2 -std=gnu11 -D__3DS__ -I runtime/include -I runtime/src \
+ *       tools/test_transform.c -o /tmp/test_transform -lm && /tmp/test_transform
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+#include "runtime.h"
+#include "gx_state.h"
+
+/* ---- stubs for what gx_vertex.c calls under __3DS__ ---- */
+uint64_t plat_time_us(void) { return 0; }
+uint64_t g_prof_us[PROF_SLOTS];
+uint32_t g_prof_tick;
+int rt_debug_flag(const char *n) { (void)n; return 0; }
+void rt_log(const char *f, ...) { (void)f; }
+void rt_fatal(const char *f, ...) { (void)f; exit(2); }
+uint8_t *g_memmap[65536];
+static uint32_t g_need_tex, g_need_chan;
+
+GXState g_gx;
+uint32_t g_gx_state_gen, g_gx_xfmem_gen;
+void gfx_cpu_need(GXCpuNeed *need) { need->tex = g_need_tex; need->chan = g_need_chan; }
+int gfx_draw_raw(const GXRawVertex *v, uint32_t n, const uint32_t *i, uint32_t ni, int t)
+{ (void)v; (void)n; (void)i; (void)ni; (void)t; return 0; }
+void gfx_draw_indexed(const GXVertex *v, uint32_t n, const uint32_t *i, uint32_t ni)
+{ (void)v; (void)n; (void)i; (void)ni; }
+
+#include "gx_vertex.c"
+
+/* ---- randomized GX state ---- */
+static uint32_t rs = 123456789;
+static uint32_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5; return rs; }
+static float rndf(void) { return (float)((int32_t)rnd() % 2000) / 97.0f; }
+
+static void randomize_state(void)
+{
+    for (uint32_t i = 0; i < 0x1000; i++) {
+        float f = rndf();
+        memcpy(&g_gx.xf_mem[i], &f, 4);
+        g_gx.xf_memf[i] = f;
+    }
+    for (int i = 0; i < 6; i++) {
+        float f = rndf();
+        memcpy(&g_gx.xf_regs[XF_PROJECTION + i], &f, 4);
+    }
+    g_gx.xf_regs[XF_PROJECTION + 6] = rnd() & 1;
+    g_gx.xf_regs[XF_NUM_COLORS] = rnd() % 3;
+    g_gx.xf_regs[XF_NUM_TEXGENS] = rnd() % 9;
+    g_gx.xf_regs[XF_DUALTEX] = rnd() & 1;
+    for (int i = 0; i < 2; i++) {
+        g_gx.xf_regs[XF_AMBIENT0 + i] = rnd();
+        g_gx.xf_regs[XF_MATERIAL0 + i] = rnd();
+        g_gx.xf_regs[XF_COLOR0_CNTRL + i] = rnd() & 0x7FFF;
+        g_gx.xf_regs[XF_ALPHA0_CNTRL + i] = rnd() & 0x7FFF;
+    }
+    for (int i = 0; i < 8; i++) {
+        /* texgen: keep the type field in range, any source row */
+        uint32_t type = rnd() % 4, row = rnd() % 13, emboss_src = rnd() % 8;
+        g_gx.xf_regs[XF_TEXGEN0 + i] = (rnd() & 1) << 1 | (rnd() & 1) << 2 |
+                                       type << 4 | row << 7 | emboss_src << 12;
+        g_gx.xf_regs[XF_POSTMTX0 + i] = (rnd() % 64) | (rnd() & 1) << 8;
+    }
+    g_gx.cp_matidx_a = rnd();
+    g_gx.cp_matidx_b = rnd();
+}
+
+int main(void)
+{
+    static uint8_t mem[0x10000];
+    for (int i = 0; i < 65536; i++)
+        g_memmap[i] = mem;
+
+    long checked = 0, skipped_outputs = 0, proved_skipped = 0, expansions = 0;
+    for (int iter = 0; iter < 200000; iter++) {
+        randomize_state();
+        g_gx_state_gen++;
+        g_gx_xfmem_gen++;
+        g_gx_vtx_dirty = 1;
+
+        g_need_tex = rnd() & 0xFF;
+        g_need_chan = 1u << (rnd() & 1);
+
+        /* a vertex with every source populated */
+        RawVertex raw;
+        memset(&raw, 0, sizeof raw);
+        raw.pnmtx = rnd() % 64;
+        for (int k = 0; k < 8; k++)
+            raw.texmtx[k] = rnd() % 64;
+        for (int k = 0; k < 3; k++) raw.pos[k] = rndf();
+        for (int a = 0; a < 3; a++) for (int k = 0; k < 3; k++) raw.nrm[a][k] = rndf();
+        for (int a = 0; a < 2; a++) {
+            for (int k = 0; k < 4; k++) raw.col[a][k] = rndf();
+            for (int k = 0; k < 4; k++) raw.col8[a][k] = (uint8_t)rnd();
+        }
+        for (int a = 0; a < 8; a++) for (int k = 0; k < 2; k++) raw.tex[a][k] = rndf();
+
+        draw_setup(0);
+        prep_lights_cached();
+
+        GXVertex full, masked;
+        memset(&full, 0xAA, sizeof full);
+        memset(&masked, 0x55, sizeof masked);
+
+        set_need(0xFF, 3);
+        transform(&raw, &full);
+        set_need(g_need_tex, g_need_chan);
+        /* the set after expansion: a requested texgen can pull in another one
+         * (emboss) or a color channel (color texgen), and those are computed
+         * too, so they are not expected to be cleared */
+        uint32_t expanded_tex = s_need_tex, expanded_chan = s_need_chan;
+        transform(&raw, &masked);
+        if ((g_need_tex & ~expanded_tex) || (g_need_chan & ~expanded_chan)) {
+            printf("iter %d: expansion dropped a requested output\n", iter);
+            return 1;
+        }
+        expansions += __builtin_popcount(expanded_tex & ~g_need_tex) +
+                      __builtin_popcount(expanded_chan & ~g_need_chan);
+
+        if (memcmp(full.pos, masked.pos, sizeof full.pos)) {
+            printf("iter %d: position differs\n", iter);
+            return 1;
+        }
+        for (int ch = 0; ch < 2; ch++) {
+            if (!((g_need_chan >> ch) & 1)) { skipped_outputs++; continue; }
+            if (memcmp(full.color[ch], masked.color[ch], sizeof full.color[ch])) {
+                printf("iter %d: color channel %d differs\n", iter, ch);
+                return 1;
+            }
+            checked++;
+        }
+        for (int i = 0; i < 8; i++) {
+            if (!((g_need_tex >> i) & 1)) {
+                skipped_outputs++;
+                /* not asked for: it must have been left at the cleared value,
+                 * and the full transform usually computed something else --
+                 * that difference is what proves the mask is doing anything */
+                if ((expanded_tex >> i) & 1)
+                    continue;              /* pulled in by the expansion */
+                if (masked.tex[i][0] != 0 || masked.tex[i][1] != 0 || masked.tex[i][2] != 1) {
+                    printf("iter %d: unrequested texgen %d was not cleared\n", iter, i);
+                    return 1;
+                }
+                if (memcmp(full.tex[i], masked.tex[i], sizeof full.tex[i]))
+                    proved_skipped++;
+                continue;
+            }
+            if (memcmp(full.tex[i], masked.tex[i], sizeof full.tex[i])) {
+                printf("iter %d: texgen %d differs: full %g %g %g masked %g %g %g\n", iter, i,
+                       full.tex[i][0], full.tex[i][1], full.tex[i][2],
+                       masked.tex[i][0], masked.tex[i][1], masked.tex[i][2]);
+                return 1;
+            }
+            checked++;
+        }
+    }
+    printf("OK: %ld needed outputs bit-identical, %ld skipped, of which %ld\n"
+           "    provably would have been computed before (the mask is active);\n"
+           "    %ld outputs pulled back in by the dependency expansion\n",
+           checked, skipped_outputs, proved_skipped, expansions);
+    if (proved_skipped < 1000) {
+        printf("FAIL: the mask barely skipped anything; the test is not exercising it\n");
+        return 1;
+    }
+    return 0;
+}
