@@ -602,15 +602,27 @@ static void transform(const RawVertex *in, GXVertex *out)
         normalize3(n);
     }
 
-    /* color channels */
+    /* color channels. An unlit channel is just the material colour, from the
+     * register or from the vertex: taking that here saves two calls per vertex
+     * on the draws that are not lit, which is most of them. */
     for (int ch = 0; ch < 2; ch++) {
         float *o = out->color[ch];
         if (ch >= s_xp.nchan || !((s_need_chan >> ch) & 1)) {
             o[0] = o[1] = o[2] = o[3] = 0;
             continue;
         }
-        light_channel(&s_comp[ch][0], in->col[ch], view, n, 0, o);
-        light_channel(&s_comp[ch][1], in->col[ch], view, n, 1, o);
+        const ChanComp *rgb = &s_comp[ch][0], *alpha = &s_comp[ch][1];
+        if (!rgb->lit && !alpha->lit) {
+            const float *crgb = rgb->mat ? rgb->mat : in->col[ch];
+            const float *ca = alpha->mat ? alpha->mat : in->col[ch];
+            o[0] = crgb[0];
+            o[1] = crgb[1];
+            o[2] = crgb[2];
+            o[3] = ca[3];
+            continue;
+        }
+        light_channel(rgb, in->col[ch], view, n, 0, o);
+        light_channel(alpha, in->col[ch], view, n, 1, o);
     }
 
     /* texture coordinate generation */

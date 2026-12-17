@@ -398,7 +398,7 @@ void rt_time_adapt(void)
     s_vt_base = rt_time_us();
     s_rt_base = r;
     s_vt_scale = scale;
-    rt_log("[time] guest clock at %u%% of real time", scale * 100 / 1024);
+    rt_log("[time] guest clock at %lu%% of real time", (unsigned long)(scale * 100 / 1024));
 }
 
 /* ------------------------------------------------------- context records */

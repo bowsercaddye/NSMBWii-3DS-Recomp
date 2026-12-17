@@ -82,7 +82,7 @@ int main(void)
     for (int i = 0; i < 65536; i++)
         g_memmap[i] = mem;
 
-    long checked = 0, skipped_outputs = 0, proved_skipped = 0, expansions = 0;
+    long checked = 0, skipped_outputs = 0, proved_skipped = 0, expansions = 0, lit_checked = 0;
     for (int iter = 0; iter < 200000; iter++) {
         randomize_state();
         g_gx_state_gen++;
@@ -132,6 +132,31 @@ int main(void)
             printf("iter %d: position differs\n", iter);
             return 1;
         }
+        /* the colour of a needed channel, against light_channel itself: the
+         * unlit case is taken inline in transform() and must agree with the
+         * function it replaced */
+        for (int ch = 0; ch < 2; ch++) {
+            if (!((expanded_chan >> ch) & 1) || ch >= s_xp.nchan)
+                continue;
+            float p4[4] = {raw.pos[0], raw.pos[1], raw.pos[2], 1.0f}, view[3], nrm[3] = {0, 0, 0};
+            mul34(raw.pnmtx * 4, p4, view);
+            if (s_xp.need_normal) {
+                mul33n(raw.pnmtx, raw.nrm[0], nrm);
+                normalize3(nrm);
+            }
+            float ref[4];
+            memset(ref, 0, sizeof ref);
+            light_channel(&s_comp[ch][0], raw.col[ch], view, nrm, 0, ref);
+            light_channel(&s_comp[ch][1], raw.col[ch], view, nrm, 1, ref);
+            if (memcmp(ref, masked.color[ch], sizeof ref)) {
+                printf("iter %d: channel %d disagrees with light_channel: "
+                       "%g %g %g %g vs %g %g %g %g\n", iter, ch,
+                       ref[0], ref[1], ref[2], ref[3], masked.color[ch][0],
+                       masked.color[ch][1], masked.color[ch][2], masked.color[ch][3]);
+                return 1;
+            }
+            lit_checked++;
+        }
         for (int ch = 0; ch < 2; ch++) {
             if (!((g_need_chan >> ch) & 1)) { skipped_outputs++; continue; }
             if (memcmp(full.color[ch], masked.color[ch], sizeof full.color[ch])) {
@@ -167,8 +192,9 @@ int main(void)
     }
     printf("OK: %ld needed outputs bit-identical, %ld skipped, of which %ld\n"
            "    provably would have been computed before (the mask is active);\n"
-           "    %ld outputs pulled back in by the dependency expansion\n",
-           checked, skipped_outputs, proved_skipped, expansions);
+           "    %ld outputs pulled back in by the dependency expansion;\n"
+           "    %ld channel colours agree with light_channel\n",
+           checked, skipped_outputs, proved_skipped, expansions, lit_checked);
     if (proved_skipped < 1000) {
         printf("FAIL: the mask barely skipped anything; the test is not exercising it\n");
         return 1;
