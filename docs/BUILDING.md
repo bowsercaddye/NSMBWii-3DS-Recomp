@@ -23,7 +23,7 @@ Every command runs from the project folder.
 | [Python](https://www.python.org/) 3.10+ | both | tick **"Add python.exe to PATH"** while installing |
 | [Visual Studio 2022](https://visualstudio.microsoft.com/downloads/) or its Build Tools, with **"Desktop development with C++"** | Windows | found automatically, no setup needed |
 | [devkitPro](https://devkitpro.org/wiki/Getting_Started), group **3ds-dev** | 3DS | brings the compiler, libctru and citro3d |
-| `makerom.exe` from [Project_CTR](https://github.com/3DSGuy/Project_CTR/releases) | 3DS | extract it to `tools/bin/makerom.exe` |
+| `makerom.exe` from [Project_CTR](https://github.com/3DSGuy/Project_CTR/releases) | 3DS | extract it to `tools/bin/makerom.exe`, or let `tools/azahar_cpu_tl.sh` build it for you |
 | [Azahar](https://azahar-emu.org/) | optional | to try the 3DS build on your PC |
 
 And the game: a *New Super Mario Bros. Wii* disc image, **USA rev 2 (SMNE01)**,
@@ -148,7 +148,7 @@ exists are skipped, so it is safe to run again. By hand:
 |---|---|
 | `build_pc.py` cannot find `vswhere` or `cl` | install Visual Studio with the C++ workload (step 1) |
 | `make` complains about `DEVKITARM` | you are in the wrong shell: use devkitPro → MSYS2 |
-| `makerom.exe: No such file` | put it in `tools/bin/makerom.exe` |
+| `makerom.exe: No such file` | put it in `tools/bin/makerom.exe`, or run `tools/azahar_cpu_tl.sh`, which builds it from source |
 | the PC build closes saying `game.iso` is missing | check `pcdata/game.iso` |
 | `bad header (rebuild with the same recompiler version)` | copy `rel_image.bin` again from `build/gen/` after recompiling |
 | "not enough memory" on 3DS | you started the `.3dsx`, or it is an Old 3DS |

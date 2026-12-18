@@ -20,12 +20,34 @@ ISO=${1:-}
 [ -f "$ISO" ] || die "no such file: $ISO"
 [ -f Makefile ] && [ -d recomp ] || die "run this from the project folder"
 [ -n "${DEVKITARM:-}" ] || die "DEVKITARM is not set: use the devkitPro MSYS2 shell, not Git Bash"
-[ -f tools/bin/makerom.exe ] || die "tools/bin/makerom.exe is missing: download makerom from
-   https://github.com/3DSGuy/Project_CTR/releases and put it in tools/bin/"
-
 PY=""
 for c in python python3 py; do command -v "$c" >/dev/null 2>&1 && { PY=$c; break; }; done
 [ -n "$PY" ] || die "no python on PATH; install Python 3.10+ and reopen the shell"
+
+# --- 0. makerom, which packs the .cxi ----------------------------------------
+# A third-party tool, so it is not in this repository. Every dependency is
+# vendored in its source tree, so a shallow clone and a plain make is enough --
+# no submodules, no package manager.
+if [ ! -f tools/bin/makerom.exe ]; then
+    say "building makerom"
+    command -v git >/dev/null 2>&1 || die "no git on PATH"
+    command -v gcc >/dev/null 2>&1 || die "no gcc on PATH (the devkitPro MSYS2 shell has one)"
+    mkdir -p tools/bin
+    SRC=build/project_ctr
+    if [ ! -d "$SRC" ]; then
+        mkdir -p build
+        git clone --depth 1 https://github.com/3DSGuy/Project_CTR "$SRC" \
+            || die "could not clone Project_CTR; download makerom yourself from
+   https://github.com/3DSGuy/Project_CTR/releases and put makerom.exe in tools/bin/"
+    fi
+    ( cd "$SRC/makerom" && make -j"$(nproc)" ) || die "makerom failed to build"
+    # MSYS2/mingw name it makerom.exe, a unix gcc names it makerom
+    if   [ -f "$SRC/makerom/bin/makerom.exe" ]; then cp -f "$SRC/makerom/bin/makerom.exe" tools/bin/
+    elif [ -f "$SRC/makerom/bin/makerom"     ]; then cp -f "$SRC/makerom/bin/makerom"     tools/bin/makerom.exe
+    else die "makerom built but produced no binary"
+    fi
+    chmod +x tools/bin/makerom.exe
+fi
 
 # --- 1. extract the disc -----------------------------------------------------
 if [ -d game ] && [ -n "$(ls -A game 2>/dev/null)" ]; then
