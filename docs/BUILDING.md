@@ -149,6 +149,7 @@ exists are skipped, so it is safe to run again. By hand:
 | `build_pc.py` cannot find `vswhere` or `cl` | install Visual Studio with the C++ workload (step 1) |
 | `make` complains about `DEVKITARM` | you are in the wrong shell: use devkitPro → MSYS2 |
 | `makerom.exe: No such file` | put it in `tools/bin/makerom.exe`, or run `tools/azahar_cpu_tl.sh`, which builds it from source |
+| the log says `transform on the CPU (cpu_tl)` when you wanted the GPU | delete `cpu_tl` from the Azahar data folder; the script does this unless `CPU_TL=1` |
 | the PC build closes saying `game.iso` is missing | check `pcdata/game.iso` |
 | `bad header (rebuild with the same recompiler version)` | copy `rel_image.bin` again from `build/gen/` after recompiling |
 | "not enough memory" on 3DS | you started the `.3dsx`, or it is an Old 3DS |

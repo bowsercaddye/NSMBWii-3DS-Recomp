@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Build NSMBWii-3DS-Recomp and set Azahar up to run it in cpu_tl mode, in one go.
+# Build NSMBWii-3DS-Recomp and set Azahar up to run it, in one go.
 #
 # Run it from the devkitPro MSYS2 shell (Start menu -> devkitPro -> MSYS2),
 # in the project folder:
 #
 #     tools/azahar_cpu_tl.sh /c/nsmbw/nsmbwii.iso
+#
+# Environment switches:
+#   CPU_TL=1   force the CPU vertex transform (diagnostic; default is the GPU)
+#   TRACE=0    drop the guest function-entry trace (faster, no guest backtrace)
 #
 # Every step is skipped if its output is already there, so it is safe to run
 # again after a failure. Then in Azahar: Emulation -> Configure -> System ->
@@ -89,11 +93,21 @@ if [ ! -f "$DATA/game.iso" ] || [ "$ISO" -nt "$DATA/game.iso" ]; then
     echo "copying the disc image (this is the slow part)"
     cp -f "$ISO" "$DATA/game.iso" || die "could not copy the disc image"
 fi
-: > "$DATA/cpu_tl"          # the switch this whole exercise is about
+# cpu_tl forces the CPU vertex transform. That is a diagnostic mode, not what
+# ships, and it is NOT what you want to measure -- the default GPU transform
+# path is. Set CPU_TL=1 to turn it on deliberately.
+if [ "${CPU_TL:-0}" = 1 ]; then
+    : > "$DATA/cpu_tl"
+    MODE="cpu_tl (CPU vertex transform)"
+else
+    rm -f "$DATA/cpu_tl"
+    MODE="default (GPU vertex transform)"
+fi
 rm -f "$DATA/log.txt"       # so the log holds only this run
 
 say "ready"
 cat <<EOM
+  Mode:                  $MODE
   Load this in Azahar:   $(pwd)/$CXI
 ${CIA:+  Installable CIA:       $(pwd)/$CIA
 }  First check Emulation -> Configure -> System:
