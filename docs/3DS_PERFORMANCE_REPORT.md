@@ -2,8 +2,12 @@
 
 Scope: the static recompilation of NSMBW (SMNE01) running on the New 3DS
 through `runtime/` (citro3d backend `gfx_c3d.c`). This report covers the
-working tree as of 2026-10-30, including the uncommitted GPU transform path
+working tree as of 2026-10-30, including the then-uncommitted GPU transform path
 (`vshader_tl.v.pica`, `gfx_draw_raw`).
+
+> **§2.1 is stale.** Its CPU-transform fallback counts were overtaken hours
+> later by commit `1257919`, which took them to zero. See [§9](#9-the-gpu-transform-path-is-already-complete)
+> before planning any GPU-transform work.
 
 Every number is tagged:
 - **[measured]**: from a log in this repository's runs (Azahar `log.txt`,
@@ -65,8 +69,8 @@ presented frames, divided by 120) **[measured]**:
 |---|---|
 | FPS | 0.6 |
 | draws sent through the GPU transform | ~7,550 |
-| draws falling back to the CPU transform: texture matrix index per vertex | ~4,255 |
-| draws falling back to the CPU transform: lit color channel | ~391 |
+| draws falling back to the CPU transform: texture matrix index per vertex | ~4,255 *(now 0, see §9)* |
+| draws falling back to the CPU transform: lit color channel | ~391 *(now 0, see §9)* |
 | **total draws** | **~12,200** |
 | CPU time: draw submission | 38–40 % |
 | CPU time: vertex transform (the CPU fallbacks) | 25–26 % |
@@ -701,3 +705,79 @@ width.
 4. **Lighting** is the largest remaining per-vertex cost and has no cheap fix
    left on the CPU; on the GPU transform path P2 moves it to the vertex shader,
    which `cpu_tl` by definition cannot use.
+
+---
+
+## 9. The GPU transform path is already complete
+
+Written 2026-12-18, after a request to "add a working GPU transform path".
+There is one, it is the default, and it already takes **every** draw in the
+heaviest scene measured. This section exists so that finding is not re-derived.
+
+### 9.1 What is actually there
+
+| Piece | Where |
+|---|---|
+| PICA200 vertex shader, per-vertex matrix indexing via `mova a0.x, inidx.x` | `runtime/src/vshader_tl.v.pica` |
+| Draw entry, batching, uniform setup, fallback accounting | `gfx_draw_raw` in `runtime/src/gfx_c3d.c` |
+| XF matrix memory mirrored into the `mtx[69]` uniform bank | `rows_of` / `rows_upload` |
+
+`cpu_tl` is a **debug switch that turns this off**. Its absence is the normal
+configuration, so an ordinary build is already transforming on the GPU. The
+log line `gfx: vertex transform on the GPU` confirms it at runtime.
+
+### 9.2 It handles every draw, measured
+
+Commit `1257919` ("per-vertex texture matrices and lit draws on the GPU
+transform") closed the only two fallbacks §2.1 recorded, by giving each vertex
+the matrix row of its texture matrix and leaving lit draws on the GPU with only
+`gx_light_color` on the CPU. Its measured result on the heaviest title-demo
+scene in Azahar **[measured]**:
+
+| | Before | After |
+|---|---|---|
+| CPU-transform primitives per frame | 4,646 | **0** |
+| FPS | 1.0 | 1.1 |
+
+The only fallbacks still reachable in `gfx_draw_raw` are colour and emboss
+texgens (`s_tl_count[2]`) and a forced fallback (`cpu_tl`, a draw with no
+indices, or more than 65,535 vertices). Neither fired in that scene.
+
+### 9.3 Why finishing it is not the win
+
+Taking 4,646 CPU-transformed primitives per frame to zero — the entire
+remaining gap in the path — moved 1.0 FPS to 1.1. That is the measured yield of
+perfecting the GPU transform, and it is ~10 %.
+
+The same commit recorded where the time then goes **[measured]**: reading GX
+vertices ~25 %, writing GPU vertices plus batching ~26 %, the game ~40 %.
+
+So an upper bound, taking the rendering half to **zero cost** **[estimate]**:
+
+> 1.1 FPS ÷ (1 − 0.51) ≈ **2.2 FPS**
+
+Against a 15 FPS target that needs ~13.6×, and infinitely fast rendering buys
+2×. **The target is not reachable through renderer work.** The ~40 % spent in
+recompiled guest code, with the guest clock at 9 % of real time (§2.1), is the
+wall. That is what makes recompiler-level codegen (§8) the only line of attack
+with the headroom, and it is why `cpu_tl` — which *disables* the path this
+section is about — is a diagnostic mode, not a shipping configuration.
+
+### 9.4 If someone still wants the last fallback closed
+
+Read what these actually compute in `gx_texgen` (`runtime/src/gx_vertex.c`)
+before assuming either is hard — neither is the textbook version:
+
+- **Emboss** (type 1) does no bump mapping here. It copies the output of an
+  earlier texgen (`o = out->tex[s]`, only when `s < i`). The shader already
+  computes those coordinates, so this is a register copy, not new geometry
+  input — no binormal or tangent needed.
+- **Colour** (types 2 and 3) reads vertex colour channel `type - 2`. Channel 0
+  is `inclr`, already a shader input. Channel 1 would need a second colour
+  attribute, since the GPU path passes only one.
+
+So emboss and colour-channel-0 are both cheap; colour-channel-1 is the only one
+needing a new attribute. But first check a `[tl]` line from a real run: the
+`texgen types that forced the CPU transform` line now names which fired, and
+`s_tl_count[2]` was zero in the scene above. Code that never executes cannot be
+optimized.
