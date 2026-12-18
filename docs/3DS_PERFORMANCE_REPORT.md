@@ -587,8 +587,9 @@ file next to `log.txt`:
 |---|---|
 | `no_need_mask` | the transform computes all eight texgens and both channels again |
 | `no_sig_split` | a CPU batch is compared against the full signature and the XF memory generation again |
+| `no_narrow_load` | the vertex loader fills in every texture coordinate slot, the whole normal and all eight matrix indices again |
 
-`no_narrow_load`, `-DRT_NO_RESTRICT` likewise reverts the lifter change, though that one would
+`-DRT_NO_RESTRICT` likewise reverts the lifter change, though that one would
 show as a crash or wrong behaviour, not wrong pixels.
 
 The batch signature split rests on an argument rather than a test: a CPU
@@ -597,7 +598,30 @@ nothing in its GPU setup — TEV program, fragment ops, scissor, textures — is
 derived from XF memory. If that is wrong somewhere, `no_sig_split` says so
 immediately.
 
-### 8.4 Next, in order
+### 8.4 Reading the log
+
+One run in `cpu_tl` mode writes everything the next round needs. The lines to
+look at, in the order they decide things:
+
+- `[frame] ... worst N us` — the frame time histogram. 15 fps means every frame
+  under 67 ms, so the bucket counts above 67000 are the answer to the actual
+  question, not the average.
+- `[prof]` — where the time goes: submission, transform, and the recompiled
+  game. If the game's own slot dominates, no amount of renderer work gets to
+  15 fps and the next round belongs in the recompiler (P3, P8).
+- `[tl] batch state per frame: A matched by generation, B by comparing N
+  words, C real state changes` — whether the generation counters and the
+  signature split did anything. B is the cost they exist to remove: if B is
+  still large next to A, the game is writing GX state between primitives that
+  the split does not cover, and widening it is the cheapest win left.
+- `[tl] per frame: D GPU draws for P primitives` — the batching rate. D close
+  to P means batching is failing and each draw carries its own setup.
+- `[tl] CPU transform: ... X texgens set up and Y computed each` — if X is at
+  most 3, the need mask's texgen half buys nothing on this game.
+- `[tl] V vertices per frame` — with the per-vertex costs in §8.2 this says how
+  much of the frame the transform can possibly account for.
+
+### 8.5 Next, in order
 
 1. **Measure.** `[prof]`, `[frame]` and `[tl]` in `cpu_tl` mode over the four
    scenes of §6.4, with Azahar at 300% CPU and New 3DS mode on. Everything
@@ -605,10 +629,8 @@ immediately.
    recompiled game is the limit.
 2. **Confirm correctness** with the two switches above before building on any
    of it.
-3. **Narrow `load_vertex`** to the attribute slots some texgen references
-   (38% of an unlit vertex, mostly clearing what nothing reads).
-4. **Fuse `transform` and `to_rt`**, which currently write and re-read a
+3. **Fuse `transform` and `to_rt`**, which currently write and re-read a
    144-byte `GXVertex` per vertex.
-5. **Lighting** is the largest remaining per-vertex cost and has no cheap fix
+4. **Lighting** is the largest remaining per-vertex cost and has no cheap fix
    left on the CPU; on the GPU transform path P2 moves it to the vertex shader,
    which `cpu_tl` by definition cannot use.
