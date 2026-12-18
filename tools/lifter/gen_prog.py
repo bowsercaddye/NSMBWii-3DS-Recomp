@@ -10,6 +10,18 @@ import random
 GPR = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 30, 31]
 CRF = [0, 1, 2, 6, 7]
 
+def anchor(reg):
+    """Force a base register into the low 1 MiB of the harness's mapped region,
+    so the access that follows is well inside it whatever the program did to the
+    register. Without this a base in unmapped space plus a displacement lands
+    somewhere different for the two accessor forms -- which is the one behaviour
+    this change does alter, and is not what the test is for."""
+    return ["\trlwinm r%d, r%d, 0, 12, 31" % (reg, reg),
+            "\toris r%d, r%d, 0x8000" % (reg, reg),
+            # and off the first page, so a negative displacement stays in too
+            "\tori r%d, r%d, 0x1000" % (reg, reg)]
+
+
 def prog(rng, n=24, callee="f_callee", with_calls=True):
     """Return a list of asm lines plus the set of forward label numbers used."""
     lines, pending = [], []
@@ -33,8 +45,8 @@ def prog(rng, n=24, callee="f_callee", with_calls=True):
                 lines.append(rng.choice([
                     "\tadd. r%d, r%d, r%d" % (d2, a2, rng.choice(GPR)),
                     "\tcmpw cr%d, r%d, r%d" % (rng.choice(CRF), a2, rng.choice(GPR)),
-                    "\tlwz r%d, 0(r%d)" % (d2, a2),
-                    "\tstw r%d, 4(r%d)" % (d2, a2)]))
+                    "\n".join(anchor(a2) + ["\tlwz r%d, 0(r%d)" % (d2, a2)]),
+                    "\n".join(anchor(a2) + ["\tstw r%d, 4(r%d)" % (d2, a2)])]))
             lines.append("\tbdnz %db" % nlab)
             continue
         pick = rng.randrange(20 if with_calls else 19)
@@ -63,9 +75,11 @@ def prog(rng, n=24, callee="f_callee", with_calls=True):
             lines.append("\tcmp%si cr%d, r%d, %d" % (rng.choice(["w", "lw"]), f, a,
                                                      rng.randrange(0, 32768)))
         elif pick == 9:
+            lines += anchor(a)
             lines.append("\t%s r%d, %d(r%d)" % (
                 rng.choice(["lwz", "lhz", "lha", "lbz"]), d, rng.randrange(-4, 5) * 4, a))
         elif pick == 10:
+            lines += anchor(a)
             lines.append("\t%s r%d, %d(r%d)" % (
                 rng.choice(["stw", "sth", "stb"]), d, rng.randrange(-4, 5) * 4, a))
         elif pick == 11 and k + 2 < n:
@@ -92,6 +106,7 @@ def prog(rng, n=24, callee="f_callee", with_calls=True):
         elif pick == 15:
             lines.append("\tmcrxr cr%d" % rng.choice(CRF))
         elif pick == 16:                       # float compares write a CR field
+            lines += anchor(a)
             lines.append("\tlfs f%d, %d(r%d)" % (rng.randrange(8), rng.randrange(-2, 3) * 4, a))
         elif pick == 17:
             lines.append("\t%s cr%d, f%d, f%d" % (rng.choice(["fcmpu", "fcmpo"]),
@@ -99,6 +114,7 @@ def prog(rng, n=24, callee="f_callee", with_calls=True):
                                                   rng.randrange(8)))
         elif pick == 18:
             if rng.random() < 0.5:
+                lines += anchor(a)
                 lines.append("\tstfs f%d, %d(r%d)" % (rng.randrange(8), rng.randrange(-2, 3) * 4, a))
             else:
                 # the rc form writes cr1 from the FPSCR exception bits

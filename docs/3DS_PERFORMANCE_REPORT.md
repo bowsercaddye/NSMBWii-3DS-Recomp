@@ -633,6 +633,7 @@ programs that behave identically on random inputs.
 |---|---|---|
 | P3.2: the condition register held in a local where that pays, flushed where the context becomes observable | compare-heavy leaf 85 -> 63 instructions, 13 -> 5 stores; no kernel regresses | 400 random programs x 5 starting states; six deliberate breakages each caught |
 | The guest page table biased by its page number, so a guest access needs no mask: `g_membias[a >> 16] + a` | all six kernels smaller, 545 -> 504 instructions (-7.5%) across them | 20 M addresses over every mapped region agree with the old formula (`tools/lifter/biascheck.c`); 200 random programs |
+| A D-form access keeps its base register and displacement apart, so the page lookup comes from the base alone and accesses off one base share it | 504 -> 452 instructions; cumulatively 567 -> 452 (-20%) over the six kernels, with the compare kernel -38% and the matrix kernel -28% | 400 random programs x 5 starting states against a harness that models real regions; `biascheck.c` checks every displacement stays inside an allocation; two deliberate breakages caught |
 
 P8 (plain accessors for `r1`/`r2`/`r13` bases) turned out to be implemented
 already, in `Lifter.acc()`.
@@ -648,14 +649,20 @@ their ceiling so the next round can judge them:
   into `ps1` or leaves it undefined decides whether this is sound, and that
   could not be checked here. `lfs` does duplicate, so a sound version needs to
   know which FPRs any paired-single instruction in the program reads.
-- **The page-table load.** Replacing the lookup with a flat base takes the six
-  kernels from 545 to 479 instructions, so the bias above captured 41 of those
-  66. The rest needs the lookup hoisted out of a group of accesses sharing a
-  base register, which is sound only because each region is one contiguous
-  allocation (`host_ptr(a + d) == host_ptr(a) + d` within a region) -- and
-  changes behaviour for a base within 32 KiB of a region edge. Both regions
-  would need slack at each end first, and `difftest.py` would need to model the
-  real regions rather than mapping every page onto one.
+This leaves one behavioural difference, and it is worth stating plainly. A
+D-form access now takes its page from the base register, so for a base within
+32 KiB of a region edge -- or in unmapped space next to one -- the displacement
+can land in a different place than before. Guest code with valid pointers never
+does this. What makes it safe rather than merely unlikely is that every region
+and the scratch page now carry `MEM_SLACK` (36 KiB) at each end, so such an
+address is still inside its own allocation and cannot reach the host heap.
+`biascheck.c` checks that for every page and the widest displacements. Writing
+it is what caught the one real bug in this round: adding the displacement to
+the guest address in 32 bits makes a base near zero with a negative
+displacement wrap to the top of the guest space and escape every allocation --
+a null pointer read at a negative offset, which C++ downcasts do produce. The
+displacement is applied to the host address instead, sign-extended to pointer
+width.
 
 ### 8.6 Next, in order
 

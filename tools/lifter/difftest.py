@@ -2,6 +2,10 @@
 
 Needs binutils-powerpc-linux-gnu (the assembler) and a host gcc.
 
+Both variants are built against *this* copy of harness.c, so they see exactly
+the same guest memory. If a change to the runtime headers stops the reference
+tree from compiling against it, move the reference to a commit that does.
+
 Generates random PowerPC programs, lifts each with two checkouts of the
 recompiler, compiles both with the real runtime headers, runs both on the same
 random guest state and compares every observable byte afterwards.
@@ -42,13 +46,6 @@ out = lift_function(P(), fn, {BASE+entry, BASE+callee}, {}, ())
 open(sys.argv[5], "w").write("\n".join(out) + "\n")
 '''
 
-def harness_for(tree):
-    """Each tree carries its own harness: a change to the runtime headers --
-    the shape of the guest page table, say -- has to be matched by the stubs."""
-    own = os.path.join(tree, "tools", "lifter", "harness.c")
-    return own if os.path.exists(own) else os.path.join(HERE, "harness.c")
-
-
 def build(tree, asm, workdir, tag):
     """Lift the program in `asm` with the recompiler in `tree`, build it."""
     o, binf = f"{workdir}/{tag}.o", f"{workdir}/{tag}.bin"
@@ -73,7 +70,7 @@ def build(tree, asm, workdir, tag):
            "-I", f"{tree}/runtime/include",
            f"-DENTRY_SYM=f_{BASE + syms['k']:08X}",
            f"-DCALLEE_SYM=f_{BASE + syms['f_callee']:08X}",
-           f'-DGEN_FILE="{gen}"', harness_for(tree), "-o", exe, "-lm")
+           f'-DGEN_FILE="{gen}"', f"{HERE}/harness.c", "-o", exe, "-lm")
     if r.returncode:
         return None, "cc: " + r.stderr[-1500:]
     return exe, None
@@ -104,10 +101,12 @@ def main():
         if not outs:
             continue
         for seed in (1, 2, 3, 4, 5):
-            a = sh(outs["ref"], str(seed)).stdout
-            b = sh(outs["new"], str(seed)).stdout
-            if a != b:
-                print(f"[{n}] MISMATCH at seed {seed}")
+            ra, rb = sh(outs["ref"], str(seed)), sh(outs["new"], str(seed))
+            a, b = ra.stdout, rb.stdout
+            if a != b or ra.returncode != rb.returncode:
+                print(f"[{n}] MISMATCH at seed {seed} "
+                      f"(exit {ra.returncode}/{rb.returncode}, "
+                      f"{len(a)}/{len(b)} bytes)")
                 for la, lb in zip(a.splitlines(), b.splitlines()):
                     if la != lb:
                         print(f"   ref {la}   new {lb}")

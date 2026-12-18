@@ -14,6 +14,15 @@ static uint8_t *s_locked_cache;
 #define MEM1_SIZE 0x01800000u
 #define MEM2_SIZE 0x04000000u
 
+/* Slack at both ends of every allocation.  A D-form access derives its page
+ * from the base register alone (see host_ptr_o in ppc_context.h), so a
+ * displacement may reach outside the page the base is in -- and for a base near
+ * the edge of a region, outside the region.  A displacement is at most 32 KiB
+ * either way and the widest access reaches 8 bytes past it, so this much slack
+ * keeps every such address inside the allocation.  Guest code never does this;
+ * the slack is what stops a wild pointer from corrupting the host heap. */
+#define MEM_SLACK 0x9000u
+
 static void set_page(uint32_t page, uint8_t *host)
 {
     g_membias[page] = (uintptr_t)host - ((uintptr_t)page << 16);
@@ -27,23 +36,26 @@ static void map(uint32_t guest, uint8_t *host, uint32_t size)
 
 int mem_init(void)
 {
-    /* +16 so an 8-byte access at the last bytes of a region stays in bounds */
-    g_mem1 = calloc(1, MEM1_SIZE + 16);
+    g_mem1 = calloc(1, MEM1_SIZE + 2 * MEM_SLACK);
 #ifdef __3DS__
     /* the normal heap can be at most 96 MiB (0x08000000-0x0E000000): MEM2
      * lives in linear memory, which gets the rest (__ctru_heap_size) */
-    g_mem2 = linearAlloc(MEM2_SIZE + 16);
+    g_mem2 = linearAlloc(MEM2_SIZE + 2 * MEM_SLACK);
     if (g_mem2)
-        memset(g_mem2, 0, MEM2_SIZE + 16);
+        memset(g_mem2, 0, MEM2_SIZE + 2 * MEM_SLACK);
 #else
-    g_mem2 = calloc(1, MEM2_SIZE + 16);
+    g_mem2 = calloc(1, MEM2_SIZE + 2 * MEM_SLACK);
 #endif
-    s_scratch = calloc(1, 0x10000 + 16);
-    s_locked_cache = calloc(1, 0x10000 + 16);
+    s_scratch = calloc(1, 0x10000 + 2 * MEM_SLACK);
+    s_locked_cache = calloc(1, 0x10000 + 2 * MEM_SLACK);
     if (!g_mem1 || !g_mem2 || !s_scratch || !s_locked_cache) {
         rt_log("mem_init: out of host memory (need ~90 MiB, New 3DS required)");
         return -1;
     }
+    g_mem1 += MEM_SLACK;
+    g_mem2 += MEM_SLACK;
+    s_scratch += MEM_SLACK;
+    s_locked_cache += MEM_SLACK;
     for (uint32_t i = 0; i < 65536; i++)
         set_page(i, s_scratch);
     /* physical, cached (0x8/0x9) and uncached (0xC/0xD) views */

@@ -419,17 +419,34 @@ class FunctionLifter:
             return "chk_" + fn
         return fn
 
+    def dform(self, i):
+        """"base, displacement" for a D-form access, kept apart so the page
+        lookup comes from the base alone and several accesses off one base
+        share it. None when the address must be computed whole: no base
+        register, or a base that is a constant hardware address."""
+        if i.rA == 0 or self.mmio_base(i):
+            return None
+        return f"{R(i.rA)}, {i.d}"
+
     def _load(self, i, fn, sign_cast="", update=False):
-        ea = self.ea(i, update)
         fn = self.acc(fn, i)
+        args = None if update else self.dform(i)
+        if args:
+            self.emit(f"{R(i.rD)} = {sign_cast}{fn}_o({args});")
+            return
+        ea = self.ea(i, update)
         if update:
             self.emit(f"{{ uint32_t ea = {ea}; {R(i.rD)} = {sign_cast}{fn}(ea); c->r[{i.rA}] = ea; }}")
         else:
             self.emit(f"{R(i.rD)} = {sign_cast}{fn}({ea});")
 
     def _store(self, i, fn, val, update=False, ea=None):
-        ea = ea or self.ea(i, update)
         fn = self.acc(fn, i)
+        args = None if (update or ea) else self.dform(i)
+        if args:
+            self.emit(f"{fn}_o({args}, {val});")
+            return
+        ea = ea or self.ea(i, update)
         if update:
             self.emit(f"{{ uint32_t ea = {ea}; {fn}(ea, {val}); c->r[{i.rA}] = ea; }}")
         else:
@@ -457,10 +474,18 @@ class FunctionLifter:
         self.emit(f"{{ uint32_t ea = {self.ea(i)}; for (int k = {i.rS}; k < 32; k++, ea += 4) st32(ea, c->r[k]); }}")
 
     def _lfs(self, i, ea, update):
+        args = None if update else self.dform(i)
+        if args:
+            self.emit(f"{F(i.rD)} = {P1(i.rD)} = ldf32_o({args});")
+            return
         self.emit(f"{{ uint32_t ea = {ea}; {F(i.rD)} = {P1(i.rD)} = ldf32(ea);"
                   + (f" c->r[{i.rA}] = ea;" if update else "") + " }")
 
     def _lfd(self, i, ea, update):
+        args = None if update else self.dform(i)
+        if args:
+            self.emit(f"{FU(i.rD)} = ld64_o({args});")
+            return
         self.emit(f"{{ uint32_t ea = {ea}; {FU(i.rD)} = ld64(ea);"
                   + (f" c->r[{i.rA}] = ea;" if update else "") + " }")
 

@@ -88,8 +88,35 @@ RT_INLINE void st64(uint32_t a, uint64_t v) { WR(uint64_t, host_ptr(a), bswap64(
 RT_INLINE void st16_le(uint32_t a, uint16_t v) { WR(uint16_t, host_ptr(a), v); }
 RT_INLINE void st32_le(uint32_t a, uint32_t v) { WR(uint32_t, host_ptr(a), v); }
 
+/* D-form accessors: the base register and the displacement stay apart, so the
+ * page lookup is derived from the base alone.  Several accesses off one base --
+ * a stack frame, a struct -- then share a single lookup, because the compiler
+ * can see the base is unchanged between them, which it can because the context
+ * pointer is restrict-qualified.  The displacement may therefore reach outside
+ * the page, and for a base near a region edge outside the region; MEM_SLACK in
+ * memory.c keeps that inside the allocation. */
+RT_INLINE uint8_t *host_ptr_o(uint32_t b, int32_t o) {
+    /* The displacement is applied to the host address, sign-extended to pointer
+     * width -- not added to the guest address in 32 bits. Added in 32 bits, a
+     * base near zero with a negative displacement (a null pointer read at a
+     * negative offset, which C++ downcasts do produce) wraps to the top of the
+     * guest space and lands outside every allocation; applied here it reaches
+     * into the leading slack, where a wild access can do no harm. */
+    return (uint8_t *)(g_membias[b >> 16] + b + (uintptr_t)(intptr_t)o);
+}
+RT_INLINE uint32_t ld8_o(uint32_t b, int32_t o)  { return *host_ptr_o(b, o); }
+RT_INLINE uint32_t ld16_o(uint32_t b, int32_t o) { return bswap16(RD(uint16_t, host_ptr_o(b, o))); }
+RT_INLINE uint32_t ld32_o(uint32_t b, int32_t o) { return bswap32(RD(uint32_t, host_ptr_o(b, o))); }
+RT_INLINE uint64_t ld64_o(uint32_t b, int32_t o) { return bswap64(RD(uint64_t, host_ptr_o(b, o))); }
+RT_INLINE void st8_o(uint32_t b, int32_t o, uint8_t v)   { *host_ptr_o(b, o) = v; }
+RT_INLINE void st16_o(uint32_t b, int32_t o, uint16_t v) { WR(uint16_t, host_ptr_o(b, o), bswap16(v)); }
+RT_INLINE void st32_o(uint32_t b, int32_t o, uint32_t v) { WR(uint32_t, host_ptr_o(b, o), bswap32(v)); }
+RT_INLINE void st64_o(uint32_t b, int32_t o, uint64_t v) { WR(uint64_t, host_ptr_o(b, o), bswap64(v)); }
+
 RT_INLINE double ldf32(uint32_t a) { uint32_t v = ld32(a); float f; memcpy(&f, &v, 4); return f; }
 RT_INLINE void stf32(uint32_t a, double d) { float f = (float)d; uint32_t v; memcpy(&v, &f, 4); st32(a, v); }
+RT_INLINE double ldf32_o(uint32_t b, int32_t o) { uint32_t v = ld32_o(b, o); float f; memcpy(&f, &v, 4); return f; }
+RT_INLINE void stf32_o(uint32_t b, int32_t o, double d) { float f = (float)d; uint32_t v; memcpy(&v, &f, 4); st32_o(b, o, v); }
 
 /* Hardware register access (GX FIFO, VI, PI, ...) — implemented by the runtime. */
 uint32_t mmio_ld8(uint32_t a);
@@ -115,6 +142,16 @@ RT_INLINE void chk_st16(uint32_t a, uint16_t v) { if (IS_HW(a)) mmio_st16(a, v);
 RT_INLINE void chk_st32(uint32_t a, uint32_t v) { if (IS_HW(a)) mmio_st32(a, v); else st32(a, v); }
 RT_INLINE void chk_st64(uint32_t a, uint64_t v) { if (IS_HW(a)) mmio_st64(a, v); else st64(a, v); }
 RT_INLINE void chk_stf32(uint32_t a, double v)  { if (IS_HW(a)) mmio_stf32(a, v); else stf32(a, v); }
+/* the same, with the displacement kept apart; see host_ptr_o */
+RT_INLINE uint32_t chk_ld8_o(uint32_t b, int32_t o)  { uint32_t a = b + (uint32_t)o; return IS_HW(a) ? mmio_ld8(a)  : ld8_o(b, o); }
+RT_INLINE uint32_t chk_ld16_o(uint32_t b, int32_t o) { uint32_t a = b + (uint32_t)o; return IS_HW(a) ? mmio_ld16(a) : ld16_o(b, o); }
+RT_INLINE uint32_t chk_ld32_o(uint32_t b, int32_t o) { uint32_t a = b + (uint32_t)o; return IS_HW(a) ? mmio_ld32(a) : ld32_o(b, o); }
+RT_INLINE uint64_t chk_ld64_o(uint32_t b, int32_t o) { uint32_t a = b + (uint32_t)o; return IS_HW(a) ? mmio_ld64(a) : ld64_o(b, o); }
+RT_INLINE void chk_st8_o(uint32_t b, int32_t o, uint8_t v)   { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) mmio_st8(a, v);  else st8_o(b, o, v); }
+RT_INLINE void chk_st16_o(uint32_t b, int32_t o, uint16_t v) { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) mmio_st16(a, v); else st16_o(b, o, v); }
+RT_INLINE void chk_st32_o(uint32_t b, int32_t o, uint32_t v) { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) mmio_st32(a, v); else st32_o(b, o, v); }
+RT_INLINE void chk_st64_o(uint32_t b, int32_t o, uint64_t v) { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) mmio_st64(a, v); else st64_o(b, o, v); }
+RT_INLINE void chk_stf32_o(uint32_t b, int32_t o, double d) { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) chk_stf32(a, d); else stf32_o(b, o, d); }
 #define chk_ld16_le ld16_le
 #define chk_ld32_le ld32_le
 #define chk_st16_le st16_le
