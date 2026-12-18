@@ -847,6 +847,16 @@ Starting point: 1.1 FPS, with time split rendering ~51 % (reading GX vertices
 ~25 %, writing GPU vertices and batching ~26 %), recompiled guest code ~40 %,
 everything else ~9 %.
 
+> **Correction (same day).** The table below treats these costs as additive on
+> one timeline. They are not: on the New 3DS `gx_feed` — and with it the whole
+> vertex path and draw submission — runs on the **GX thread on core 2**
+> (`hw.c`, `plat_gx_thread_start`), in parallel with the guest game on core 0.
+> The percentages are each thread's busy time over wall time, so they may
+> overlap rather than sum, and which core is the critical path is **not known
+> without a fresh measurement**. Read the rows as a rough bound, not a
+> subtraction. What does not depend on the model: 1.1 → 15 FPS is 13.6×, and
+> no single lever below is near that.
+
 | Scenario | Remaining time | FPS |
 |---|---|---|
 | Today | 100 % | 1.1 |
@@ -899,3 +909,48 @@ Ranked by evidence, not by appeal:
 | `-fno-trapping-math`, `-fno-math-errno`, `-fno-signed-zeros`, `-fipa-pta` | All byte-identical to `-O2` |
 | `-funroll-loops` | Worse: 465 → 555 instructions |
 | Perfect the GPU transform | Measured 4,646 → 0 fallbacks bought 1.0 → 1.1 FPS (§9) |
+
+---
+
+## 12. Resolution and the New 3DS
+
+Two things people reasonably expect to be free wins. Both are already taken.
+
+### 12.1 Rendering is already below native, and the GPU is idle anyway
+
+The Wii EFB is 640×528. This renders it at `RT_SCALE 0.75` into a 512×512 VRAM
+texture — **480×396** — and scales that to the 400×240 top screen
+(`gfx_c3d.c`, `EFB_W`/`EFB_H`/`RT_SIZE`/`RT_SCALE`).
+
+Lowering it further would not help. Resolution is a **fill-rate** cost, and
+§2.1 measured **GPU wait at 0–1 %**: the GPU is already idle waiting for the
+CPU. This is a CPU-bound workload, so fewer pixels buys nothing.
+
+The same fact points the other way: **there is free image quality here.** The
+GPU has headroom, so `RT_SCALE` could go up at little or no FPS cost — though
+past 0.8 the target no longer fits in 512×512 and `RT_SIZE` would have to
+become 1024, which costs 4 MB of the 6 MB VRAM.
+
+The one resolution-dependent CPU cost worth measuring is **EFB copies**, which
+scale with pixels and involve a GPU/CPU sync.
+
+### 12.2 The New 3DS is already fully exploited
+
+It is New-3DS-only by necessity — `SystemModeExt: 178MB` in the RSF, it does
+not fit on an Old 3DS — and the build already takes everything that buys:
+
+| Feature | Where |
+|---|---|
+| 804 MHz clock | `CpuSpeed: 804MHz` in the RSF **and** `osSetSpeedupEnable(true)`, first line of `main` |
+| L2 cache | `EnableL2Cache: true` in the RSF, and the same call |
+| Extended memory | `SystemMode: 64MB`, `SystemModeExt: 178MB` |
+| Second core | GX thread pinned to core 2; `plat_cpu_count()` returns 2 |
+
+So the 804 MHz is not being left on the table, and the work is already spread
+over two cores.
+
+**The one lever not used is core 1.** On the New 3DS an app may take up to
+~80 % of the system core via `APT_SetAppCpuTimeLimit`, which is never called —
+only `APT_CheckNew3DS` is. That is a potential third core. Whether it is worth
+the complexity depends on which core is actually the critical path, which
+§11's correction says is unknown until someone runs the thing.
