@@ -5,12 +5,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-uint8_t *g_memmap[65536];
+uintptr_t g_membias[65536];
 static uint8_t page[0x10000 + 64];
 
 /* every guest page is the same scratch page: any address is valid, and the
  * aliasing both variants see is identical */
-static void map_all(void) { for (int i = 0; i < 65536; i++) g_memmap[i] = page; }
+static void map_all(void)
+{
+    for (uint32_t i = 0; i < 65536; i++)
+        g_membias[i] = (uintptr_t)page - ((uintptr_t)i << 16);
+}
 
 uint32_t mmio_ld8(uint32_t a)  { return a & 0xFF; }
 uint32_t mmio_ld16(uint32_t a) { return a & 0xFFFF; }

@@ -27,7 +27,7 @@ int rt_debug_flag(const char *n) { (void)n; return 0; }
 int gfx_cpu_tl(void) { return 1; }
 void rt_log(const char *f, ...) { (void)f; }
 void rt_fatal(const char *f, ...) { (void)f; exit(2); }
-uint8_t *g_memmap[65536];
+uintptr_t g_membias[65536];
 static uint32_t g_need_tex, g_need_chan;
 
 GXState g_gx;
@@ -138,7 +138,7 @@ int main(void)
 {
     static uint8_t mem[0x10000];
     for (int i = 0; i < 65536; i++)
-        g_memmap[i] = mem;
+        g_membias[i] = (uintptr_t)mem - ((uintptr_t)i << 16);
 
     long poison_fields = 0;
     long checked = 0, skipped_outputs = 0, proved_skipped = 0, expansions = 0,

@@ -42,6 +42,13 @@ out = lift_function(P(), fn, {BASE+entry, BASE+callee}, {}, ())
 open(sys.argv[5], "w").write("\n".join(out) + "\n")
 '''
 
+def harness_for(tree):
+    """Each tree carries its own harness: a change to the runtime headers --
+    the shape of the guest page table, say -- has to be matched by the stubs."""
+    own = os.path.join(tree, "tools", "lifter", "harness.c")
+    return own if os.path.exists(own) else os.path.join(HERE, "harness.c")
+
+
 def build(tree, asm, workdir, tag):
     """Lift the program in `asm` with the recompiler in `tree`, build it."""
     o, binf = f"{workdir}/{tag}.o", f"{workdir}/{tag}.bin"
@@ -66,7 +73,7 @@ def build(tree, asm, workdir, tag):
            "-I", f"{tree}/runtime/include",
            f"-DENTRY_SYM=f_{BASE + syms['k']:08X}",
            f"-DCALLEE_SYM=f_{BASE + syms['f_callee']:08X}",
-           f'-DGEN_FILE="{gen}"', f"{HERE}/harness.c", "-o", exe, "-lm")
+           f'-DGEN_FILE="{gen}"', harness_for(tree), "-o", exe, "-lm")
     if r.returncode:
         return None, "cc: " + r.stderr[-1500:]
     return exe, None

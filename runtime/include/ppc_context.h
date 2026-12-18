@@ -22,7 +22,7 @@ static inline uint32_t ppc_clz(uint32_t v) { return v ? __builtin_clz(v) : 32; }
 #endif
 
 /* Recompiled functions take the guest context as a restrict pointer. Guest
- * memory is a separate allocation reached through g_memmap, never the host
+ * memory is a separate allocation reached through g_membias, never the host
  * context struct, so no guest store can touch *c -- but a store through a
  * uint8_t * may alias anything as far as the compiler knows, which forced it
  * to write back and reload c->r[] around every one of the ~468,000 guest
@@ -55,9 +55,14 @@ typedef struct PPCContext {
 /* Guest address -> host pointer, 64 KiB pages. Unmapped pages (including the
  * hardware register ranges, for accesses the lifter couldn't see statically)
  * point at a small shared scratch page. */
-extern uint8_t *g_memmap[65536];
+/* Guest page -> host, biased so the page offset need not be masked out of the
+ * guest address: for a page mapped at `host`, g_membias[page] is
+ * (uintptr_t)host - (page << 16), so g_membias[a >> 16] + a is the host
+ * address.  Unsigned, so the wrap is defined.  The bias saves one ARM
+ * instruction on each of the 468,000 guest accesses in the generated code. */
+extern uintptr_t g_membias[65536];
 
-RT_INLINE uint8_t *host_ptr(uint32_t a) { return g_memmap[a >> 16] + (a & 0xFFFF); }
+RT_INLINE uint8_t *host_ptr(uint32_t a) { return (uint8_t *)(g_membias[a >> 16] + a); }
 
 RT_INLINE uint32_t ROTL32(uint32_t x, uint32_t n) { n &= 31; return n ? (x << n) | (x >> (32 - n)) : x; }
 

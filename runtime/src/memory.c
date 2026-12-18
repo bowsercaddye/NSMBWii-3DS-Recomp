@@ -6,7 +6,7 @@
 #include <3ds.h>
 #endif
 
-uint8_t *g_memmap[65536];
+uintptr_t g_membias[65536];
 uint8_t *g_mem1, *g_mem2;
 static uint8_t *s_scratch;     /* 64 KiB (+ slack for accesses straddling the end) */
 static uint8_t *s_locked_cache;
@@ -14,10 +14,15 @@ static uint8_t *s_locked_cache;
 #define MEM1_SIZE 0x01800000u
 #define MEM2_SIZE 0x04000000u
 
+static void set_page(uint32_t page, uint8_t *host)
+{
+    g_membias[page] = (uintptr_t)host - ((uintptr_t)page << 16);
+}
+
 static void map(uint32_t guest, uint8_t *host, uint32_t size)
 {
     for (uint32_t off = 0; off < size; off += 0x10000)
-        g_memmap[(guest + off) >> 16] = host + off;
+        set_page((guest + off) >> 16, host + off);
 }
 
 int mem_init(void)
@@ -39,8 +44,8 @@ int mem_init(void)
         rt_log("mem_init: out of host memory (need ~90 MiB, New 3DS required)");
         return -1;
     }
-    for (int i = 0; i < 65536; i++)
-        g_memmap[i] = s_scratch;
+    for (uint32_t i = 0; i < 65536; i++)
+        set_page(i, s_scratch);
     /* physical, cached (0x8/0x9) and uncached (0xC/0xD) views */
     map(0x00000000, g_mem1, MEM1_SIZE);
     map(0x80000000, g_mem1, MEM1_SIZE);

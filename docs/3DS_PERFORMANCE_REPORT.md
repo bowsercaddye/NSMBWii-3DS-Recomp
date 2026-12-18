@@ -621,7 +621,43 @@ look at, in the order they decide things:
 - `[tl] V vertices per frame` — with the per-vertex costs in §8.2 this says how
   much of the frame the transform can possibly account for.
 
-### 8.5 Next, in order
+### 8.5 Round of 2026-12-18: the generated code
+
+With no way to run the game, this round worked against two new tools in
+`tools/lifter/` (see its README): `codegen_cost.py`, which lifts representative
+PowerPC kernels and counts the ARMv6k instructions GCC emits, and
+`difftest.py`, which checks that two versions of the recompiler produce
+programs that behave identically on random inputs.
+
+| Change | Measured | Verified by |
+|---|---|---|
+| P3.2: the condition register held in a local where that pays, flushed where the context becomes observable | compare-heavy leaf 85 -> 63 instructions, 13 -> 5 stores; no kernel regresses | 400 random programs x 5 starting states; six deliberate breakages each caught |
+| The guest page table biased by its page number, so a guest access needs no mask: `g_membias[a >> 16] + a` | all six kernels smaller, 545 -> 504 instructions (-7.5%) across them | 20 M addresses over every mapped region agree with the old formula (`tools/lifter/biascheck.c`); 200 random programs |
+
+P8 (plain accessors for `r1`/`r2`/`r13` bases) turned out to be implemented
+already, in `Lifter.acc()`.
+
+Two leads this round measured but did **not** act on, both recorded here with
+their ceiling so the next round can judge them:
+
+- **The paired-single mirror.** Every scalar float op and every `lfs` writes
+  both `c->f[n].d` and `c->ps1[n]`, 16 bytes where 8 would do. Dropping the
+  mirror entirely takes the matrix kernel from 159 to 149 instructions and from
+  23 stores to 13, so it is worth about 40% of that kernel's store traffic. It
+  was not done because whether the Gekko duplicates a single-precision result
+  into `ps1` or leaves it undefined decides whether this is sound, and that
+  could not be checked here. `lfs` does duplicate, so a sound version needs to
+  know which FPRs any paired-single instruction in the program reads.
+- **The page-table load.** Replacing the lookup with a flat base takes the six
+  kernels from 545 to 479 instructions, so the bias above captured 41 of those
+  66. The rest needs the lookup hoisted out of a group of accesses sharing a
+  base register, which is sound only because each region is one contiguous
+  allocation (`host_ptr(a + d) == host_ptr(a) + d` within a region) -- and
+  changes behaviour for a base within 32 KiB of a region edge. Both regions
+  would need slack at each end first, and `difftest.py` would need to model the
+  real regions rather than mapping every page onto one.
+
+### 8.6 Next, in order
 
 1. **Measure.** `[prof]`, `[frame]` and `[tl]` in `cpu_tl` mode over the four
    scenes of §6.4, with Azahar at 300% CPU and New 3DS mode on. Everything
