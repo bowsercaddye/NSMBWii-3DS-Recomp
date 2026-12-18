@@ -38,6 +38,13 @@ CFLAGS  += $(INCLUDE) -D__3DS__
 ifeq ($(TRACE),1)
 CFLAGS  += -DRT_TRACE_ENABLED
 endif
+# TRACE=0 drops the function-entry trace ring as well. It costs +12.5 %
+# instructions across the generated code (see RT_TRACE in ppc_context.h); the
+# cost is paid by default because a crash report without a guest backtrace is
+# hard to act on. Turn it off to measure, or once the build is stable.
+ifeq ($(TRACE),0)
+CFLAGS  += -DRT_NO_TRACE
+endif
 ASFLAGS := -g $(ARCH)
 LDFLAGS  = -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--gc-sections
 

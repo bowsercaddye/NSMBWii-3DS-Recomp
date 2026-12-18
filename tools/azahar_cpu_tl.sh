@@ -69,7 +69,12 @@ fi
 say "compiling for the 3DS"
 # cia builds the cxi on the way, so this gets both: Azahar loads the .cxi
 # directly, and the .cia is what installs on real hardware.
-make cia -j"$(nproc)" || die "the build failed"
+#
+# TRACE=0 drops the guest function-entry trace: -11 % instructions across the
+# generated code, at the cost of the guest backtrace in a crash report. Keep it
+# on for a first run, turn it off once the thing is stable:
+#     TRACE=0 tools/azahar_cpu_tl.sh /c/nsmbw/nsmbwii.iso
+make cia -j"$(nproc)" TRACE="${TRACE:-}" || die "the build failed"
 CXI=$(ls -t *.cxi 2>/dev/null | head -1)
 [ -n "$CXI" ] || die "no .cxi was produced"
 CIA=$(ls -t *.cia 2>/dev/null | head -1)

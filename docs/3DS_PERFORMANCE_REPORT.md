@@ -1023,3 +1023,61 @@ absolute busy time alongside it.
 **Until that line exists, half of any optimization effort is likely to be
 spent on the core that is not the bottleneck.** That is the single highest
 -value thing left, and it costs one run.
+
+---
+
+## 14. The function-entry trace costs 11 % of the generated code
+
+Written 2026-12-18. `RT_TRACE(a)` writes the guest address into a ring buffer on
+entry to **every** guest function, and there are 39,007 of them. It exists so a
+crash report can list the last functions entered, which is worth real money on a
+build this young — but it was not possible to turn off, and the default build
+was paying for more of it than it got back.
+
+### 14.1 What it cost
+
+Measured with `tools/lifter/codegen_cost.py` on devkitARM 16.1.0, over the six
+kernels, on the 3DS code path **[measured]**:
+
+| | Instructions | Loads | Stores |
+|---|---|---|---|
+| With the trace (what the build got) | 523 | 128 | 96 |
+| Without it (`-DRT_NO_TRACE`) | **465** | **104** | **84** |
+| Change | **−11.1 %** | **−18.8 %** | **−12.5 %** |
+
+For scale: the whole §8 round — CR fields in locals, the biased page table, the
+D-form split — was 564 → 465, and it was measured *without* the trace. The two
+compose; this is the larger single item.
+
+The cost is per function *entry*, so it scales with call frequency rather than
+code size. Call-heavy C++ game code pays most.
+
+### 14.2 The part that was a bug
+
+The header read:
+
+```c
+#if defined(RT_TRACE_ENABLED) || defined(__3DS__)
+```
+
+so `__3DS__` forced the ring on and `-DRT_TRACE_ENABLED` was redundant there.
+The Makefile adds that flag only under `TRACE=1`, so a **default 3DS build wrote
+the ring on every function entry while the richer dump sites — the ones guarded
+by `RT_TRACE_ENABLED` rather than `RT_TRACE_RING` — were compiled out.** It paid
+the full price for part of the benefit, and nothing could switch it off.
+
+### 14.3 What changed
+
+The condition is now:
+
+```c
+#if defined(RT_TRACE_ENABLED) || (defined(__3DS__) && !defined(RT_NO_TRACE))
+```
+
+and `make TRACE=0` defines `RT_NO_TRACE`. **The default is unchanged** — the
+trace stays on, because a crash report without a guest backtrace is hard to act
+on and nothing here has been run yet. `TRACE=0` is for measuring, and for once
+the build is stable. `tools/azahar_cpu_tl.sh` passes `TRACE` through.
+
+All three configurations (default, `TRACE=1`, `TRACE=0`) compile clean under
+`-Wall -Wextra`; the dump sites compile out with the ring.

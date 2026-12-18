@@ -248,9 +248,16 @@ static inline void ppc_mcrfs(PPCContext *c, int d, int s) {
 static inline void ppc_dcbz(uint32_t a) { memset(host_ptr(a & ~31u), 0, 32); }
 
 /* Function-entry trace (build with -DRT_TRACE_ENABLED): ring buffer of the last
- * guest functions entered, dumped on fatal errors. */
-#if defined(RT_TRACE_ENABLED) || defined(__3DS__)
-/* on 3DS always: crash reports list the last guest functions entered */
+ * guest functions entered, dumped on fatal errors.
+ *
+ * The write is three memory accesses on entry to every guest function, and
+ * there are 39,007 of them. Measured with tools/lifter/codegen_cost.py it costs
+ * +12.5 % instructions, +23 % loads and +14 % stores across the generated code
+ * (465 -> 523 instructions over the kernels), so it is worth being able to turn
+ * off. "make TRACE=0" defines RT_NO_TRACE and drops it; the dump sites then
+ * compile out with it and a crash report loses the guest backtrace. */
+#if defined(RT_TRACE_ENABLED) || (defined(__3DS__) && !defined(RT_NO_TRACE))
+/* on 3DS unless RT_NO_TRACE: crash reports list the last guest functions entered */
 #define RT_TRACE_RING 1
 extern uint32_t g_trace_ring[1024];
 extern uint32_t g_trace_pos;
