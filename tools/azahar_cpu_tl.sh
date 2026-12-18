@@ -67,9 +67,12 @@ fi
 
 # --- 3. compile --------------------------------------------------------------
 say "compiling for the 3DS"
-make cxi -j"$(nproc)" || die "the build failed"
+# cia builds the cxi on the way, so this gets both: Azahar loads the .cxi
+# directly, and the .cia is what installs on real hardware.
+make cia -j"$(nproc)" || die "the build failed"
 CXI=$(ls -t *.cxi 2>/dev/null | head -1)
 [ -n "$CXI" ] || die "no .cxi was produced"
+CIA=$(ls -t *.cia 2>/dev/null | head -1)
 
 # --- 4. put the data where Azahar looks for it -------------------------------
 APP=$(cygpath -u "${APPDATA:?APPDATA is not set}" 2>/dev/null || echo "$APPDATA")
@@ -87,7 +90,8 @@ rm -f "$DATA/log.txt"       # so the log holds only this run
 say "ready"
 cat <<EOM
   Load this in Azahar:   $(pwd)/$CXI
-  First check Emulation -> Configure -> System:
+${CIA:+  Installable CIA:       $(pwd)/$CIA
+}  First check Emulation -> Configure -> System:
       New 3DS mode        ON
       CPU clock speed     300%
   Play a level for a minute or two, then quit and send back:
