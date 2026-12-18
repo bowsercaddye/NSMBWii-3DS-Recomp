@@ -39,6 +39,10 @@ static C3D_AttrInfo s_attr, s_attr_tl;
 static int s_cur_prog;            /* 0 passthrough, 1 GPU transform */
 static uint32_t s_tl_count[7];    /* primitives per path, mid-frame splits, GPU draws; per 120 frames */
 static uint32_t s_tl_verts[2];    /* GPU transform vertices, of them with an indirect lookup */
+/* batch_matches outcomes: generation fast path, signature compare that matched,
+ * signature compare that rejected. The middle one is the cost the generation
+ * counters are meant to avoid; the last is a genuine state change. */
+static uint32_t s_sig_path[3];
 static void batch_flush(void);
 
 /* GPU transform: vertex layout and uniform locations (vshader_tl.v.pica) */
@@ -1328,13 +1332,20 @@ static int batch_matches(int tl)
     /* "no_sig_split" puts a CPU batch back on the full signature and the XF
      * memory generation, to tell a rendering bug from this optimization */
     int full = tl || !split;
-    if (s_batch.sgen == g_gx_state_gen && (!full || s_batch.xgen == g_gx_xfmem_gen))
+    if (s_batch.sgen == g_gx_state_gen && (!full || s_batch.xgen == g_gx_xfmem_gen)) {
+        s_sig_path[0]++;
         return 1;
+    }
     current_sig();
-    if (full && s_batch.nsig != s_nsig)
+    if (full && s_batch.nsig != s_nsig) {
+        s_sig_path[2]++;
         return 0;
-    if (memcmp(s_batch.sig, s_sig, (size_t)(full ? s_nsig : s_nsig_regs) * 4))
+    }
+    if (memcmp(s_batch.sig, s_sig, (size_t)(full ? s_nsig : s_nsig_regs) * 4)) {
+        s_sig_path[2]++;
         return 0;
+    }
+    s_sig_path[1]++;
     s_batch.sgen = g_gx_state_gen;
     s_batch.xgen = g_gx_xfmem_gen;
     return 1;
@@ -1986,6 +1997,12 @@ void gfx_present(void)
                    (unsigned long)(g_gx_tl_stats[0] / nf),
                    (double)g_gx_tl_stats[1] / g_gx_tl_stats[0],
                    (double)g_gx_tl_stats[2] / g_gx_tl_stats[0]);
+        rt_log("[tl] batch state per frame: %lu matched by generation, %lu by comparing "
+               "%lu words, %lu real state changes",
+               (unsigned long)(s_sig_path[0] / nf), (unsigned long)(s_sig_path[1] / nf),
+               (unsigned long)(gfx_cpu_tl() ? s_nsig_regs : s_nsig),
+               (unsigned long)(s_sig_path[2] / nf));
+        memset(s_sig_path, 0, sizeof s_sig_path);
         memset(g_gx_tl_stats, 0, sizeof g_gx_tl_stats);
         memset(s_tl_verts, 0, sizeof s_tl_verts);
         struct mallinfo mi = mallinfo();
