@@ -115,24 +115,48 @@ RT_INLINE void chk_stf32(uint32_t a, double v)  { if (IS_HW(a)) mmio_stf32(a, v)
 #define chk_st16_le st16_le
 #define chk_st32_le st32_le
 
-static inline void ppc_set_cr0(PPCContext *c, uint32_t v) {
+/* Value-returning forms of the condition register writers.  The lifter uses
+ * these when it holds a CR field in a local, which lets the compiler keep the
+ * field in a register and drop the flag computations nothing reads -- see P3
+ * in docs/3DS_PERFORMANCE_REPORT.md.  The context-writing forms below are
+ * defined in terms of these, so there is one definition of each rule. */
+static inline crf_t ppc_cr_v(int lt, int gt, int eq, uint32_t so) {
+    crf_t r;
+    r.lt = (uint8_t)!!lt; r.gt = (uint8_t)!!gt; r.eq = (uint8_t)!!eq; r.so = (uint8_t)!!so;
+    return r;
+}
+static inline crf_t ppc_set_cr0_v(uint32_t v, uint32_t so) {
     int32_t s = (int32_t)v;
-    c->cr[0].lt = s < 0; c->cr[0].gt = s > 0; c->cr[0].eq = s == 0; c->cr[0].so = c->so;
+    return ppc_cr_v(s < 0, s > 0, s == 0, so);
+}
+static inline crf_t ppc_cmp_v(int32_t a, int32_t b, uint32_t so) {
+    return ppc_cr_v(a < b, a > b, a == b, so);
+}
+static inline crf_t ppc_cmpl_v(uint32_t a, uint32_t b, uint32_t so) {
+    return ppc_cr_v(a < b, a > b, a == b, so);
+}
+static inline crf_t ppc_fcmp_v(double a, double b) {
+    int un = isnan(a) || isnan(b);
+    return ppc_cr_v(!un && a < b, !un && a > b, !un && a == b, (uint32_t)un);
+}
+static inline crf_t ppc_cr_bits_v(uint32_t n) {
+    return ppc_cr_v(n >> 3 & 1, n >> 2 & 1, n >> 1 & 1, n & 1);
+}
+
+static inline void ppc_set_cr0(PPCContext *c, uint32_t v) {
+    c->cr[0] = ppc_set_cr0_v(v, c->so);
 }
 static inline void ppc_cmp(PPCContext *c, int f, int32_t a, int32_t b) {
-    c->cr[f].lt = a < b; c->cr[f].gt = a > b; c->cr[f].eq = a == b; c->cr[f].so = c->so;
+    c->cr[f] = ppc_cmp_v(a, b, c->so);
 }
 static inline void ppc_cmpl(PPCContext *c, int f, uint32_t a, uint32_t b) {
-    c->cr[f].lt = a < b; c->cr[f].gt = a > b; c->cr[f].eq = a == b; c->cr[f].so = c->so;
+    c->cr[f] = ppc_cmpl_v(a, b, c->so);
 }
 static inline void ppc_fcmp(PPCContext *c, int f, double a, double b) {
-    int un = isnan(a) || isnan(b);
-    c->cr[f].lt = !un && a < b; c->cr[f].gt = !un && a > b;
-    c->cr[f].eq = !un && a == b; c->cr[f].so = un;
+    c->cr[f] = ppc_fcmp_v(a, b);
 }
 static inline void ppc_set_cr1(PPCContext *c) {
-    uint32_t v = c->fpscr >> 28;
-    c->cr[1].lt = v >> 3 & 1; c->cr[1].gt = v >> 2 & 1; c->cr[1].eq = v >> 1 & 1; c->cr[1].so = v & 1;
+    c->cr[1] = ppc_cr_bits_v(c->fpscr >> 28);
 }
 static inline uint32_t ppc_get_cr(PPCContext *c) {
     uint32_t v = 0;
