@@ -513,3 +513,191 @@ Ordering rationale:
   (with S4's parallelism) moves it substantially.
 - A steady 60 FPS on a New 3DS is not something this plan can promise.
   30 FPS in most scenes is a realistic target to aim and measure for.
+
+---
+
+## 8. Round of 2026-12-17: the CPU transform path (`cpu_tl`)
+
+Aimed at the mode where `sdmc:/3ds/nsmbw/cpu_tl` exists and every draw takes
+the CPU transform, so the GPU transform of §5 does not apply. **None of this has
+been run on a console or in Azahar yet** — it is verified by a cross-compile for
+ARMv6k, a property test, and a microbenchmark under qemu, which models no cache
+and no SVC cost. Treat the frame-rate consequence as unknown until `log.txt`
+says otherwise.
+
+### 8.1 What changed
+
+| Change | Where | Verified by |
+|---|---|---|
+| The transform computes only the texgens and the colour channel a draw is sampled with (`gfx_cpu_need`), expanding the set for texgens that read another output | `gfx_c3d.c`, `gx_vertex.c` | `tools/test_transform.c` |
+| An unlit channel's colour is taken at the call site instead of through two calls per vertex | `gx_vertex.c` | same test, against the original `light_channel` |
+| A channel's colour and alpha are lit in one pass over its lights when both are configured alike | `gx_vertex.c` | same test, 35,190 combined-pass colours bit-identical |
+| A CPU batch is no longer compared against the XF memory generation; the state signature is split into registers and post matrices | `gfx_c3d.c` | reasoning only — see 8.3 |
+| Generation counters bump only when a register value actually changes | `gx.c` | reasoning only |
+| The guest context is a `restrict` pointer, so guest stores no longer force `c->r[]` to be reloaded | `ppc_context.h`, `recomp/lift.py` | ARM codegen; `setjmp` frames excluded |
+| `plat_time_us` converts ticks with a multiply instead of `__aeabi_uldivmod` | `platform_3ds.c` | ARM codegen |
+| Per-primitive profiling samples 1 primitive in 64, not 1 in 8 | `runtime.h` | — |
+| `[prof]`/`[tl]`/`[mem]` report every 10 s as well as every 120 frames, plus a `[frame]` histogram | `hle_os.c`, `gfx_c3d.c` | — |
+| Vertex loader narrowed to what the CPU transform reads: the texture coordinate slots and the normal nothing samples are left unwritten, and only `texmtx[0..ngen)` is copied. Only in `cpu_tl`, where `gfx_draw_raw` never takes a draw, so the GPU path is untouched. | 166 -> 131 ns per vertex at `ngen=1` on ARMv6k (qemu), about 7% of an unlit vertex | `tools/test_transform.c`: 2.36 M raw fields poisoned outside the read set without changing a single transform output, plus three deliberate breakages of the read set, each caught |
+
+### 8.2 Per-vertex cost after the change
+
+ARMv6k under qemu, three texgens set up, one channel sampled **[measured, but
+not on hardware]**:
+
+| Configuration | ns/vertex | vs unlit |
+|---|---|---|
+| unlit, no dual texgen | 333 | 1.00x |
+| unlit, dual texgen | 508 | 1.53x |
+| lit (1 light), no dual texgen | 739 | 2.22x |
+| lit (1 light), dual texgen | 921 | 2.77x |
+| unlit, 2 channels declared, 1 sampled | 329 | 0.99x |
+| unlit, 8 texgens set up, 3 sampled | 344 | 1.03x |
+| `load_vertex` alone (direct float attributes) | 127 | 0.38x |
+
+What this says:
+
+- **Lighting dominates.** One light more than doubles a vertex. It was 851 ns
+  before the combined pass, so that change is worth 13% on lit vertices and
+  more with several lights.
+- **The needed-output mask only pays where there is something to skip.** Eight
+  texgens set up now cost 1.03x three, where before the mask the same draw cost
+  about 2x **[measured]**. On draws that set up three or fewer it saves nothing.
+  How many NSMBW actually sets up is **still unmeasured**, and it decides
+  whether this change is worth anything in practice. The `[tl]` line now counts
+  it: "CPU transform: N primitives per frame, X texgens set up and Y computed
+  each". If X is at most 3, the mask's texgen half buys nothing on this game and
+  step 3 below matters more than it looks.
+- **`load_vertex` is 38% of an unlit vertex**, mostly clearing attribute slots
+  nothing reads. Narrowing it to the slots some texgen references is the
+  obvious next step and was deliberately not taken yet (8.4).
+
+The vertex loader itself now costs 131 ns instead of 166 at `ngen=1`. It is
+still about a third of an unlit vertex: what remains is the stream reads
+themselves, which cannot be skipped, because the pointer has to advance past
+every attribute the stream carries whether or not anything samples it.
+
+### 8.3 What is not verified
+
+The two changes that could show up as wrong textures or blending rather than a
+crash are reachable at run time, so one build can bisect them. Each is an empty
+file next to `log.txt`:
+
+| File | Effect |
+|---|---|
+| `no_need_mask` | the transform computes all eight texgens and both channels again |
+| `no_sig_split` | a CPU batch is compared against the full signature and the XF memory generation again |
+| `no_narrow_load` | the vertex loader fills in every texture coordinate slot, the whole normal and all eight matrix indices again |
+
+`-DRT_NO_RESTRICT` likewise reverts the lifter change, though that one would
+show as a crash or wrong behaviour, not wrong pixels.
+
+The batch signature split rests on an argument rather than a test: a CPU
+transform batch bakes its matrices into the vertices already written, and
+nothing in its GPU setup — TEV program, fragment ops, scissor, textures — is
+derived from XF memory. If that is wrong somewhere, `no_sig_split` says so
+immediately.
+
+### 8.4 Reading the log
+
+One run in `cpu_tl` mode writes everything the next round needs. The lines to
+look at, in the order they decide things:
+
+- `[frame] ... worst N us` — the frame time histogram. 15 fps means every frame
+  under 67 ms, so the bucket counts above 67000 are the answer to the actual
+  question, not the average.
+- `[prof]` — where the time goes: submission, transform, and the recompiled
+  game. If the game's own slot dominates, no amount of renderer work gets to
+  15 fps and the next round belongs in the recompiler (P3, P8).
+- `[tl] batch state per frame: A matched by generation, B by comparing N
+  words, C real state changes` — whether the generation counters and the
+  signature split did anything. B is the cost they exist to remove: if B is
+  still large next to A, the game is writing GX state between primitives that
+  the split does not cover, and widening it is the cheapest win left.
+- `[tl] per frame: D GPU draws for P primitives` — the batching rate. D close
+  to P means batching is failing and each draw carries its own setup.
+- `[tl] CPU transform: ... X texgens set up and Y computed each` — if X is at
+  most 3, the need mask's texgen half buys nothing on this game.
+- `[tl] V vertices per frame` — with the per-vertex costs in §8.2 this says how
+  much of the frame the transform can possibly account for.
+
+### 8.5 Round of 2026-12-18: the generated code
+
+With no way to run the game, this round worked against two new tools in
+`tools/lifter/` (see its README): `codegen_cost.py`, which lifts representative
+PowerPC kernels and counts the ARMv6k instructions GCC emits, and
+`difftest.py`, which checks that two versions of the recompiler produce
+programs that behave identically on random inputs.
+
+| Change | Measured | Verified by |
+|---|---|---|
+| P3.2: the condition register held in a local where that pays, flushed where the context becomes observable | compare-heavy leaf 85 -> 63 instructions, 13 -> 5 stores; no kernel regresses | 400 random programs x 5 starting states; six deliberate breakages each caught |
+| The guest page table biased by its page number, so a guest access needs no mask: `g_membias[a >> 16] + a` | all six kernels smaller, 545 -> 504 instructions (-7.5%) across them | 20 M addresses over every mapped region agree with the old formula (`tools/lifter/biascheck.c`); 200 random programs |
+| A D-form access keeps its base register and displacement apart, so the page lookup comes from the base alone and accesses off one base share it | 504 -> 452 instructions; cumulatively 567 -> 452 (-20%) over the six kernels, with the compare kernel -38% and the matrix kernel -28% | 400 random programs x 5 starting states against a harness that models real regions; `biascheck.c` checks every displacement stays inside an allocation; two deliberate breakages caught |
+
+Three items of the list above turned out to need nothing:
+
+- **P8** (plain accessors for `r1`/`r2`/`r13` bases) is implemented already, in
+  `Lifter.acc()`.
+- **P7** (paired-single loads and stores out of line) is implemented already:
+  `Lifter._psq` emits the inline float fast path and falls back to
+  `ppc_psq_l`/`ppc_psq_st` only for the quantized types. What P7 still suggests
+  beyond that -- HLE for `PSMTXConcat` and friends -- is untouched.
+- **P3.1** (the GPRs held in locals) is **measured not to pay**, which is worth
+  recording because it is the riskiest change the list proposes. Rewriting the
+  boundary-free kernels so every GPR they touch is a local, loaded at entry and
+  written back at each return, moves the six kernels from 452 instructions to
+  450: nothing. The aliasing that P3.1 was for is already gone, because the
+  context pointer is `restrict`-qualified (round of 2026-12-17), so GCC keeps
+  the guest registers in host registers by itself and explicit locals add
+  only the entry loads. P3.2, the condition register, was a separate matter
+  and did pay, because those writes are four bytes the compiler must keep
+  because something outside the function might read them.
+
+`-O3` produces byte-identical code to `-O2` on these kernels and `-Os` trades
+12 fewer instructions for 7 more stores, so the `-O2` in the Makefile stays.
+
+Also measured and dropped: interleaving `f[]` and `ps1[]` into one array of
+pairs, so a float op writes 16 contiguous bytes instead of two places 256 bytes
+apart. GCC emits the same instructions either way, and the two arrays together
+are 16 cache lines, so there was no locality argument left to test.
+
+Two leads this round measured but did **not** act on, both recorded here with
+their ceiling so the next round can judge them:
+
+- **The paired-single mirror.** Every scalar float op and every `lfs` writes
+  both `c->f[n].d` and `c->ps1[n]`, 16 bytes where 8 would do. Dropping the
+  mirror entirely takes the matrix kernel from 159 to 149 instructions and from
+  23 stores to 13, so it is worth about 40% of that kernel's store traffic. It
+  was not done because whether the Gekko duplicates a single-precision result
+  into `ps1` or leaves it undefined decides whether this is sound, and that
+  could not be checked here. `lfs` does duplicate, so a sound version needs to
+  know which FPRs any paired-single instruction in the program reads.
+This leaves one behavioural difference, and it is worth stating plainly. A
+D-form access now takes its page from the base register, so for a base within
+32 KiB of a region edge -- or in unmapped space next to one -- the displacement
+can land in a different place than before. Guest code with valid pointers never
+does this. What makes it safe rather than merely unlikely is that every region
+and the scratch page now carry `MEM_SLACK` (36 KiB) at each end, so such an
+address is still inside its own allocation and cannot reach the host heap.
+`biascheck.c` checks that for every page and the widest displacements. Writing
+it is what caught the one real bug in this round: adding the displacement to
+the guest address in 32 bits makes a base near zero with a negative
+displacement wrap to the top of the guest space and escape every allocation --
+a null pointer read at a negative offset, which C++ downcasts do produce. The
+displacement is applied to the host address instead, sign-extended to pointer
+width.
+
+### 8.6 Next, in order
+
+1. **Measure.** `[prof]`, `[frame]` and `[tl]` in `cpu_tl` mode over the four
+   scenes of §6.4, with Azahar at 300% CPU and New 3DS mode on. Everything
+   below is guesswork until then, including whether the renderer or the
+   recompiled game is the limit.
+2. **Confirm correctness** with the two switches above before building on any
+   of it.
+3. **Fuse `transform` and `to_rt`**, which currently write and re-read a
+   144-byte `GXVertex` per vertex.
+4. **Lighting** is the largest remaining per-vertex cost and has no cheap fix
+   left on the CPU; on the GPU transform path P2 moves it to the vertex shader,
+   which `cpu_tl` by definition cannot use.

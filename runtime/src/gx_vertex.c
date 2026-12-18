@@ -181,6 +181,9 @@ static struct {
     float mat[2][4], amb[2][4];
     uint32_t gen[8], post[8];
     uint32_t pnmtx, texmtx[8];              /* defaults from CP matidx */
+    uint32_t src_tex;                       /* bit i: raw tex coord i is read */
+    int src_nrm;                            /* any of nrm[0..2] is read */
+    int narrow;                             /* skip loading what nothing reads */
 } s_xp;
 
 static void unpack_rgba(uint32_t c, float *out);
@@ -231,6 +234,16 @@ static void build_vplan(int vat)
     pl->valid = 1;
 }
 
+#ifdef __3DS__
+static int narrow_load(void)
+{
+    static int v = -1;
+    if (v < 0)
+        v = gfx_cpu_tl() && !rt_debug_flag("no_narrow_load");
+    return v;
+}
+#endif
+
 static void setup_xf(void)
 {
     static int nolight = -1;
@@ -268,6 +281,28 @@ static void setup_xf(void)
         s_xp.texmtx[i] = BITS(g_gx.cp_matidx_a, 6 + 6 * i, 6);
     for (int i = 0; i < 4; i++)
         s_xp.texmtx[4 + i] = BITS(g_gx.cp_matidx_b, 6 * i, 6);
+
+    /* What the CPU transform will actually read of a loaded vertex. Only a
+     * regular texgen reads a raw source; emboss and color texgens read outputs
+     * transform() has already computed. Clearing the tex slots and the normal
+     * that nothing reads is most of load_vertex's cost, so when the CPU
+     * transform is the only consumer of a raw vertex -- which is exactly what
+     * cpu_tl means, since gfx_draw_raw then never takes a draw -- skip it. */
+    s_xp.src_tex = 0;
+    s_xp.src_nrm = s_xp.need_normal;
+    for (int i = 0; i < s_xp.ngen; i++) {
+        uint32_t type = BITS(s_xp.gen[i], 4, 3);
+        if (type >= 1 && type <= 3)
+            continue;
+        uint32_t row = BITS(s_xp.gen[i], 7, 5);
+        if (row >= 5 && row <= 12)
+            s_xp.src_tex |= 1u << (row - 5);
+        else if (row == 1 || row == 3 || row == 4)
+            s_xp.src_nrm = 1;
+    }
+#ifdef __3DS__
+    s_xp.narrow = narrow_load();
+#endif
 }
 
 static const VtxPlan *draw_setup(int vat)
@@ -289,7 +324,9 @@ static const uint8_t *load_vertex(const VtxPlan *pl, const uint8_t *p, RawVertex
 {
     uint8_t tmp[64];
     v->pnmtx = s_xp.pnmtx;
-    memcpy(v->texmtx, s_xp.texmtx, sizeof v->texmtx);
+    /* texgen i reads texmtx[i] only for i < ngen, and so does every backend */
+    memcpy(v->texmtx, s_xp.texmtx,
+           s_xp.narrow ? (size_t)s_xp.ngen * sizeof *s_xp.texmtx : sizeof v->texmtx);
     if (pl->pnmtx_direct)
         v->pnmtx = *p++ & 63;
     if (pl->texmtx_direct)
@@ -309,7 +346,7 @@ static const uint8_t *load_vertex(const VtxPlan *pl, const uint8_t *p, RawVertex
             if (pl->nrm.n == 3)
                 memset(v->nrm[1], 0, sizeof v->nrm[1] * 2);
         }
-    } else {
+    } else if (!s_xp.narrow || s_xp.src_nrm) {
         memset(v->nrm, 0, sizeof v->nrm);
     }
     for (int i = 0; i < 2; i++) {
@@ -321,16 +358,21 @@ static const uint8_t *load_vertex(const VtxPlan *pl, const uint8_t *p, RawVertex
             memset(v->col8[i], 255, 4);
         }
     }
+    /* a present attribute is read whether or not anything consumes it: the
+     * stream pointer has to advance past it either way */
+    const uint32_t stex = s_xp.narrow ? s_xp.src_tex : 0xFFu;
     for (uint32_t i = 0; i < pl->ntex; i++) {
         const Attr *at = &pl->tex[i];
-        v->tex[i][1] = 0;
-        if (at->type)
+        if (at->type) {
+            v->tex[i][1] = 0;
             at->rd(attr_ptr(at->type, &p, at->array, tmp, at->size), at->scale, at->n, v->tex[i]);
-        else
-            v->tex[i][0] = 0;
+        } else if ((stex >> i) & 1) {
+            v->tex[i][0] = v->tex[i][1] = 0;
+        }
     }
     for (uint32_t i = pl->ntex; i < 8; i++)
-        v->tex[i][0] = v->tex[i][1] = 0;
+        if ((stex >> i) & 1)
+            v->tex[i][0] = v->tex[i][1] = 0;
     return p;
 }
 
@@ -338,9 +380,19 @@ static const uint8_t *load_vertex(const VtxPlan *pl, const uint8_t *p, RawVertex
 
 static void mul34(uint32_t base, const float *in, float *out)   /* 3x4 matrix rows at xf base */
 {
-    for (int r = 0; r < 3; r++)
-        out[r] = xf(base + r * 4) * in[0] + xf(base + r * 4 + 1) * in[1] +
-                 xf(base + r * 4 + 2) * in[2] + xf(base + r * 4 + 3) * in[3];
+    /* one bounds mask and one base address for the whole matrix: the rows are
+     * contiguous, and every caller passes a base well inside XF memory */
+    const float *m = &g_gx.xf_memf[base & 0xFFF];
+    for (int r = 0; r < 3; r++, m += 4)
+        out[r] = m[0] * in[0] + m[1] * in[1] + m[2] * in[2] + m[3] * in[3];
+}
+
+/* eye space normal: the 3x3 normal matrix of a position matrix index */
+static void mul33n(uint32_t pnmtx, const float *in, float *out)
+{
+    const float *m = &g_gx.xf_memf[(0x400 + pnmtx * 3) & 0xFFF];
+    for (int r = 0; r < 3; r++, m += 3)
+        out[r] = m[0] * in[0] + m[1] * in[1] + m[2] * in[2];
 }
 
 static void normalize3(float *v)
@@ -376,6 +428,8 @@ typedef struct {
 
 static PLight s_light[8];
 static ChanComp s_comp[2][2];   /* channel, rgb/alpha */
+static int s_comp_alike[2];     /* the channel's two components light the same way */
+static int comp_alike(const ChanComp *a, const ChanComp *b);
 
 static void prep_lights(void)
 {
@@ -398,6 +452,8 @@ static void prep_lights(void)
                     c->idx[c->n++] = (uint8_t)i;
             used |= mask;
         }
+    for (int ch = 0; ch < 2; ch++)
+        s_comp_alike[ch] = comp_alike(&s_comp[ch][0], &s_comp[ch][1]);
     for (int i = 0; i < 8; i++) {
         if (!(used & (1u << i)))
             continue;
@@ -415,6 +471,42 @@ static void prep_lights(void)
     }
 }
 
+/* The per-light factor: attenuation and the diffuse term, which is all that
+ * depends on the light and the vertex. Shared by the two routines below so the
+ * attenuation cases live in one place. */
+static float light_factor(const ChanComp *c, const PLight *l, const float *pos, const float *nrm)
+{
+    float ldir[3], attn = 1.0f;
+    if (c->attnfn == 1) {                      /* specular */
+        ldir[0] = l->spec[0]; ldir[1] = l->spec[1]; ldir[2] = l->spec[2];
+        float nd = nrm[0] * ldir[0] + nrm[1] * ldir[1] + nrm[2] * ldir[2];
+        float h = nd >= 0 ? nrm[0] * l->dir[0] + nrm[1] * l->dir[1] + nrm[2] * l->dir[2] : 0;
+        if (h < 0) h = 0;
+        float ca = l->a[0] + l->a[1] * h + l->a[2] * h * h;
+        float da = l->k[0] + l->k[1] * h + l->k[2] * h * h;
+        attn = (ca < 0 ? 0 : ca) / (da != 0 ? da : 1);
+    } else if (c->attnfn == 3) {               /* spotlight with distance attenuation */
+        ldir[0] = l->pos[0] - pos[0]; ldir[1] = l->pos[1] - pos[1]; ldir[2] = l->pos[2] - pos[2];
+        float d2 = ldir[0] * ldir[0] + ldir[1] * ldir[1] + ldir[2] * ldir[2], d = sqrtf(d2);
+        if (d > 0) { float r = 1.0f / d; ldir[0] *= r; ldir[1] *= r; ldir[2] *= r; }
+        float cs = ldir[0] * l->dir[0] + ldir[1] * l->dir[1] + ldir[2] * l->dir[2];
+        if (cs < 0) cs = 0;
+        float ca = l->a[0] + l->a[1] * cs + l->a[2] * cs * cs;
+        float da = l->k[0] + l->k[1] * d + l->k[2] * d2;
+        attn = (ca < 0 ? 0 : ca) / (da != 0 ? da : 1);
+    } else {                                   /* none / directional */
+        ldir[0] = l->pos[0] - pos[0]; ldir[1] = l->pos[1] - pos[1]; ldir[2] = l->pos[2] - pos[2];
+        normalize3(ldir);
+    }
+    float k = attn;
+    if (c->diffuse) {
+        float nd = nrm[0] * ldir[0] + nrm[1] * ldir[1] + nrm[2] * ldir[2];
+        if (c->diffuse == 2 && nd < 0) nd = 0;
+        k *= nd;
+    }
+    return k;
+}
+
 /* lighting for one channel component set (rgb or alpha) */
 static void light_channel(const ChanComp *c, const float *vcol, const float *pos, const float *nrm, int alpha, float *out)
 {
@@ -428,34 +520,7 @@ static void light_channel(const ChanComp *c, const float *vcol, const float *pos
     float acc[4] = {amb[0], amb[1], amb[2], amb[3]};
     for (int j = 0; j < c->n; j++) {
         const PLight *l = &s_light[c->idx[j]];
-        float ldir[3], attn = 1.0f;
-        if (c->attnfn == 1) {                      /* specular */
-            ldir[0] = l->spec[0]; ldir[1] = l->spec[1]; ldir[2] = l->spec[2];
-            float nd = nrm[0] * ldir[0] + nrm[1] * ldir[1] + nrm[2] * ldir[2];
-            float h = nd >= 0 ? nrm[0] * l->dir[0] + nrm[1] * l->dir[1] + nrm[2] * l->dir[2] : 0;
-            if (h < 0) h = 0;
-            float ca = l->a[0] + l->a[1] * h + l->a[2] * h * h;
-            float da = l->k[0] + l->k[1] * h + l->k[2] * h * h;
-            attn = (ca < 0 ? 0 : ca) / (da != 0 ? da : 1);
-        } else if (c->attnfn == 3) {               /* spotlight with distance attenuation */
-            ldir[0] = l->pos[0] - pos[0]; ldir[1] = l->pos[1] - pos[1]; ldir[2] = l->pos[2] - pos[2];
-            float d2 = ldir[0] * ldir[0] + ldir[1] * ldir[1] + ldir[2] * ldir[2], d = sqrtf(d2);
-            if (d > 0) { float r = 1.0f / d; ldir[0] *= r; ldir[1] *= r; ldir[2] *= r; }
-            float cs = ldir[0] * l->dir[0] + ldir[1] * l->dir[1] + ldir[2] * l->dir[2];
-            if (cs < 0) cs = 0;
-            float ca = l->a[0] + l->a[1] * cs + l->a[2] * cs * cs;
-            float da = l->k[0] + l->k[1] * d + l->k[2] * d2;
-            attn = (ca < 0 ? 0 : ca) / (da != 0 ? da : 1);
-        } else {                                   /* none / directional */
-            ldir[0] = l->pos[0] - pos[0]; ldir[1] = l->pos[1] - pos[1]; ldir[2] = l->pos[2] - pos[2];
-            normalize3(ldir);
-        }
-        float k = attn;
-        if (c->diffuse) {
-            float nd = nrm[0] * ldir[0] + nrm[1] * ldir[1] + nrm[2] * ldir[2];
-            if (c->diffuse == 2 && nd < 0) nd = 0;
-            k *= nd;
-        }
+        float k = light_factor(c, l, pos, nrm);
         acc[0] += k * l->col[0];
         acc[1] += k * l->col[1];
         acc[2] += k * l->col[2];
@@ -463,6 +528,45 @@ static void light_channel(const ChanComp *c, const float *vcol, const float *pos
     }
     if (alpha) out[3] = mat[3] * clamp01(acc[3]);
     else for (int i = 0; i < 3; i++) out[i] = mat[i] * clamp01(acc[i]);
+}
+
+/* Both components of a channel in one pass over its lights. The colour and
+ * alpha components of a channel are usually given the same lights and the same
+ * diffuse and attenuation functions, and then the per-light factor is the same
+ * for both: computing it once halves the lighting work, which is the largest
+ * per-vertex cost there is (one light already doubles the cost of a vertex).
+ * Only the material and ambient colours still differ between the two. */
+static void light_channel_both(const ChanComp *rgb, const ChanComp *alpha, const float *vcol,
+                               const float *pos, const float *nrm, float *out)
+{
+    const float *mrgb = rgb->mat ? rgb->mat : vcol;
+    const float *malpha = alpha->mat ? alpha->mat : vcol;
+    const float *argb = rgb->amb ? rgb->amb : vcol;
+    const float *aalpha = alpha->amb ? alpha->amb : vcol;
+    float acc[4] = {argb[0], argb[1], argb[2], aalpha[3]};
+    for (int j = 0; j < rgb->n; j++) {
+        const PLight *l = &s_light[rgb->idx[j]];
+        float k = light_factor(rgb, l, pos, nrm);
+        acc[0] += k * l->col[0];
+        acc[1] += k * l->col[1];
+        acc[2] += k * l->col[2];
+        acc[3] += k * l->col[3];
+    }
+    out[0] = mrgb[0] * clamp01(acc[0]);
+    out[1] = mrgb[1] * clamp01(acc[1]);
+    out[2] = mrgb[2] * clamp01(acc[2]);
+    out[3] = malpha[3] * clamp01(acc[3]);
+}
+
+/* do the two components of a channel light identically? */
+static int comp_alike(const ChanComp *a, const ChanComp *b)
+{
+    if (a->lit != b->lit || a->n != b->n || a->diffuse != b->diffuse || a->attnfn != b->attnfn)
+        return 0;
+    for (int i = 0; i < a->n; i++)
+        if (a->idx[i] != b->idx[i])
+            return 0;
+    return 1;
 }
 
 /* regular texgen: a texture matrix times a position, normal, color or
@@ -485,11 +589,11 @@ static void texgen_regular(const RawVertex *in, int i, uint32_t info, float *o)
     }
     if (!form)
         src[2] = 1.0f;
-    uint32_t m = in->texmtx[i] * 4;
+    const float *m = &g_gx.xf_memf[(in->texmtx[i] * 4) & 0xFFF];
     float r[3];
-    r[0] = xf(m) * src[0] + xf(m + 1) * src[1] + xf(m + 2) * src[2] + xf(m + 3) * src[3];
-    r[1] = xf(m + 4) * src[0] + xf(m + 5) * src[1] + xf(m + 6) * src[2] + xf(m + 7) * src[3];
-    r[2] = proj ? xf(m + 8) * src[0] + xf(m + 9) * src[1] + xf(m + 10) * src[2] + xf(m + 11) * src[3] : 1.0f;
+    r[0] = m[0] * src[0] + m[1] * src[1] + m[2] * src[2] + m[3] * src[3];
+    r[1] = m[4] * src[0] + m[5] * src[1] + m[6] * src[2] + m[7] * src[3];
+    r[2] = proj ? m[8] * src[0] + m[9] * src[1] + m[10] * src[2] + m[11] * src[3] : 1.0f;
     if (s_xp.dual) {
         uint32_t post = s_xp.post[i];
         if (BITS(post, 8, 1))
@@ -505,7 +609,8 @@ void gx_texgen(const GXRawVertex *in, int i, float out[3])
     texgen_regular(in, i, s_xp.gen[i], out);
 }
 
-void gx_prep_lights(void) { prep_lights(); }
+static void prep_lights_cached(void);
+void gx_prep_lights(void) { prep_lights_cached(); }
 
 /* lit color of channel ch (rgb and alpha), needs gx_prep_lights() */
 void gx_light_color(const GXRawVertex *in, int ch, float out[4])
@@ -513,16 +618,64 @@ void gx_light_color(const GXRawVertex *in, int ch, float out[4])
     float p4[4] = {in->pos[0], in->pos[1], in->pos[2], 1.0f}, view[3], n[3] = {0, 0, 0};
     mul34(in->pnmtx * 4, p4, view);
     if (s_xp.need_normal) {
-        uint32_t nb = 0x400 + in->pnmtx * 3;
-        for (int r = 0; r < 3; r++)
-            n[r] = xf(nb + r * 3) * in->nrm[0][0] + xf(nb + r * 3 + 1) * in->nrm[0][1] + xf(nb + r * 3 + 2) * in->nrm[0][2];
+        mul33n(in->pnmtx, in->nrm[0], n);
         normalize3(n);
     }
-    light_channel(&s_comp[ch][0], in->col[ch], view, n, 0, out);
-    light_channel(&s_comp[ch][1], in->col[ch], view, n, 1, out);
+    if (s_comp_alike[ch])
+        light_channel_both(&s_comp[ch][0], &s_comp[ch][1], in->col[ch], view, n, out);
+    else {
+        light_channel(&s_comp[ch][0], in->col[ch], view, n, 0, out);
+        light_channel(&s_comp[ch][1], in->col[ch], view, n, 1, out);
+    }
 }
 
 int g_gx_debug_vertex;
+#ifdef __3DS__
+uint32_t g_gx_tl_stats[3];
+#endif
+
+/* Outputs the render backend will read of each transformed vertex. GX computes
+ * 8 texgens and 2 color channels; a backend usually samples far fewer, and a
+ * texgen is a matrix multiply per vertex. Backends that read everything leave
+ * these at "all". */
+static uint32_t s_need_tex = 0xFF, s_need_chan = 3;
+
+/* A needed texgen can depend on another output: emboss reads the texgen it is
+ * based on, a color texgen reads a lit color channel. */
+static void set_need(uint32_t tex, uint32_t chan)
+{
+    uint32_t ngen = (uint32_t)s_xp.ngen;
+    tex &= 0xFF;
+    for (int pass = 0; pass < 8; pass++) {
+        uint32_t add = 0;
+        for (uint32_t i = 0; i < ngen; i++) {
+            if (!((tex >> i) & 1))
+                continue;
+            uint32_t type = BITS(s_xp.gen[i], 4, 3);
+            if (type == 1)
+                add |= 1u << BITS(s_xp.gen[i], 12, 3);
+            else if (type == 2 || type == 3)
+                chan |= 1u << (type - 2);
+        }
+        add &= 0xFF;
+        if (!(add & ~tex))
+            break;
+        tex |= add;
+    }
+    s_need_tex = tex;
+    s_need_chan = chan & 3;
+}
+
+/* lights and channel components only change with the transform state */
+static void prep_lights_cached(void)
+{
+    static uint32_t gen = ~0u, xgen = ~0u;
+    if (gen == g_gx_state_gen && xgen == g_gx_xfmem_gen)
+        return;
+    prep_lights();
+    gen = g_gx_state_gen;
+    xgen = g_gx_xfmem_gen;
+}
 
 static void transform(const RawVertex *in, GXVertex *out)
 {
@@ -546,31 +699,49 @@ static void transform(const RawVertex *in, GXVertex *out)
     /* normal (eye space) */
     float n[3] = {0, 0, 0};
     if (s_xp.need_normal) {
-        uint32_t nb = 0x400 + in->pnmtx * 3;
-        for (int r = 0; r < 3; r++)
-            n[r] = xf(nb + r * 3) * in->nrm[0][0] + xf(nb + r * 3 + 1) * in->nrm[0][1] + xf(nb + r * 3 + 2) * in->nrm[0][2];
+        mul33n(in->pnmtx, in->nrm[0], n);
         normalize3(n);
     }
 
-    /* color channels */
+    /* color channels. An unlit channel is just the material colour, from the
+     * register or from the vertex: taking that here saves two calls per vertex
+     * on the draws that are not lit, which is most of them. */
     for (int ch = 0; ch < 2; ch++) {
         float *o = out->color[ch];
-        if (ch >= s_xp.nchan) {
+        if (ch >= s_xp.nchan || !((s_need_chan >> ch) & 1)) {
             o[0] = o[1] = o[2] = o[3] = 0;
             continue;
         }
-        light_channel(&s_comp[ch][0], in->col[ch], view, n, 0, o);
-        light_channel(&s_comp[ch][1], in->col[ch], view, n, 1, o);
+        const ChanComp *rgb = &s_comp[ch][0], *alpha = &s_comp[ch][1];
+        if (!rgb->lit && !alpha->lit) {
+            const float *crgb = rgb->mat ? rgb->mat : in->col[ch];
+            const float *ca = alpha->mat ? alpha->mat : in->col[ch];
+            o[0] = crgb[0];
+            o[1] = crgb[1];
+            o[2] = crgb[2];
+            o[3] = ca[3];
+            continue;
+        }
+        if (s_comp_alike[ch])
+            light_channel_both(rgb, alpha, in->col[ch], view, n, o);
+        else {
+            light_channel(rgb, in->col[ch], view, n, 0, o);
+            light_channel(alpha, in->col[ch], view, n, 1, o);
+        }
     }
 
     /* texture coordinate generation */
     int ngen = s_xp.ngen;
-    for (int i = ngen; i < 8; i++) {
+    for (int i = 0; i < 8; i++) {
+        if (i < ngen && ((s_need_tex >> i) & 1))
+            continue;
         float *o = out->tex[i];
         o[0] = o[1] = 0;
         o[2] = 1;
     }
     for (int i = 0; i < ngen; i++) {
+        if (!((s_need_tex >> i) & 1))
+            continue;
         float *o = out->tex[i];
         uint32_t info = s_xp.gen[i];
         uint32_t type = BITS(info, 4, 3);
@@ -679,7 +850,27 @@ void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
 #endif
     {
         PROF_SBEGIN(tl);
-        prep_lights();
+#ifdef __3DS__
+        {
+            /* only the texgens and the color channel this draw is sampled with;
+             * "no_need_mask" computes all of them again, to tell a rendering
+             * bug from this optimization */
+            static int mask = -1;
+            if (mask < 0)
+                mask = !rt_debug_flag("no_need_mask");
+            if (mask) {
+                GXCpuNeed need;
+                gfx_cpu_need(&need);
+                set_need(need.tex, need.chan);
+            } else {
+                set_need(0xFF, 3);
+            }
+            g_gx_tl_stats[0]++;
+            g_gx_tl_stats[1] += (uint32_t)s_xp.ngen;
+            g_gx_tl_stats[2] += (uint32_t)__builtin_popcount(s_need_tex & ((1u << s_xp.ngen) - 1));
+        }
+#endif
+        prep_lights_cached();
         for (uint32_t i = 0; i < count; i++)
             transform(&s_raw[i], &s_verts[i]);
         PROF_SEND(tl, PROF_TL);

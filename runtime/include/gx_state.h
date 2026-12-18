@@ -127,6 +127,20 @@ void gfx_draw_triangles(const GXVertex *v, uint32_t count);   /* count vertices,
 /* model space vertices, transformed by the GPU; 0: the draw needs the CPU
  * transform (color and emboss texgens) */
 int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uint32_t nidx, int texmtx_direct);
+/* What the fragment pipeline will actually read of a transformed vertex. The
+ * PICA samples at most 3 texture coordinates and one rasterized color channel,
+ * where GX computes up to 8 texgens and 2 channels; the CPU transform skips
+ * the rest. Derived from the TEV stage configuration only. */
+typedef struct {
+    uint32_t tex;      /* bit i: texgen i is sampled */
+    uint32_t chan;     /* bit i: color channel i is rasterized */
+} GXCpuNeed;
+void gfx_cpu_need(GXCpuNeed *need);
+/* CPU transform counters: primitives, texgens set up, texgens actually
+ * computed. Says whether narrowing the transform to the sampled outputs is
+ * worth anything on this game's draws, which decides where to optimize next. */
+extern uint32_t g_gx_tl_stats[3];
+int gfx_cpu_tl(void);
 #endif
 void gfx_efb_copy(uint32_t trigger);                         /* BP 0x52 */
 void gfx_present(void);

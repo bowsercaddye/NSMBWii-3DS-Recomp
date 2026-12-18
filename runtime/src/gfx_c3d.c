@@ -39,6 +39,10 @@ static C3D_AttrInfo s_attr, s_attr_tl;
 static int s_cur_prog;            /* 0 passthrough, 1 GPU transform */
 static uint32_t s_tl_count[7];    /* primitives per path, mid-frame splits, GPU draws; per 120 frames */
 static uint32_t s_tl_verts[2];    /* GPU transform vertices, of them with an indirect lookup */
+/* batch_matches outcomes: generation fast path, signature compare that matched,
+ * signature compare that rejected. The middle one is the cost the generation
+ * counters are meant to avoid; the last is a genuine state change. */
+static uint32_t s_sig_path[3];
 static void batch_flush(void);
 
 /* GPU transform: vertex layout and uniform locations (vshader_tl.v.pica) */
@@ -1063,6 +1067,47 @@ static void ind_coord(const IndUnit *iu, const float *tc, float *s, float *t)
     *t = (iu->m[1][0] * ic[0] + iu->m[1][1] * ic[1] + iu->m[1][2] * ic[2]) * k * iu->inv_h;
 }
 
+/* Which texgens and which rasterized color channel a primitive will actually
+ * be drawn with, from the TEV stage configuration alone: no texture lookups,
+ * so this is cheap enough to ask per primitive, and the answer only changes
+ * when a BP register does. The CPU transform uses it to skip the texgens and
+ * the color channel nothing samples (gx_vertex.c). The unit and channel rules
+ * mirror setup_textures below, which decides the same thing for the GPU. */
+void gfx_cpu_need(GXCpuNeed *need)
+{
+    static GXCpuNeed s_cache;
+    static uint32_t s_cache_gen = ~0u;
+    if (s_cache_gen != g_gx_state_gen) {
+        uint32_t gen = g_gx.bp[BP_GENMODE];
+        int nstages = (int)BITS(gen, 10, 4) + 1, nind = (int)BITS(gen, 16, 3);
+        int used[8] = {0}, nunits = 0, use_chan[2] = {0, 0};
+        uint32_t tex = 0;
+        for (int s = 0; s < nstages; s++) {
+            uint32_t tref = g_gx.bp[BP_TREF(s)] >> ((s & 1) * 12);
+            uint32_t map = BITS(tref, 0, 3), coord = BITS(tref, 3, 3);
+            uint32_t en = BITS(tref, 6, 1), chan = BITS(tref, 7, 3);
+            if (chan < 2)
+                use_chan[chan] = 1;
+            if (!en || used[map] || nunits >= 3)
+                continue;
+            used[map] = 1;
+            nunits++;
+            tex |= 1u << coord;
+            /* a stage whose coordinate comes from an indirect lookup reads the
+             * indirect texgen as well (setup_indirect) */
+            if (nind) {
+                uint32_t bt = BITS(g_gx.bp[0x10 + s], 0, 2);
+                if ((int)bt < nind)
+                    tex |= 1u << BITS(g_gx.bp[0x27], bt * 6 + 3, 3);
+            }
+        }
+        s_cache.tex = tex & 0xFF;
+        s_cache.chan = 1u << (use_chan[1] && !use_chan[0] ? 1 : 0);
+        s_cache_gen = g_gx_state_gen;
+    }
+    *need = s_cache;
+}
+
 static void setup_textures(DrawSetup *ds, float scale[3][2])
 {
     uint32_t gen = g_gx.bp[BP_GENMODE];
@@ -1147,9 +1192,15 @@ static void to_rt(const GXVertex *v, const DrawSetup *ds, const float scale[3][2
                 ind_coord(&ds->ind[u], v->tex[ds->ind[u].icoord], &s, &tt);
             } else {
                 const float *t = v->tex[ds->unit_coord[u]];
-                float q = t[2] != 0 ? t[2] : 1.0f;
-                s = t[0] / q;
-                tt = t[1] / q;
+                float q = t[2];
+                if (q == 1.0f || q == 0.0f) {   /* texgen without projection */
+                    s = t[0];
+                    tt = t[1];
+                } else {
+                    float r = 1.0f / q;
+                    s = t[0] * r;
+                    tt = t[1] * r;
+                }
             }
             o->tc[u][0] = s * scale[u][0];
             o->tc[u][1] = tt * scale[u][1];
@@ -1216,14 +1267,16 @@ typedef struct {
 
 static Batch s_batch;
 static uint32_t s_sig[SIG_MAX];
-static int s_nsig;
+static int s_nsig_regs, s_nsig;      /* registers only, and with the post matrices */
 static uint32_t s_sig_gen = ~0u, s_sig_xgen = ~0u;   /* counters s_sig was taken at */
 static int s_fallback = 3;      /* reason of the last CPU fallback */
 
-static int state_sig(uint32_t *k, int texmtx_direct)
+/* Register state a draw's GPU setup is derived from: BP (minus the token and
+ * EFB copy registers), the XF registers and the CP matrix indices. */
+static int state_sig_regs(uint32_t *k)
 {
     int n = 0;
-    k[n++] = (uint32_t)texmtx_direct;
+    k[n++] = 0;
     memcpy(&k[n], g_gx.bp, sizeof g_gx.bp);
     memset(&k[n + 0x45], 0, (0x53 - 0x45 + 1) * 4);    /* tokens, EFB copy setup */
     k[n + 0xFE] = 0;                                    /* BP write mask */
@@ -1232,14 +1285,21 @@ static int state_sig(uint32_t *k, int texmtx_direct)
     n += (int)(sizeof g_gx.xf_regs / 4);
     k[n++] = g_gx.cp_matidx_a;
     k[n++] = g_gx.cp_matidx_b;
+    return n;
+}
+
+/* The GPU transform reads the post matrices of its texgens as uniforms, so a
+ * change to one ends the batch. */
+static int state_sig_post(uint32_t *k)
+{
+    if (!(g_gx.xf_regs[XF_DUALTEX] & 1))
+        return 0;
     uint32_t ngen = g_gx.xf_regs[XF_NUM_TEXGENS] & 15;
-    int dual = g_gx.xf_regs[XF_DUALTEX] & 1;
+    int n = 0;
     for (uint32_t g = 0; g < ngen && g < 8; g++) {
-        if (dual) {
-            uint32_t post = BITS(g_gx.xf_regs[XF_POSTMTX0 + g], 0, 6);
-            memcpy(&k[n], &g_gx.xf_memf[0x500 + post * 4], 12 * 4);
-            n += 12;
-        }
+        uint32_t post = BITS(g_gx.xf_regs[XF_POSTMTX0 + g], 0, 6);
+        memcpy(&k[n], &g_gx.xf_memf[0x500 + post * 4], 12 * 4);
+        n += 12;
     }
     return n;
 }
@@ -1248,22 +1308,44 @@ static void current_sig(void)
 {
     if (s_sig_gen == g_gx_state_gen && s_sig_xgen == g_gx_xfmem_gen)
         return;
-    s_nsig = state_sig(s_sig, 0);
+    s_nsig_regs = state_sig_regs(s_sig);
+    s_nsig = s_nsig_regs + state_sig_post(s_sig + s_nsig_regs);
     s_sig_gen = g_gx_state_gen;
     s_sig_xgen = g_gx_xfmem_gen;
 }
 
-/* the open batch has the current state: no register written since it was
- * checked (most primitives), else compare signatures */
+/* The open batch has the current state: nothing it depends on written since it
+ * was checked (most primitives), else compare signatures.
+ *
+ * A CPU transform batch does not depend on XF memory: its matrices are already
+ * baked into the vertices that were written, and nothing in its GPU setup
+ * (TEV program, fragment ops, scissor, textures) is derived from them. XF
+ * memory is where the game writes a matrix per object, so counting it would
+ * send nearly every primitive down the slow path for nothing. */
 static int batch_matches(int tl)
 {
+    static int split = -1;
     if (!s_batch.open || s_batch.tl != tl)
         return 0;
-    if (s_batch.sgen == g_gx_state_gen && s_batch.xgen == g_gx_xfmem_gen)
+    if (split < 0)
+        split = !rt_debug_flag("no_sig_split");
+    /* "no_sig_split" puts a CPU batch back on the full signature and the XF
+     * memory generation, to tell a rendering bug from this optimization */
+    int full = tl || !split;
+    if (s_batch.sgen == g_gx_state_gen && (!full || s_batch.xgen == g_gx_xfmem_gen)) {
+        s_sig_path[0]++;
         return 1;
+    }
     current_sig();
-    if (s_batch.nsig != s_nsig || memcmp(s_batch.sig, s_sig, (size_t)s_nsig * 4))
+    if (full && s_batch.nsig != s_nsig) {
+        s_sig_path[2]++;
         return 0;
+    }
+    if (memcmp(s_batch.sig, s_sig, (size_t)(full ? s_nsig : s_nsig_regs) * 4)) {
+        s_sig_path[2]++;
+        return 0;
+    }
+    s_sig_path[1]++;
     s_batch.sgen = g_gx_state_gen;
     s_batch.xgen = g_gx_xfmem_gen;
     return 1;
@@ -1541,17 +1623,22 @@ static int tl_append(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx,
     return 1;
 }
 
+/* the "cpu_tl" switch keeps the transform on the CPU: then gfx_draw_raw never
+ * takes a draw, so the CPU transform is the only consumer of a loaded vertex */
+int gfx_cpu_tl(void)
+{
+    static int cpu_tl = -1;
+    if (cpu_tl < 0) {
+        cpu_tl = rt_debug_flag("cpu_tl");
+        rt_log("gfx: vertex transform on the %s", cpu_tl ? "CPU (cpu_tl)" : "GPU");
+    }
+    return cpu_tl;
+}
+
 int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uint32_t nidx, int texmtx_direct)
 {
-    static int cpu_tl = -1;       /* debug: sdmc:/3ds/nsmbw/cpu_tl keeps the transform on the CPU */
-    if (cpu_tl < 0) {
-        FILE *f = fopen("sdmc:/3ds/nsmbw/cpu_tl", "rb");
-        cpu_tl = f != NULL;
-        if (f)
-            fclose(f);
-    }
     (void)texmtx_direct;          /* texture matrix rows are per vertex */
-    if (cpu_tl || !nidx || nverts > 0xFFFF) {
+    if (gfx_cpu_tl() || !nidx || nverts > 0xFFFF) {
         s_tl_count[4]++;
         return 0;
     }
@@ -1892,16 +1979,31 @@ void gfx_present(void)
     s_frame++;
     g_progress++;
     g_gfx_stage = 0;
-    if (s_frame % 120 == 0) {
+    /* the same window as the [prof] line, so the counters and the frame rate
+     * they explain cover the same frames */
+    uint32_t nf = rt_prof_frame();
+    if (nf) {
         rt_log("[tl] per frame: %lu GPU draws for %lu primitives (%lu GPU transform, %lu of them lit on the CPU; "
                "CPU transform: %lu color/emboss texgen, %lu other, %lu forced), %.2f mid-frame splits",
-               (unsigned long)(s_tl_count[6] / 120),
-               (unsigned long)((s_tl_count[0] + s_tl_count[2] + s_tl_count[3] + s_tl_count[4]) / 120),
-               (unsigned long)(s_tl_count[0] / 120), (unsigned long)(s_tl_count[1] / 120),
-               (unsigned long)(s_tl_count[2] / 120), (unsigned long)(s_tl_count[3] / 120),
-               (unsigned long)(s_tl_count[4] / 120), s_tl_count[5] / 120.0);
-        rt_log("[tl] %lu vertices per frame, %lu with an indirect lookup", (unsigned long)(s_tl_verts[0] / 120),
-               (unsigned long)(s_tl_verts[1] / 120));
+               (unsigned long)(s_tl_count[6] / nf),
+               (unsigned long)((s_tl_count[0] + s_tl_count[2] + s_tl_count[3] + s_tl_count[4]) / nf),
+               (unsigned long)(s_tl_count[0] / nf), (unsigned long)(s_tl_count[1] / nf),
+               (unsigned long)(s_tl_count[2] / nf), (unsigned long)(s_tl_count[3] / nf),
+               (unsigned long)(s_tl_count[4] / nf), s_tl_count[5] / (double)nf);
+        rt_log("[tl] %lu vertices per frame, %lu with an indirect lookup", (unsigned long)(s_tl_verts[0] / nf),
+               (unsigned long)(s_tl_verts[1] / nf));
+        if (g_gx_tl_stats[0])
+            rt_log("[tl] CPU transform: %lu primitives per frame, %.2f texgens set up and %.2f computed each",
+                   (unsigned long)(g_gx_tl_stats[0] / nf),
+                   (double)g_gx_tl_stats[1] / g_gx_tl_stats[0],
+                   (double)g_gx_tl_stats[2] / g_gx_tl_stats[0]);
+        rt_log("[tl] batch state per frame: %lu matched by generation, %lu by comparing "
+               "%lu words, %lu real state changes",
+               (unsigned long)(s_sig_path[0] / nf), (unsigned long)(s_sig_path[1] / nf),
+               (unsigned long)(gfx_cpu_tl() ? s_nsig_regs : s_nsig),
+               (unsigned long)(s_sig_path[2] / nf));
+        memset(s_sig_path, 0, sizeof s_sig_path);
+        memset(g_gx_tl_stats, 0, sizeof g_gx_tl_stats);
         memset(s_tl_verts, 0, sizeof s_tl_verts);
         struct mallinfo mi = mallinfo();
         rt_log("[mem] GPU %.1f ms drawing per frame, heap %lu/%lu KiB used, linear free %lu KiB, VRAM free %lu KiB, "
@@ -1911,7 +2013,6 @@ void gfx_present(void)
                (unsigned long)(s_gtex_bytes >> 10));
         memset(s_tl_count, 0, sizeof s_tl_count);
     }
-    rt_prof_frame();
     free_retired(0);
     gx_texture_frame();
 }

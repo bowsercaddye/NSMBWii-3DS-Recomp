@@ -23,7 +23,7 @@ Every command runs from the project folder.
 | [Python](https://www.python.org/) 3.10+ | both | tick **"Add python.exe to PATH"** while installing |
 | [Visual Studio 2022](https://visualstudio.microsoft.com/downloads/) or its Build Tools, with **"Desktop development with C++"** | Windows | found automatically, no setup needed |
 | [devkitPro](https://devkitpro.org/wiki/Getting_Started), group **3ds-dev** | 3DS | brings the compiler, libctru and citro3d |
-| `makerom.exe` from [Project_CTR](https://github.com/3DSGuy/Project_CTR/releases) | 3DS | extract it to `tools/bin/makerom.exe` |
+| `makerom.exe` from [Project_CTR](https://github.com/3DSGuy/Project_CTR/releases) | 3DS | extract it to `tools/bin/makerom.exe`, or let `tools/azahar_cpu_tl.sh` build it for you |
 | [Azahar](https://azahar-emu.org/) | optional | to try the 3DS build on your PC |
 
 And the game: a *New Super Mario Bros. Wii* disc image, **USA rev 2 (SMNE01)**,
@@ -124,6 +124,18 @@ The first build takes a while: the generated code is big.
 Saves go to `SD:/3ds/nsmbw/save/`, the log to `SD:/3ds/nsmbw/log.txt`.
 
 **Or try it in Azahar**
+
+For the `cpu_tl` performance run, one script does all of the above:
+
+```bash
+tools/azahar_cpu_tl.sh /c/nsmbw/nsmbwii.iso
+```
+
+It extracts the disc, recompiles, builds the `.cxi`, copies `game.iso` and
+`rel_image.bin` into `%APPDATA%\Azahar\sdmc\3ds\nsmbw\`, creates the
+`cpu_tl` switch file and tells you what to load. Steps whose output already
+exists are skipped, so it is safe to run again. By hand:
+
 1. *Emulation → Configure → System*: turn on **New 3DS mode**.
 2. Set **CPU clock speed to 300%**. A real New 3DS runs at 804 MHz; at 100% Azahar
    emulates 268 MHz.
@@ -136,11 +148,19 @@ Saves go to `SD:/3ds/nsmbw/save/`, the log to `SD:/3ds/nsmbw/log.txt`.
 |---|---|
 | `build_pc.py` cannot find `vswhere` or `cl` | install Visual Studio with the C++ workload (step 1) |
 | `make` complains about `DEVKITARM` | you are in the wrong shell: use devkitPro → MSYS2 |
-| `makerom.exe: No such file` | put it in `tools/bin/makerom.exe` |
+| `makerom.exe: No such file` | put it in `tools/bin/makerom.exe`, or run `tools/azahar_cpu_tl.sh`, which builds it from source |
 | the PC build closes saying `game.iso` is missing | check `pcdata/game.iso` |
 | `bad header (rebuild with the same recompiler version)` | copy `rel_image.bin` again from `build/gen/` after recompiling |
 | "not enough memory" on 3DS | you started the `.3dsx`, or it is an Old 3DS |
 | very slow on 3DS | expected for now (see the [performance report](3DS_PERFORMANCE_REPORT.md)); in Azahar use 300% CPU |
+
+To boil a run's `log.txt` down to the handful of numbers that say whether it is
+fast enough -- frames at 15 fps or better, the fps spread, and where the time
+goes -- run:
+
+```bash
+python3 tools/summarize_log.py <log.txt>
+```
 
 Still stuck? Open an issue with `log.txt` (and `crash.txt` / `hang.txt` on 3DS, if
 present).

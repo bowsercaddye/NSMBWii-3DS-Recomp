@@ -21,6 +21,22 @@ static inline uint32_t ppc_clz(uint32_t v) { return v ? __builtin_clz(v) : 32; }
 #define RT_INLINE static inline __attribute__((always_inline))
 #endif
 
+/* Recompiled functions take the guest context as a restrict pointer. Guest
+ * memory is a separate allocation reached through g_membias, never the host
+ * context struct, so no guest store can touch *c -- but a store through a
+ * uint8_t * may alias anything as far as the compiler knows, which forced it
+ * to write back and reload c->r[] around every one of the ~468,000 guest
+ * loads and stores. With the promise stated it keeps guest registers in host
+ * registers instead. Functions that call a returns_twice helper
+ * (OSSaveContext) are emitted without it. -DRT_NO_RESTRICT turns it off. */
+#if defined(RT_NO_RESTRICT)
+#define RT_RESTRICT
+#elif defined(_MSC_VER)
+#define RT_RESTRICT __restrict
+#else
+#define RT_RESTRICT __restrict__
+#endif
+
 typedef union { double d; uint64_t u; } fpr_t;
 typedef struct { uint8_t lt, gt, eq, so; } crf_t;
 
@@ -39,9 +55,14 @@ typedef struct PPCContext {
 /* Guest address -> host pointer, 64 KiB pages. Unmapped pages (including the
  * hardware register ranges, for accesses the lifter couldn't see statically)
  * point at a small shared scratch page. */
-extern uint8_t *g_memmap[65536];
+/* Guest page -> host, biased so the page offset need not be masked out of the
+ * guest address: for a page mapped at `host`, g_membias[page] is
+ * (uintptr_t)host - (page << 16), so g_membias[a >> 16] + a is the host
+ * address.  Unsigned, so the wrap is defined.  The bias saves one ARM
+ * instruction on each of the 468,000 guest accesses in the generated code. */
+extern uintptr_t g_membias[65536];
 
-RT_INLINE uint8_t *host_ptr(uint32_t a) { return g_memmap[a >> 16] + (a & 0xFFFF); }
+RT_INLINE uint8_t *host_ptr(uint32_t a) { return (uint8_t *)(g_membias[a >> 16] + a); }
 
 RT_INLINE uint32_t ROTL32(uint32_t x, uint32_t n) { n &= 31; return n ? (x << n) | (x >> (32 - n)) : x; }
 
@@ -67,8 +88,35 @@ RT_INLINE void st64(uint32_t a, uint64_t v) { WR(uint64_t, host_ptr(a), bswap64(
 RT_INLINE void st16_le(uint32_t a, uint16_t v) { WR(uint16_t, host_ptr(a), v); }
 RT_INLINE void st32_le(uint32_t a, uint32_t v) { WR(uint32_t, host_ptr(a), v); }
 
+/* D-form accessors: the base register and the displacement stay apart, so the
+ * page lookup is derived from the base alone.  Several accesses off one base --
+ * a stack frame, a struct -- then share a single lookup, because the compiler
+ * can see the base is unchanged between them, which it can because the context
+ * pointer is restrict-qualified.  The displacement may therefore reach outside
+ * the page, and for a base near a region edge outside the region; MEM_SLACK in
+ * memory.c keeps that inside the allocation. */
+RT_INLINE uint8_t *host_ptr_o(uint32_t b, int32_t o) {
+    /* The displacement is applied to the host address, sign-extended to pointer
+     * width -- not added to the guest address in 32 bits. Added in 32 bits, a
+     * base near zero with a negative displacement (a null pointer read at a
+     * negative offset, which C++ downcasts do produce) wraps to the top of the
+     * guest space and lands outside every allocation; applied here it reaches
+     * into the leading slack, where a wild access can do no harm. */
+    return (uint8_t *)(g_membias[b >> 16] + b + (uintptr_t)(intptr_t)o);
+}
+RT_INLINE uint32_t ld8_o(uint32_t b, int32_t o)  { return *host_ptr_o(b, o); }
+RT_INLINE uint32_t ld16_o(uint32_t b, int32_t o) { return bswap16(RD(uint16_t, host_ptr_o(b, o))); }
+RT_INLINE uint32_t ld32_o(uint32_t b, int32_t o) { return bswap32(RD(uint32_t, host_ptr_o(b, o))); }
+RT_INLINE uint64_t ld64_o(uint32_t b, int32_t o) { return bswap64(RD(uint64_t, host_ptr_o(b, o))); }
+RT_INLINE void st8_o(uint32_t b, int32_t o, uint8_t v)   { *host_ptr_o(b, o) = v; }
+RT_INLINE void st16_o(uint32_t b, int32_t o, uint16_t v) { WR(uint16_t, host_ptr_o(b, o), bswap16(v)); }
+RT_INLINE void st32_o(uint32_t b, int32_t o, uint32_t v) { WR(uint32_t, host_ptr_o(b, o), bswap32(v)); }
+RT_INLINE void st64_o(uint32_t b, int32_t o, uint64_t v) { WR(uint64_t, host_ptr_o(b, o), bswap64(v)); }
+
 RT_INLINE double ldf32(uint32_t a) { uint32_t v = ld32(a); float f; memcpy(&f, &v, 4); return f; }
 RT_INLINE void stf32(uint32_t a, double d) { float f = (float)d; uint32_t v; memcpy(&v, &f, 4); st32(a, v); }
+RT_INLINE double ldf32_o(uint32_t b, int32_t o) { uint32_t v = ld32_o(b, o); float f; memcpy(&f, &v, 4); return f; }
+RT_INLINE void stf32_o(uint32_t b, int32_t o, double d) { float f = (float)d; uint32_t v; memcpy(&v, &f, 4); st32_o(b, o, v); }
 
 /* Hardware register access (GX FIFO, VI, PI, ...) — implemented by the runtime. */
 uint32_t mmio_ld8(uint32_t a);
@@ -94,29 +142,63 @@ RT_INLINE void chk_st16(uint32_t a, uint16_t v) { if (IS_HW(a)) mmio_st16(a, v);
 RT_INLINE void chk_st32(uint32_t a, uint32_t v) { if (IS_HW(a)) mmio_st32(a, v); else st32(a, v); }
 RT_INLINE void chk_st64(uint32_t a, uint64_t v) { if (IS_HW(a)) mmio_st64(a, v); else st64(a, v); }
 RT_INLINE void chk_stf32(uint32_t a, double v)  { if (IS_HW(a)) mmio_stf32(a, v); else stf32(a, v); }
+/* the same, with the displacement kept apart; see host_ptr_o */
+RT_INLINE uint32_t chk_ld8_o(uint32_t b, int32_t o)  { uint32_t a = b + (uint32_t)o; return IS_HW(a) ? mmio_ld8(a)  : ld8_o(b, o); }
+RT_INLINE uint32_t chk_ld16_o(uint32_t b, int32_t o) { uint32_t a = b + (uint32_t)o; return IS_HW(a) ? mmio_ld16(a) : ld16_o(b, o); }
+RT_INLINE uint32_t chk_ld32_o(uint32_t b, int32_t o) { uint32_t a = b + (uint32_t)o; return IS_HW(a) ? mmio_ld32(a) : ld32_o(b, o); }
+RT_INLINE uint64_t chk_ld64_o(uint32_t b, int32_t o) { uint32_t a = b + (uint32_t)o; return IS_HW(a) ? mmio_ld64(a) : ld64_o(b, o); }
+RT_INLINE void chk_st8_o(uint32_t b, int32_t o, uint8_t v)   { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) mmio_st8(a, v);  else st8_o(b, o, v); }
+RT_INLINE void chk_st16_o(uint32_t b, int32_t o, uint16_t v) { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) mmio_st16(a, v); else st16_o(b, o, v); }
+RT_INLINE void chk_st32_o(uint32_t b, int32_t o, uint32_t v) { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) mmio_st32(a, v); else st32_o(b, o, v); }
+RT_INLINE void chk_st64_o(uint32_t b, int32_t o, uint64_t v) { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) mmio_st64(a, v); else st64_o(b, o, v); }
+RT_INLINE void chk_stf32_o(uint32_t b, int32_t o, double d) { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) chk_stf32(a, d); else stf32_o(b, o, d); }
 #define chk_ld16_le ld16_le
 #define chk_ld32_le ld32_le
 #define chk_st16_le st16_le
 #define chk_st32_le st32_le
 
-static inline void ppc_set_cr0(PPCContext *c, uint32_t v) {
+/* Value-returning forms of the condition register writers.  The lifter uses
+ * these when it holds a CR field in a local, which lets the compiler keep the
+ * field in a register and drop the flag computations nothing reads -- see P3
+ * in docs/3DS_PERFORMANCE_REPORT.md.  The context-writing forms below are
+ * defined in terms of these, so there is one definition of each rule. */
+static inline crf_t ppc_cr_v(int lt, int gt, int eq, uint32_t so) {
+    crf_t r;
+    r.lt = (uint8_t)!!lt; r.gt = (uint8_t)!!gt; r.eq = (uint8_t)!!eq; r.so = (uint8_t)!!so;
+    return r;
+}
+static inline crf_t ppc_set_cr0_v(uint32_t v, uint32_t so) {
     int32_t s = (int32_t)v;
-    c->cr[0].lt = s < 0; c->cr[0].gt = s > 0; c->cr[0].eq = s == 0; c->cr[0].so = c->so;
+    return ppc_cr_v(s < 0, s > 0, s == 0, so);
+}
+static inline crf_t ppc_cmp_v(int32_t a, int32_t b, uint32_t so) {
+    return ppc_cr_v(a < b, a > b, a == b, so);
+}
+static inline crf_t ppc_cmpl_v(uint32_t a, uint32_t b, uint32_t so) {
+    return ppc_cr_v(a < b, a > b, a == b, so);
+}
+static inline crf_t ppc_fcmp_v(double a, double b) {
+    int un = isnan(a) || isnan(b);
+    return ppc_cr_v(!un && a < b, !un && a > b, !un && a == b, (uint32_t)un);
+}
+static inline crf_t ppc_cr_bits_v(uint32_t n) {
+    return ppc_cr_v(n >> 3 & 1, n >> 2 & 1, n >> 1 & 1, n & 1);
+}
+
+static inline void ppc_set_cr0(PPCContext *c, uint32_t v) {
+    c->cr[0] = ppc_set_cr0_v(v, c->so);
 }
 static inline void ppc_cmp(PPCContext *c, int f, int32_t a, int32_t b) {
-    c->cr[f].lt = a < b; c->cr[f].gt = a > b; c->cr[f].eq = a == b; c->cr[f].so = c->so;
+    c->cr[f] = ppc_cmp_v(a, b, c->so);
 }
 static inline void ppc_cmpl(PPCContext *c, int f, uint32_t a, uint32_t b) {
-    c->cr[f].lt = a < b; c->cr[f].gt = a > b; c->cr[f].eq = a == b; c->cr[f].so = c->so;
+    c->cr[f] = ppc_cmpl_v(a, b, c->so);
 }
 static inline void ppc_fcmp(PPCContext *c, int f, double a, double b) {
-    int un = isnan(a) || isnan(b);
-    c->cr[f].lt = !un && a < b; c->cr[f].gt = !un && a > b;
-    c->cr[f].eq = !un && a == b; c->cr[f].so = un;
+    c->cr[f] = ppc_fcmp_v(a, b);
 }
 static inline void ppc_set_cr1(PPCContext *c) {
-    uint32_t v = c->fpscr >> 28;
-    c->cr[1].lt = v >> 3 & 1; c->cr[1].gt = v >> 2 & 1; c->cr[1].eq = v >> 1 & 1; c->cr[1].so = v & 1;
+    c->cr[1] = ppc_cr_bits_v(c->fpscr >> 28);
 }
 static inline uint32_t ppc_get_cr(PPCContext *c) {
     uint32_t v = 0;

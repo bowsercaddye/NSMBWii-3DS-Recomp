@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Build NSMBWii-3DS-Recomp and set Azahar up to run it in cpu_tl mode, in one go.
+#
+# Run it from the devkitPro MSYS2 shell (Start menu -> devkitPro -> MSYS2),
+# in the project folder:
+#
+#     tools/azahar_cpu_tl.sh /c/nsmbw/nsmbwii.iso
+#
+# Every step is skipped if its output is already there, so it is safe to run
+# again after a failure. Then in Azahar: Emulation -> Configure -> System ->
+# New 3DS mode ON and CPU clock 300%, then File -> Load File... on the .cxi it
+# prints at the end.
+set -u
+
+say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+die()  { printf '\n\033[1;31m!! %s\033[0m\n' "$*" >&2; exit 1; }
+
+ISO=${1:-}
+[ -n "$ISO" ] || die "usage: tools/azahar_cpu_tl.sh /c/path/to/nsmbwii.iso"
+[ -f "$ISO" ] || die "no such file: $ISO"
+[ -f Makefile ] && [ -d recomp ] || die "run this from the project folder"
+[ -n "${DEVKITARM:-}" ] || die "DEVKITARM is not set: use the devkitPro MSYS2 shell, not Git Bash"
+PY=""
+for c in python python3 py; do command -v "$c" >/dev/null 2>&1 && { PY=$c; break; }; done
+[ -n "$PY" ] || die "no python on PATH; install Python 3.10+ and reopen the shell"
+
+# --- 0. makerom, which packs the .cxi ----------------------------------------
+# A third-party tool, so it is not in this repository. Every dependency is
+# vendored in its source tree, so a shallow clone and a plain make is enough --
+# no submodules, no package manager.
+if [ ! -f tools/bin/makerom.exe ]; then
+    say "building makerom"
+    command -v git >/dev/null 2>&1 || die "no git on PATH"
+    command -v gcc >/dev/null 2>&1 || die "no gcc on PATH (the devkitPro MSYS2 shell has one)"
+    mkdir -p tools/bin
+    SRC=build/project_ctr
+    if [ ! -d "$SRC" ]; then
+        mkdir -p build
+        git clone --depth 1 https://github.com/3DSGuy/Project_CTR "$SRC" \
+            || die "could not clone Project_CTR; download makerom yourself from
+   https://github.com/3DSGuy/Project_CTR/releases and put makerom.exe in tools/bin/"
+    fi
+    ( cd "$SRC/makerom" && make -j"$(nproc)" ) || die "makerom failed to build"
+    # MSYS2/mingw name it makerom.exe, a unix gcc names it makerom
+    if   [ -f "$SRC/makerom/bin/makerom.exe" ]; then cp -f "$SRC/makerom/bin/makerom.exe" tools/bin/
+    elif [ -f "$SRC/makerom/bin/makerom"     ]; then cp -f "$SRC/makerom/bin/makerom"     tools/bin/makerom.exe
+    else die "makerom built but produced no binary"
+    fi
+    chmod +x tools/bin/makerom.exe
+fi
+
+# --- 1. extract the disc -----------------------------------------------------
+if [ -d game ] && [ -n "$(ls -A game 2>/dev/null)" ]; then
+    say "disc already extracted (delete 'game/' to redo it)"
+else
+    say "extracting the disc"
+    "$PY" tools/extract_disc.py "$ISO" game || die "extraction failed"
+fi
+
+# --- 2. recompile ------------------------------------------------------------
+if [ -f build/gen/rel_image.bin ]; then
+    say "already recompiled (delete 'build/gen/' to redo it)"
+else
+    say "recompiling PowerPC to C -- this takes a while"
+    "$PY" -m recomp game build/gen || die "recompilation failed"
+fi
+
+# --- 3. compile --------------------------------------------------------------
+say "compiling for the 3DS"
+# cia builds the cxi on the way, so this gets both: Azahar loads the .cxi
+# directly, and the .cia is what installs on real hardware.
+make cia -j"$(nproc)" || die "the build failed"
+CXI=$(ls -t *.cxi 2>/dev/null | head -1)
+[ -n "$CXI" ] || die "no .cxi was produced"
+CIA=$(ls -t *.cia 2>/dev/null | head -1)
+
+# --- 4. put the data where Azahar looks for it -------------------------------
+APP=$(cygpath -u "${APPDATA:?APPDATA is not set}" 2>/dev/null || echo "$APPDATA")
+DATA="$APP/Azahar/sdmc/3ds/nsmbw"
+say "installing the game data in $DATA"
+mkdir -p "$DATA" || die "could not create $DATA"
+cp -f build/gen/rel_image.bin "$DATA/" || die "could not copy rel_image.bin"
+if [ ! -f "$DATA/game.iso" ] || [ "$ISO" -nt "$DATA/game.iso" ]; then
+    echo "copying the disc image (this is the slow part)"
+    cp -f "$ISO" "$DATA/game.iso" || die "could not copy the disc image"
+fi
+: > "$DATA/cpu_tl"          # the switch this whole exercise is about
+rm -f "$DATA/log.txt"       # so the log holds only this run
+
+say "ready"
+cat <<EOM
+  Load this in Azahar:   $(pwd)/$CXI
+${CIA:+  Installable CIA:       $(pwd)/$CIA
+}  First check Emulation -> Configure -> System:
+      New 3DS mode        ON
+      CPU clock speed     300%
+  Play a level for a minute or two, then quit. For the short version:
+      $PY tools/summarize_log.py "$DATA/log.txt"
+  Paste that back -- it is the few numbers that matter. The whole
+  $DATA/log.txt is still worth keeping if anything crashed.
+EOM
