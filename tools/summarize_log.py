@@ -20,6 +20,12 @@ FRAME = re.compile(
     r"\[frame\]\s+(\d+) frames, worst (\d+) ms; over 60/30/20/15/10/5/2 fps: "
     r"(\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+), slower (\d+)")
 
+# "[prof] guest thread blocked on the GX thread: 31% ring full, 4% GXDrawDone"
+BLOCKED = re.compile(
+    r"guest thread blocked on the GX thread: (\d+)% ring full, (\d+)% GXDrawDone")
+# "[gx] 12.34 ms per VI frame on the GX thread"
+GXBUSY = re.compile(r"\[gx\]\s+([\d.]+) ms per VI frame on the GX thread")
+
 # bucket i holds frames in the band between these speeds, fastest first
 BANDS = ["60+", "30-60", "20-30", "15-20", "10-15", "5-10", "2-5", "<2"]
 
@@ -68,6 +74,28 @@ def main(argv):
         avg = [sum(p[1 + i] for p in profs) / n for i in range(7)]
         out.append("average cost: " + ", ".join(
             f"{l} {v:.0f}%" for l, v in zip(labels, avg)))
+
+    # Which core is the critical path. The guest game and the GX thread run on
+    # different cores, so the cost percentages overlap rather than sum; what
+    # settles it is how long the guest thread sat waiting on the GX thread.
+    blocked = [tuple(int(x) for x in m.groups()) for m in BLOCKED.finditer(text)]
+    if blocked:
+        rf = sum(b[0] for b in blocked) / len(blocked)
+        gs = sum(b[1] for b in blocked) / len(blocked)
+        out.append(f"guest blocked on GX thread: {rf:.0f}% ring full, {gs:.0f}% GXDrawDone")
+        if rf + gs >= 25:
+            out.append("  -> the GX thread is the critical path: rendering work pays, "
+                       "guest-code work mostly does not")
+        elif rf + gs <= 5:
+            out.append("  -> the guest thread is the critical path: guest-code work pays, "
+                       "rendering work mostly does not")
+        else:
+            out.append("  -> neither core clearly dominates; both halves pay something")
+
+    gx = [float(m.group(1)) for m in GXBUSY.finditer(text)]
+    if gx:
+        out.append(f"GX thread busy: {sum(gx) / len(gx):.1f} ms per VI frame "
+                   f"(min {min(gx):.1f}, max {max(gx):.1f})")
 
     # the batch-state counters, if the build logged them
     tl = [l.strip() for l in text.splitlines() if "[tl]" in l]

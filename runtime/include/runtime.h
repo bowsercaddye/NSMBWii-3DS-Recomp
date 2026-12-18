@@ -54,7 +54,12 @@ uint64_t rt_time_us(void);
 uint64_t rt_guest_to_real_us(uint64_t guest);
 void rt_time_adapt(void);
 /* coarse time accounting per subsystem (3DS builds; logged every 120 frames) */
-enum { PROF_TL, PROF_SUBMIT, PROF_TEX, PROF_AUDIO, PROF_GPUWAIT, PROF_IDLE, PROF_SLOTS };
+/* PROF_RINGFULL and PROF_GXSYNC are the two places the guest thread blocks on
+ * the GX thread. Without them that time falls into the "game+rest" residual,
+ * which makes the game look expensive when it is only waiting -- and they are
+ * what says whether core 0 or core 2 is the critical path. */
+enum { PROF_TL, PROF_SUBMIT, PROF_TEX, PROF_AUDIO, PROF_GPUWAIT, PROF_IDLE,
+       PROF_RINGFULL, PROF_GXSYNC, PROF_SLOTS };
 #ifdef __3DS__
 uint64_t plat_time_us(void);
 extern uint64_t g_prof_us[PROF_SLOTS];

@@ -2,8 +2,12 @@
 
 Scope: the static recompilation of NSMBW (SMNE01) running on the New 3DS
 through `runtime/` (citro3d backend `gfx_c3d.c`). This report covers the
-working tree as of 2026-10-30, including the uncommitted GPU transform path
+working tree as of 2026-10-30, including the then-uncommitted GPU transform path
 (`vshader_tl.v.pica`, `gfx_draw_raw`).
+
+> **§2.1 is stale.** Its CPU-transform fallback counts were overtaken hours
+> later by commit `1257919`, which took them to zero. See [§9](#9-the-gpu-transform-path-is-already-complete)
+> before planning any GPU-transform work.
 
 Every number is tagged:
 - **[measured]**: from a log in this repository's runs (Azahar `log.txt`,
@@ -65,8 +69,8 @@ presented frames, divided by 120) **[measured]**:
 |---|---|
 | FPS | 0.6 |
 | draws sent through the GPU transform | ~7,550 |
-| draws falling back to the CPU transform: texture matrix index per vertex | ~4,255 |
-| draws falling back to the CPU transform: lit color channel | ~391 |
+| draws falling back to the CPU transform: texture matrix index per vertex | ~4,255 *(now 0, see §9)* |
+| draws falling back to the CPU transform: lit color channel | ~391 *(now 0, see §9)* |
 | **total draws** | **~12,200** |
 | CPU time: draw submission | 38–40 % |
 | CPU time: vertex transform (the CPU fallbacks) | 25–26 % |
@@ -701,3 +705,321 @@ width.
 4. **Lighting** is the largest remaining per-vertex cost and has no cheap fix
    left on the CPU; on the GPU transform path P2 moves it to the vertex shader,
    which `cpu_tl` by definition cannot use.
+
+---
+
+## 9. The GPU transform path is already complete
+
+Written 2026-12-18, after a request to "add a working GPU transform path".
+There is one, it is the default, and it already takes **every** draw in the
+heaviest scene measured. This section exists so that finding is not re-derived.
+
+### 9.1 What is actually there
+
+| Piece | Where |
+|---|---|
+| PICA200 vertex shader, per-vertex matrix indexing via `mova a0.x, inidx.x` | `runtime/src/vshader_tl.v.pica` |
+| Draw entry, batching, uniform setup, fallback accounting | `gfx_draw_raw` in `runtime/src/gfx_c3d.c` |
+| XF matrix memory mirrored into the `mtx[69]` uniform bank | `rows_of` / `rows_upload` |
+
+`cpu_tl` is a **debug switch that turns this off**. Its absence is the normal
+configuration, so an ordinary build is already transforming on the GPU. The
+log line `gfx: vertex transform on the GPU` confirms it at runtime.
+
+### 9.2 It handles every draw, measured
+
+Commit `1257919` ("per-vertex texture matrices and lit draws on the GPU
+transform") closed the only two fallbacks §2.1 recorded, by giving each vertex
+the matrix row of its texture matrix and leaving lit draws on the GPU with only
+`gx_light_color` on the CPU. Its measured result on the heaviest title-demo
+scene in Azahar **[measured]**:
+
+| | Before | After |
+|---|---|---|
+| CPU-transform primitives per frame | 4,646 | **0** |
+| FPS | 1.0 | 1.1 |
+
+The only fallbacks still reachable in `gfx_draw_raw` are colour and emboss
+texgens (`s_tl_count[2]`) and a forced fallback (`cpu_tl`, a draw with no
+indices, or more than 65,535 vertices). Neither fired in that scene.
+
+### 9.3 Why finishing it is not the win
+
+Taking 4,646 CPU-transformed primitives per frame to zero — the entire
+remaining gap in the path — moved 1.0 FPS to 1.1. That is the measured yield of
+perfecting the GPU transform, and it is ~10 %.
+
+The same commit recorded where the time then goes **[measured]**: reading GX
+vertices ~25 %, writing GPU vertices plus batching ~26 %, the game ~40 %.
+
+So an upper bound, taking the rendering half to **zero cost** **[estimate]**:
+
+> 1.1 FPS ÷ (1 − 0.51) ≈ **2.2 FPS**
+
+Against a 15 FPS target that needs ~13.6×, and infinitely fast rendering buys
+2×. **The target is not reachable through renderer work.** The ~40 % spent in
+recompiled guest code, with the guest clock at 9 % of real time (§2.1), is the
+wall. That is what makes recompiler-level codegen (§8) the only line of attack
+with the headroom, and it is why `cpu_tl` — which *disables* the path this
+section is about — is a diagnostic mode, not a shipping configuration.
+
+### 9.4 If someone still wants the last fallback closed
+
+Read what these actually compute in `gx_texgen` (`runtime/src/gx_vertex.c`)
+before assuming either is hard — neither is the textbook version:
+
+- **Emboss** (type 1) does no bump mapping here. It copies the output of an
+  earlier texgen (`o = out->tex[s]`, only when `s < i`). The shader already
+  computes those coordinates, so this is a register copy, not new geometry
+  input — no binormal or tangent needed.
+- **Colour** (types 2 and 3) reads vertex colour channel `type - 2`. Channel 0
+  is `inclr`, already a shader input. Channel 1 would need a second colour
+  attribute, since the GPU path passes only one.
+
+**Colour texgen is now implemented** (2026-12-18). It needs no shader change
+and no new attribute: `gfx_draw_raw` gives the unit `mode 3`, the CPU writes
+the channel colour as that unit's texgen source, and the shader passes it
+through the identity matrix it already reserves at rows 66-68 — so the position
+transform stays on the GPU. `no_gpu_color_texgen` sends it back to the CPU
+without a rebuild.
+
+Correctness is held by `gx_chan_color` in `gx_vertex.c` being exactly the
+channel colour `transform()` writes; `tools/test_transform.c` checks that on
+every iteration (400,000 comparisons bit-identical, and two deliberate
+breakages were caught). The glue in `gfx_draw_raw` is not covered by a test.
+
+**Emboss is still a fallback.** It copies an earlier texgen's *output*, which
+the shader computes per unit, so routing it means either mapping the source
+texgen to a PICA unit or recomputing it on the CPU — more machinery than
+colour, for a case measured at zero. Check the `texgen types that forced the
+CPU transform` line from a real run before building it: code that never
+executes cannot be optimized.
+
+---
+
+## 10. The `ps1` mirror is required, not overhead
+
+Written 2026-12-18. §8 left one lead open with a measured ceiling: every
+single-precision float op and every `lfs` writes its result to both `f[n]` and
+`ps1[n]`, and dropping the second store took `k_mtx` from 159 to 149
+instructions and its stores from 23 to 13. It was left alone because whether
+the Gekko duplicates a scalar single-precision result into `ps1` decides
+whether that is sound.
+
+**It does. The mirror must stay.** Taking it out would be a correctness bug,
+not an optimization, so this lead is closed.
+
+Dolphin's interpreter is the practical ground truth here, and it splits the two
+cases explicitly — `Fill` writes both halves, `SetPS0` writes only `ps0`
+(`Source/Core/Core/PowerPC/Interpreter/Interpreter_FloatingPoint.cpp`):
+
+| Writes both halves (`Fill`) | Writes `ps0` only (`SetPS0`) |
+|---|---|
+| `fadds` `fsubs` `fmuls` `fdivs` | `fadd` `fsub` `fmul` `fdiv` |
+| `fmadds` `fmsubs` `fnmadds` `fnmsubs` | `fmadd` `fmsub` `fnmadd` `fnmsub` |
+| `fres` `frsp` | `frsqrte` `fsel` `fmr` `fabs` `fneg` `fnabs` |
+
+Every single-precision operation fills both; every double-precision one does
+not. A web search is not a reliable source for this — the results conflict,
+and one widely-read forum thread contradicts itself within the same post.
+
+`recomp/lift.py` already matches that table: `op59` lifts with `single=True`
+and writes both, `op63` arithmetic writes `ps0` alone, `frsp` writes both, and
+`fsel` is explicitly forced to the double-precision form (`if xo == 23: single
+= False`) even though it is reached through the same helper. That last one is
+the easy mistake, and it is already right.
+
+Interleaving `f[]` and `ps1[]` into one array of pairs, so the two stores could
+become one `strd`, was tried in §8 and produced byte-identical code. There is
+no cheap win here.
+
+---
+
+## 11. What is actually reachable
+
+Written 2026-12-18, to answer "15 FPS consistently" with the numbers that
+exist rather than with optimism. All arithmetic below is **[estimate]** built
+on the **[measured]** split in §9.3.
+
+### 11.1 The heaviest scene
+
+Starting point: 1.1 FPS, with time split rendering ~51 % (reading GX vertices
+~25 %, writing GPU vertices and batching ~26 %), recompiled guest code ~40 %,
+everything else ~9 %.
+
+> **Correction (same day).** The table below treats these costs as additive on
+> one timeline. They are not: on the New 3DS `gx_feed` — and with it the whole
+> vertex path and draw submission — runs on the **GX thread on core 2**
+> (`hw.c`, `plat_gx_thread_start`), in parallel with the guest game on core 0.
+> The percentages are each thread's busy time over wall time, so they may
+> overlap rather than sum, and which core is the critical path is **not known
+> without a fresh measurement**. Read the rows as a rough bound, not a
+> subtraction. What does not depend on the model: 1.1 → 15 FPS is 13.6×, and
+> no single lever below is near that.
+
+| Scenario | Remaining time | FPS |
+|---|---|---|
+| Today | 100 % | 1.1 |
+| Rendering free | 49 % | 2.2 |
+| Rendering free **and** guest code 2× faster | 29 % | 3.8 |
+| Rendering free **and** guest code 4× faster | 19 % | 5.8 |
+| 15 FPS | 7.4 % | 15 |
+
+15 FPS needs 13.6×. Deleting the renderer entirely buys 2×. The guest code
+would then have to run roughly **13× faster than it does now** — and it is
+already ahead-of-time compiled C through `-O2`, not interpreted. The §8 round
+cut generated instruction count 17.6 %, which is a real gain and nowhere near
+the order of magnitude required.
+
+**15 FPS is not reachable in the heavy scenes.** That is a property of the
+workload and the 804 MHz ARM11, not a missing optimization.
+
+### 11.2 The light scenes
+
+§2.1 measured 3–11 FPS at boot and on the title screen, where transform is
+0–1 % and submission 5–7 % — there the game itself is most of the frame. From
+11 FPS, 15 needs only 1.36×, which is within reach of guest-code work. From 3
+FPS it is not.
+
+So the honest form of the target is: **15 FPS is achievable in light scenes and
+not in heavy ones**, and "consistently" is the part that cannot be delivered.
+
+### 11.3 What is left that is worth doing
+
+Ranked by evidence, not by appeal:
+
+1. **Measure.** Every number above descends from one Azahar session on
+   2026-10-30. Two rounds of work have landed since and nothing has been run.
+   `tools/azahar_cpu_tl.sh` plus `tools/summarize_log.py` make this one
+   command and a paste.
+2. **Guest code**, via generated instruction count (`tools/lifter/`). It is
+   ~40 % of the frame and the only term with real headroom.
+3. **Vertex I/O**, the ~51 %: reading GX vertices and writing GPU vertices are
+   now the whole of the rendering cost, the transform having been moved to the
+   PICA200 (§9).
+
+### 11.4 Closed, with evidence — do not re-try
+
+| Idea | Why it is closed |
+|---|---|
+| Drop the `ps1` mirror | Correctness bug, not overhead (§10) |
+| Keep GPRs in locals | Measured 452 → 450 instructions (§8) |
+| Interleave `f[]` with `ps1[]` | Byte-identical codegen (§8) |
+| `-O3`, `-Os` | Identical, and `-Os` trades 12 instructions for 7 stores (§8) |
+| `-fno-trapping-math`, `-fno-math-errno`, `-fno-signed-zeros`, `-fipa-pta` | All byte-identical to `-O2` |
+| `-funroll-loops` | Worse: 465 → 555 instructions |
+| Perfect the GPU transform | Measured 4,646 → 0 fallbacks bought 1.0 → 1.1 FPS (§9) |
+
+---
+
+## 12. Resolution and the New 3DS
+
+Two things people reasonably expect to be free wins. Both are already taken.
+
+### 12.1 Rendering is already below native, and the GPU is idle anyway
+
+The Wii EFB is 640×528. This renders it at `RT_SCALE 0.75` into a 512×512 VRAM
+texture — **480×396** — and scales that to the 400×240 top screen
+(`gfx_c3d.c`, `EFB_W`/`EFB_H`/`RT_SIZE`/`RT_SCALE`).
+
+Lowering it further would not help. Resolution is a **fill-rate** cost, and
+§2.1 measured **GPU wait at 0–1 %**: the GPU is already idle waiting for the
+CPU. This is a CPU-bound workload, so fewer pixels buys nothing.
+
+The same fact points the other way: **there is free image quality here.** The
+GPU has headroom, so `RT_SCALE` could go up at little or no FPS cost — though
+past 0.8 the target no longer fits in 512×512 and `RT_SIZE` would have to
+become 1024, which costs 4 MB of the 6 MB VRAM.
+
+The one resolution-dependent CPU cost worth measuring is **EFB copies**, which
+scale with pixels and involve a GPU/CPU sync.
+
+### 12.2 The New 3DS is already fully exploited
+
+It is New-3DS-only by necessity — `SystemModeExt: 178MB` in the RSF, it does
+not fit on an Old 3DS — and the build already takes everything that buys:
+
+| Feature | Where |
+|---|---|
+| 804 MHz clock | `CpuSpeed: 804MHz` in the RSF **and** `osSetSpeedupEnable(true)`, first line of `main` |
+| L2 cache | `EnableL2Cache: true` in the RSF, and the same call |
+| Extended memory | `SystemMode: 64MB`, `SystemModeExt: 178MB` |
+| Second core | GX thread pinned to core 2; `plat_cpu_count()` returns 2 |
+
+So the 804 MHz is not being left on the table, and the work is already spread
+over two cores.
+
+**The one lever not used is core 1.** On the New 3DS an app may take up to
+~80 % of the system core via `APT_SetAppCpuTimeLimit`, which is never called —
+only `APT_CheckNew3DS` is. That is a potential third core. Whether it is worth
+the complexity depends on which core is actually the critical path, which
+§11's correction says is unknown until someone runs the thing.
+
+---
+
+## 13. The per-primitive cost says something is wrong
+
+Written 2026-12-18, after a request for 20-23 FPS. That is **further** from
+reach than 15, not closer: from 1.1 FPS it is ~20x. But working the measured
+numbers per primitive turns up something that does not look like slow code.
+
+§2.1 measured ~12,200 primitives per frame at 1.1 FPS. So **[estimate]**:
+
+| | |
+|---|---|
+| Frame time | 909 ms |
+| Per primitive | 74.5 us = **~59,900 cycles** at 804 MHz |
+| Rendering half only (51 %) | **~30,500 cycles** per primitive |
+| Budget for 20 FPS at the same primitive count | 4.1 us = **~3,300 cycles** |
+
+A primitive is a handful of vertices. Tens to low hundreds of cycles each is
+the right order; 30,500 is three orders out. Either primitives are far larger
+than assumed, or there is a **fixed per-primitive cost that is pathological** —
+state setup repeated per draw, a cache missing every time, a sync per
+primitive. A 10x hiding in a pathology is far more plausible than a 10x from
+grinding instruction counts, so this is the thing to chase.
+
+It cannot be chased from here. It needs a profile.
+
+### 13.1 Why the existing profile cannot answer it
+
+The guest game runs on core 0 and `gx_feed` — the whole vertex path and draw
+submission — on core 2. The `[prof]` percentages are each thread's busy time
+over wall time, so they overlap rather than sum, and **"game+rest" is computed
+as a residual**: total minus the measured buckets. Any time the guest thread
+spends *waiting on the GX thread* therefore lands in "game+rest" and reads as
+the game being expensive.
+
+That is why §2.1's "game 27-30 %" cannot distinguish a slow game from a game
+blocked on rendering, and why the §11 table is only a rough bound.
+
+### 13.2 What was added so it can
+
+Two counters for the only two places the guest thread blocks on the GX thread:
+
+| Counter | Where | Meaning |
+|---|---|---|
+| `PROF_RINGFULL` | the ring-full spin in `gx_publish`'s writer (`hw.c`) | the GX thread cannot keep up |
+| `PROF_GXSYNC` | `gx_sync` | the game waited for a drain (`GXDrawDone`) |
+
+Both are now subtracted from the residual and reported on their own line:
+
+```
+[prof] guest thread blocked on the GX thread: 31% ring full, 4% GXDrawDone
+```
+
+`tools/summarize_log.py` turns that into a verdict, since it decides which half
+of the work is worth optimizing at all:
+
+- **>= 25 % blocked** — the GX thread is the critical path. Rendering work
+  pays; guest-code work buys nothing.
+- **<= 5 % blocked** — the guest thread is the critical path. Guest-code work
+  pays; rendering work buys nothing.
+- **in between** — both halves pay something.
+
+The existing `[gx] ... ms per VI frame on the GX thread` line gives core 2's
+absolute busy time alongside it.
+
+**Until that line exists, half of any optimization effort is likely to be
+spent on the core that is not the bottleneck.** That is the single highest
+-value thing left, and it costs one run.
