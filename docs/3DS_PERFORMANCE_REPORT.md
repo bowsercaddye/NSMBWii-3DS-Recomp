@@ -1052,6 +1052,22 @@ compose; this is the larger single item.
 The cost is per function *entry*, so it scales with call frequency rather than
 code size. Call-heavy C++ game code pays most.
 
+**That −11.1 % is an upper bound, and real code should see roughly half.** The
+trace adds a flat ~10 ARM instructions per function entry, so the percentage
+depends entirely on average function size — and the kernels are small. They
+average 40 generated C lines per function; the real output averages
+**89** (3.48 M lines over 39,007 functions), about 2.2× larger:
+
+| Function averaging | Trace overhead |
+|---|---|
+| 77 instructions (the kernels) | 13 % |
+| 150 instructions | 6.7 % |
+| 300 instructions | 3.3 % |
+
+So expect something nearer **5–7 %** across the real build, not 11 %. Still the
+largest single item found, and still free, but it is not an order of magnitude
+and it is not 11 %.
+
 ### 14.2 The part that was a bug
 
 The header read:
@@ -1081,3 +1097,20 @@ the build is stable. `tools/azahar_cpu_tl.sh` passes `TRACE` through.
 
 All three configurations (default, `TRACE=1`, `TRACE=0`) compile clean under
 `-Wall -Wextra`; the dump sites compile out with the ring.
+
+---
+
+## 15. Two more closed ideas
+
+- **Branch hint on `rt_poll`.** `if (g_rt_pending)` runs at every loop
+  back-edge, so `__builtin_expect(g_rt_pending != 0, 0)` looked free. Measured:
+  465/104/84 instructions/loads/stores, **byte-identical** to the baseline. GCC
+  already lays it out that way.
+- **`-Os` for I-cache pressure.** With 39,007 functions against a 16 KiB
+  I-cache, smaller code might beat fewer instructions even at equal
+  instruction count. Measured `.text` over the kernels: `-O2` 1,860 bytes,
+  `-Os` 1,800, `-O1` 1,820 — **3.2 %**, against §8's finding that `-Os` adds 7
+  stores. Not worth it on this evidence. A real test would need the whole
+  3.48 M-line output, where the effect could differ; code *layout* (ordering
+  hot functions together) is the lever that would actually matter there, and
+  it needs profile data.
