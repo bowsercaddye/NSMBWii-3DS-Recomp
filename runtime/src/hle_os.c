@@ -319,7 +319,13 @@ uint32_t rt_prof_frame(void)
            100 * g_prof_us[PROF_TEX] / total, 100 * g_prof_us[PROF_AUDIO] / total,
            100 * g_prof_us[PROF_GPUWAIT] / total, 100 * g_prof_us[PROF_IDLE] / total,
            100 * (total - g_prof_us[PROF_TL] - g_prof_us[PROF_SUBMIT] - g_prof_us[PROF_AUDIO] -
-                  g_prof_us[PROF_GPUWAIT] - g_prof_us[PROF_IDLE]) / total);
+                  g_prof_us[PROF_GPUWAIT] - g_prof_us[PROF_IDLE] - g_prof_us[PROF_RINGFULL] -
+                  g_prof_us[PROF_GXSYNC]) / total);
+    /* How much of "game+rest" was the guest thread waiting on the GX thread.
+     * High here means core 2 is the critical path and guest-code work buys
+     * nothing; near zero means the reverse. */
+    rt_log("[prof] guest thread blocked on the GX thread: %.0f%% ring full, %.0f%% GXDrawDone",
+           100 * g_prof_us[PROF_RINGFULL] / total, 100 * g_prof_us[PROF_GXSYNC] / total);
     rt_log("[frame] %lu frames, worst %lu ms; over 60/30/20/15/10/5/2 fps: "
            "%lu %lu %lu %lu %lu %lu %lu, slower %lu",
            (unsigned long)n, (unsigned long)(s_worst / 1000),

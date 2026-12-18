@@ -250,9 +250,13 @@ static void gx_put(const uint8_t *b, uint32_t n)
         gx_feed(b, n);
         return;
     }
-    while (s_ring_wl + n - s_ring_r > RING_SIZE) {     /* full: let the GX thread catch up */
-        gx_publish();
-        plat_sleep_us(0);
+    if (s_ring_wl + n - s_ring_r > RING_SIZE) {        /* full: let the GX thread catch up */
+        PROF_BEGIN(rf);
+        do {
+            gx_publish();
+            plat_sleep_us(0);
+        } while (s_ring_wl + n - s_ring_r > RING_SIZE);
+        PROF_END(rf, PROF_RINGFULL);
     }
     for (uint32_t i = 0; i < n; i++)
         s_ring[(s_ring_wl + i) % RING_SIZE] = b[i];
@@ -267,8 +271,13 @@ void gx_sync(void)
     if (s_gx_threaded <= 0)
         return;
     gx_publish();
-    while (s_ring_r != s_ring_wl)
-        plat_sleep_us(0);
+    if (s_ring_r != s_ring_wl) {
+        PROF_BEGIN(gs);
+        do
+            plat_sleep_us(0);
+        while (s_ring_r != s_ring_wl);
+        PROF_END(gs, PROF_GXSYNC);
+    }
 }
 
 static uint32_t s_cp_base, s_cp_end;    /* GP (read side) FIFO, from CP registers */

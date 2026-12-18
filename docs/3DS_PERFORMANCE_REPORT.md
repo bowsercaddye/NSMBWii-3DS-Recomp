@@ -954,3 +954,72 @@ over two cores.
 only `APT_CheckNew3DS` is. That is a potential third core. Whether it is worth
 the complexity depends on which core is actually the critical path, which
 §11's correction says is unknown until someone runs the thing.
+
+---
+
+## 13. The per-primitive cost says something is wrong
+
+Written 2026-12-18, after a request for 20-23 FPS. That is **further** from
+reach than 15, not closer: from 1.1 FPS it is ~20x. But working the measured
+numbers per primitive turns up something that does not look like slow code.
+
+§2.1 measured ~12,200 primitives per frame at 1.1 FPS. So **[estimate]**:
+
+| | |
+|---|---|
+| Frame time | 909 ms |
+| Per primitive | 74.5 us = **~59,900 cycles** at 804 MHz |
+| Rendering half only (51 %) | **~30,500 cycles** per primitive |
+| Budget for 20 FPS at the same primitive count | 4.1 us = **~3,300 cycles** |
+
+A primitive is a handful of vertices. Tens to low hundreds of cycles each is
+the right order; 30,500 is three orders out. Either primitives are far larger
+than assumed, or there is a **fixed per-primitive cost that is pathological** —
+state setup repeated per draw, a cache missing every time, a sync per
+primitive. A 10x hiding in a pathology is far more plausible than a 10x from
+grinding instruction counts, so this is the thing to chase.
+
+It cannot be chased from here. It needs a profile.
+
+### 13.1 Why the existing profile cannot answer it
+
+The guest game runs on core 0 and `gx_feed` — the whole vertex path and draw
+submission — on core 2. The `[prof]` percentages are each thread's busy time
+over wall time, so they overlap rather than sum, and **"game+rest" is computed
+as a residual**: total minus the measured buckets. Any time the guest thread
+spends *waiting on the GX thread* therefore lands in "game+rest" and reads as
+the game being expensive.
+
+That is why §2.1's "game 27-30 %" cannot distinguish a slow game from a game
+blocked on rendering, and why the §11 table is only a rough bound.
+
+### 13.2 What was added so it can
+
+Two counters for the only two places the guest thread blocks on the GX thread:
+
+| Counter | Where | Meaning |
+|---|---|---|
+| `PROF_RINGFULL` | the ring-full spin in `gx_publish`'s writer (`hw.c`) | the GX thread cannot keep up |
+| `PROF_GXSYNC` | `gx_sync` | the game waited for a drain (`GXDrawDone`) |
+
+Both are now subtracted from the residual and reported on their own line:
+
+```
+[prof] guest thread blocked on the GX thread: 31% ring full, 4% GXDrawDone
+```
+
+`tools/summarize_log.py` turns that into a verdict, since it decides which half
+of the work is worth optimizing at all:
+
+- **>= 25 % blocked** — the GX thread is the critical path. Rendering work
+  pays; guest-code work buys nothing.
+- **<= 5 % blocked** — the guest thread is the critical path. Guest-code work
+  pays; rendering work buys nothing.
+- **in between** — both halves pay something.
+
+The existing `[gx] ... ms per VI frame on the GX thread` line gives core 2's
+absolute busy time alongside it.
+
+**Until that line exists, half of any optimization effort is likely to be
+spent on the core that is not the bottleneck.** That is the single highest
+-value thing left, and it costs one run.
