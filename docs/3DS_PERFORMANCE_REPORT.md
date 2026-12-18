@@ -538,6 +538,7 @@ says otherwise.
 | `plat_time_us` converts ticks with a multiply instead of `__aeabi_uldivmod` | `platform_3ds.c` | ARM codegen |
 | Per-primitive profiling samples 1 primitive in 64, not 1 in 8 | `runtime.h` | — |
 | `[prof]`/`[tl]`/`[mem]` report every 10 s as well as every 120 frames, plus a `[frame]` histogram | `hle_os.c`, `gfx_c3d.c` | — |
+| Vertex loader narrowed to what the CPU transform reads: the texture coordinate slots and the normal nothing samples are left unwritten, and only `texmtx[0..ngen)` is copied. Only in `cpu_tl`, where `gfx_draw_raw` never takes a draw, so the GPU path is untouched. | 166 -> 131 ns per vertex at `ngen=1` on ARMv6k (qemu), about 7% of an unlit vertex | `tools/test_transform.c`: 2.36 M raw fields poisoned outside the read set without changing a single transform output, plus three deliberate breakages of the read set, each caught |
 
 ### 8.2 Per-vertex cost after the change
 
@@ -571,6 +572,11 @@ What this says:
   nothing reads. Narrowing it to the slots some texgen references is the
   obvious next step and was deliberately not taken yet (8.4).
 
+The vertex loader itself now costs 131 ns instead of 166 at `ngen=1`. It is
+still about a third of an unlit vertex: what remains is the stream reads
+themselves, which cannot be skipped, because the pointer has to advance past
+every attribute the stream carries whether or not anything samples it.
+
 ### 8.3 What is not verified
 
 The two changes that could show up as wrong textures or blending rather than a
@@ -582,7 +588,7 @@ file next to `log.txt`:
 | `no_need_mask` | the transform computes all eight texgens and both channels again |
 | `no_sig_split` | a CPU batch is compared against the full signature and the XF memory generation again |
 
-`-DRT_NO_RESTRICT` likewise reverts the lifter change, though that one would
+`no_narrow_load`, `-DRT_NO_RESTRICT` likewise reverts the lifter change, though that one would
 show as a crash or wrong behaviour, not wrong pixels.
 
 The batch signature split rests on an argument rather than a test: a CPU
