@@ -154,6 +154,14 @@ exists are skipped, so it is safe to run again. By hand:
 | "not enough memory" on 3DS | you started the `.3dsx`, or it is an Old 3DS |
 | very slow on 3DS | expected for now (see the [performance report](3DS_PERFORMANCE_REPORT.md)); in Azahar use 300% CPU |
 
+To boil a run's `log.txt` down to the handful of numbers that say whether it is
+fast enough -- frames at 15 fps or better, the fps spread, and where the time
+goes -- run:
+
+```bash
+python3 tools/summarize_log.py <log.txt>
+```
+
 Still stuck? Open an issue with `log.txt` (and `crash.txt` / `hang.txt` on 3DS, if
 present).
 

@@ -94,7 +94,8 @@ ${CIA:+  Installable CIA:       $(pwd)/$CIA
 }  First check Emulation -> Configure -> System:
       New 3DS mode        ON
       CPU clock speed     300%
-  Play a level for a minute or two, then quit and send back:
-      $DATA/log.txt
-  The [frame], [prof] and [tl] lines in it are what decide the next round.
+  Play a level for a minute or two, then quit. For the short version:
+      $PY tools/summarize_log.py "$DATA/log.txt"
+  Paste that back -- it is the few numbers that matter. The whole
+  $DATA/log.txt is still worth keeping if anything crashed.
 EOM
