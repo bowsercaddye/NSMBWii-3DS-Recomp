@@ -181,6 +181,9 @@ static struct {
     float mat[2][4], amb[2][4];
     uint32_t gen[8], post[8];
     uint32_t pnmtx, texmtx[8];              /* defaults from CP matidx */
+    uint32_t src_tex;                       /* bit i: raw tex coord i is read */
+    int src_nrm;                            /* any of nrm[0..2] is read */
+    int narrow;                             /* skip loading what nothing reads */
 } s_xp;
 
 static void unpack_rgba(uint32_t c, float *out);
@@ -231,6 +234,16 @@ static void build_vplan(int vat)
     pl->valid = 1;
 }
 
+#ifdef __3DS__
+static int narrow_load(void)
+{
+    static int v = -1;
+    if (v < 0)
+        v = gfx_cpu_tl() && !rt_debug_flag("no_narrow_load");
+    return v;
+}
+#endif
+
 static void setup_xf(void)
 {
     static int nolight = -1;
@@ -268,6 +281,28 @@ static void setup_xf(void)
         s_xp.texmtx[i] = BITS(g_gx.cp_matidx_a, 6 + 6 * i, 6);
     for (int i = 0; i < 4; i++)
         s_xp.texmtx[4 + i] = BITS(g_gx.cp_matidx_b, 6 * i, 6);
+
+    /* What the CPU transform will actually read of a loaded vertex. Only a
+     * regular texgen reads a raw source; emboss and color texgens read outputs
+     * transform() has already computed. Clearing the tex slots and the normal
+     * that nothing reads is most of load_vertex's cost, so when the CPU
+     * transform is the only consumer of a raw vertex -- which is exactly what
+     * cpu_tl means, since gfx_draw_raw then never takes a draw -- skip it. */
+    s_xp.src_tex = 0;
+    s_xp.src_nrm = s_xp.need_normal;
+    for (int i = 0; i < s_xp.ngen; i++) {
+        uint32_t type = BITS(s_xp.gen[i], 4, 3);
+        if (type >= 1 && type <= 3)
+            continue;
+        uint32_t row = BITS(s_xp.gen[i], 7, 5);
+        if (row >= 5 && row <= 12)
+            s_xp.src_tex |= 1u << (row - 5);
+        else if (row == 1 || row == 3 || row == 4)
+            s_xp.src_nrm = 1;
+    }
+#ifdef __3DS__
+    s_xp.narrow = narrow_load();
+#endif
 }
 
 static const VtxPlan *draw_setup(int vat)
@@ -289,7 +324,9 @@ static const uint8_t *load_vertex(const VtxPlan *pl, const uint8_t *p, RawVertex
 {
     uint8_t tmp[64];
     v->pnmtx = s_xp.pnmtx;
-    memcpy(v->texmtx, s_xp.texmtx, sizeof v->texmtx);
+    /* texgen i reads texmtx[i] only for i < ngen, and so does every backend */
+    memcpy(v->texmtx, s_xp.texmtx,
+           s_xp.narrow ? (size_t)s_xp.ngen * sizeof *s_xp.texmtx : sizeof v->texmtx);
     if (pl->pnmtx_direct)
         v->pnmtx = *p++ & 63;
     if (pl->texmtx_direct)
@@ -309,7 +346,7 @@ static const uint8_t *load_vertex(const VtxPlan *pl, const uint8_t *p, RawVertex
             if (pl->nrm.n == 3)
                 memset(v->nrm[1], 0, sizeof v->nrm[1] * 2);
         }
-    } else {
+    } else if (!s_xp.narrow || s_xp.src_nrm) {
         memset(v->nrm, 0, sizeof v->nrm);
     }
     for (int i = 0; i < 2; i++) {
@@ -321,16 +358,21 @@ static const uint8_t *load_vertex(const VtxPlan *pl, const uint8_t *p, RawVertex
             memset(v->col8[i], 255, 4);
         }
     }
+    /* a present attribute is read whether or not anything consumes it: the
+     * stream pointer has to advance past it either way */
+    const uint32_t stex = s_xp.narrow ? s_xp.src_tex : 0xFFu;
     for (uint32_t i = 0; i < pl->ntex; i++) {
         const Attr *at = &pl->tex[i];
-        v->tex[i][1] = 0;
-        if (at->type)
+        if (at->type) {
+            v->tex[i][1] = 0;
             at->rd(attr_ptr(at->type, &p, at->array, tmp, at->size), at->scale, at->n, v->tex[i]);
-        else
-            v->tex[i][0] = 0;
+        } else if ((stex >> i) & 1) {
+            v->tex[i][0] = v->tex[i][1] = 0;
+        }
     }
     for (uint32_t i = pl->ntex; i < 8; i++)
-        v->tex[i][0] = v->tex[i][1] = 0;
+        if ((stex >> i) & 1)
+            v->tex[i][0] = v->tex[i][1] = 0;
     return p;
 }
 

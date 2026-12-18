@@ -24,6 +24,7 @@ uint64_t plat_time_us(void) { return 0; }
 uint64_t g_prof_us[PROF_SLOTS];
 uint32_t g_prof_tick;
 int rt_debug_flag(const char *n) { (void)n; return 0; }
+int gfx_cpu_tl(void) { return 1; }
 void rt_log(const char *f, ...) { (void)f; }
 void rt_fatal(const char *f, ...) { (void)f; exit(2); }
 uint8_t *g_memmap[65536];
@@ -139,6 +140,7 @@ int main(void)
     for (int i = 0; i < 65536; i++)
         g_memmap[i] = mem;
 
+    long poison_fields = 0;
     long checked = 0, skipped_outputs = 0, proved_skipped = 0, expansions = 0,
          lit_checked = 0, combined_path = 0;
     for (int iter = 0; iter < 200000; iter++) {
@@ -249,13 +251,50 @@ int main(void)
             }
             checked++;
         }
+
+        /* The second claim: load_vertex only fills in what transform() reads,
+         * namely s_xp.src_tex / s_xp.src_nrm / texmtx[0..ngen). Poison every
+         * raw field outside that set -- which is what a narrowed load leaves
+         * stale -- and the full transform must come out bit-identical. */
+        RawVertex poison = raw;
+        int poisoned = 0;
+        for (int i = 0; i < 8; i++) {
+            if ((s_xp.src_tex >> i) & 1) continue;
+            poison.tex[i][0] = -1234.5f; poison.tex[i][1] = 9876.5f;
+            poisoned++;
+        }
+        if (!s_xp.src_nrm) {
+            for (int a = 0; a < 3; a++) for (int k = 0; k < 3; k++) poison.nrm[a][k] = -4321.5f;
+            poisoned++;
+        }
+        for (int i = s_xp.ngen; i < 8; i++) {
+            poison.texmtx[i] = (uint32_t)(rnd() & 63);
+            poisoned++;
+        }
+        set_need(0xFF, 3);
+        GXVertex poisoned_out;
+        memset(&poisoned_out, 0x33, sizeof poisoned_out);
+        transform(&poison, &poisoned_out);
+        if (memcmp(&poisoned_out, &full, sizeof full)) {
+            printf("iter %d: transform read a raw field the narrowed loader "
+                   "does not fill (src_tex %02lx src_nrm %d ngen %d)\n", iter,
+                   (unsigned long)s_xp.src_tex, s_xp.src_nrm, s_xp.ngen);
+            return 1;
+        }
+        poison_fields += poisoned;
     }
     printf("OK: %ld needed outputs bit-identical, %ld skipped, of which %ld\n"
            "    provably would have been computed before (the mask is active);\n"
            "    %ld outputs pulled back in by the dependency expansion;\n"
            "    %ld channel colours agree with the original light_channel,\n"
-           "    %ld of them computed by the combined colour+alpha pass\n",
-           checked, skipped_outputs, proved_skipped, expansions, lit_checked, combined_path);
+           "    %ld of them computed by the combined colour+alpha pass,\n"
+           "    %ld raw fields poisoned without changing a transform output\n"
+           "    (so the narrowed vertex loader may leave them unwritten)\n",
+           checked, skipped_outputs, proved_skipped, expansions, lit_checked, combined_path, poison_fields);
+    if (poison_fields < 100000) {
+        printf("FAIL: barely any raw field was poisoned; the narrowing is untested\n");
+        return 1;
+    }
     if (combined_path < 1000) {
         printf("FAIL: the combined lighting pass was barely exercised\n");
         return 1;

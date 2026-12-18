@@ -1612,15 +1612,22 @@ static int tl_append(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx,
     return 1;
 }
 
-int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uint32_t nidx, int texmtx_direct)
+/* the "cpu_tl" switch keeps the transform on the CPU: then gfx_draw_raw never
+ * takes a draw, so the CPU transform is the only consumer of a loaded vertex */
+int gfx_cpu_tl(void)
 {
-    static int cpu_tl = -1;       /* the "cpu_tl" switch keeps the transform on the CPU */
+    static int cpu_tl = -1;
     if (cpu_tl < 0) {
         cpu_tl = rt_debug_flag("cpu_tl");
         rt_log("gfx: vertex transform on the %s", cpu_tl ? "CPU (cpu_tl)" : "GPU");
     }
+    return cpu_tl;
+}
+
+int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uint32_t nidx, int texmtx_direct)
+{
     (void)texmtx_direct;          /* texture matrix rows are per vertex */
-    if (cpu_tl || !nidx || nverts > 0xFFFF) {
+    if (gfx_cpu_tl() || !nidx || nverts > 0xFFFF) {
         s_tl_count[4]++;
         return 0;
     }

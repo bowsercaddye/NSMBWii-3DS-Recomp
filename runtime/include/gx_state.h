@@ -140,6 +140,7 @@ void gfx_cpu_need(GXCpuNeed *need);
  * computed. Says whether narrowing the transform to the sampled outputs is
  * worth anything on this game's draws, which decides where to optimize next. */
 extern uint32_t g_gx_tl_stats[3];
+int gfx_cpu_tl(void);
 #endif
 void gfx_efb_copy(uint32_t trigger);                         /* BP 0x52 */
 void gfx_present(void);
