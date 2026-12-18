@@ -832,3 +832,70 @@ the easy mistake, and it is already right.
 Interleaving `f[]` and `ps1[]` into one array of pairs, so the two stores could
 become one `strd`, was tried in §8 and produced byte-identical code. There is
 no cheap win here.
+
+---
+
+## 11. What is actually reachable
+
+Written 2026-12-18, to answer "15 FPS consistently" with the numbers that
+exist rather than with optimism. All arithmetic below is **[estimate]** built
+on the **[measured]** split in §9.3.
+
+### 11.1 The heaviest scene
+
+Starting point: 1.1 FPS, with time split rendering ~51 % (reading GX vertices
+~25 %, writing GPU vertices and batching ~26 %), recompiled guest code ~40 %,
+everything else ~9 %.
+
+| Scenario | Remaining time | FPS |
+|---|---|---|
+| Today | 100 % | 1.1 |
+| Rendering free | 49 % | 2.2 |
+| Rendering free **and** guest code 2× faster | 29 % | 3.8 |
+| Rendering free **and** guest code 4× faster | 19 % | 5.8 |
+| 15 FPS | 7.4 % | 15 |
+
+15 FPS needs 13.6×. Deleting the renderer entirely buys 2×. The guest code
+would then have to run roughly **13× faster than it does now** — and it is
+already ahead-of-time compiled C through `-O2`, not interpreted. The §8 round
+cut generated instruction count 17.6 %, which is a real gain and nowhere near
+the order of magnitude required.
+
+**15 FPS is not reachable in the heavy scenes.** That is a property of the
+workload and the 804 MHz ARM11, not a missing optimization.
+
+### 11.2 The light scenes
+
+§2.1 measured 3–11 FPS at boot and on the title screen, where transform is
+0–1 % and submission 5–7 % — there the game itself is most of the frame. From
+11 FPS, 15 needs only 1.36×, which is within reach of guest-code work. From 3
+FPS it is not.
+
+So the honest form of the target is: **15 FPS is achievable in light scenes and
+not in heavy ones**, and "consistently" is the part that cannot be delivered.
+
+### 11.3 What is left that is worth doing
+
+Ranked by evidence, not by appeal:
+
+1. **Measure.** Every number above descends from one Azahar session on
+   2026-10-30. Two rounds of work have landed since and nothing has been run.
+   `tools/azahar_cpu_tl.sh` plus `tools/summarize_log.py` make this one
+   command and a paste.
+2. **Guest code**, via generated instruction count (`tools/lifter/`). It is
+   ~40 % of the frame and the only term with real headroom.
+3. **Vertex I/O**, the ~51 %: reading GX vertices and writing GPU vertices are
+   now the whole of the rendering cost, the transform having been moved to the
+   PICA200 (§9).
+
+### 11.4 Closed, with evidence — do not re-try
+
+| Idea | Why it is closed |
+|---|---|
+| Drop the `ps1` mirror | Correctness bug, not overhead (§10) |
+| Keep GPRs in locals | Measured 452 → 450 instructions (§8) |
+| Interleave `f[]` with `ps1[]` | Byte-identical codegen (§8) |
+| `-O3`, `-Os` | Identical, and `-Os` trades 12 instructions for 7 stores (§8) |
+| `-fno-trapping-math`, `-fno-math-errno`, `-fno-signed-zeros`, `-fipa-pta` | All byte-identical to `-O2` |
+| `-funroll-loops` | Worse: 465 → 555 instructions |
+| Perfect the GPU transform | Measured 4,646 → 0 fallbacks bought 1.0 → 1.1 FPS (§9) |
