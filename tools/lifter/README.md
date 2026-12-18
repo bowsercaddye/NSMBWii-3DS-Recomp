@@ -21,6 +21,14 @@ that clobbers the volatile registers and rewrites the condition register, and
 `rt_poll` always fires into a handler that does the same, so the points where
 a cached register has to be written back are actually exercised.
 
+Generated programs anchor every base register into the mapped region before
+each access, so the test is about the lifter and not about where a wild pointer
+lands. Half of them open with a hardware base, which puts the whole function on
+the checked accessors. Between them the programs cover the plain, checked and
+MMIO accessors, 32- and 64-bit float accesses, both sides of the condition
+register heuristic, CR logical ops, `mfcr`/`mtcrf`/`mcrf`/`mcrxr`, float
+compares and rc-forms, and backward loops (where `rt_poll` fires).
+
 A mismatch prints the differing lines and leaves the program in `fail_<n>.s`.
 
 Needs `binutils-powerpc-linux-gnu` and a host `gcc`.

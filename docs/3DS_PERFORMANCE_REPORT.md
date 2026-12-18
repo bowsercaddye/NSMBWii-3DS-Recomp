@@ -654,6 +654,9 @@ Three items of the list above turned out to need nothing:
   and did pay, because those writes are four bytes the compiler must keep
   because something outside the function might read them.
 
+`-O3` produces byte-identical code to `-O2` on these kernels and `-Os` trades
+12 fewer instructions for 7 more stores, so the `-O2` in the Makefile stays.
+
 Also measured and dropped: interleaving `f[]` and `ps1[]` into one array of
 pairs, so a float op writes 16 contiguous bytes instead of two places 256 bytes
 apart. GCC emits the same instructions either way, and the two arrays together

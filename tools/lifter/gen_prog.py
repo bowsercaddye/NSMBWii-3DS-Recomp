@@ -23,9 +23,22 @@ def anchor(reg):
 
 
 def prog(rng, n=24, callee="f_callee", with_calls=True):
+    # see below: a program may open with a hardware base, which puts the whole
+    # function on the checked accessors
     """Return a list of asm lines plus the set of forward label numbers used."""
     lines, pending = [], []
     nlab = 0
+    # A function that computes any hardware address is lifted with the checked
+    # accessors throughout (Lifter.hw_func), which is 44,365 sites in the game
+    # and a different code path for every access. Half the programs open with
+    # one so that path is covered, and some then read through it, which the
+    # lifter recognises as a constant hardware base and routes to mmio_*.
+    if rng.random() < 0.5:
+        hw = rng.choice(GPR)
+        lines.append("\tlis r%d, 0xCC01" % hw)
+        if rng.random() < 0.5:
+            lines.append("\tlwz r%d, 0x24(r%d)" % (rng.choice(GPR), hw))
+            lines.append("\tstw r%d, 0x28(r%d)" % (rng.choice(GPR), hw))
     for k in range(n):
         # close any label whose turn has come
         for lab in [l for l, at in pending if at == k]:
@@ -107,7 +120,8 @@ def prog(rng, n=24, callee="f_callee", with_calls=True):
             lines.append("\tmcrxr cr%d" % rng.choice(CRF))
         elif pick == 16:                       # float compares write a CR field
             lines += anchor(a)
-            lines.append("\tlfs f%d, %d(r%d)" % (rng.randrange(8), rng.randrange(-2, 3) * 4, a))
+            lines.append("\t%s f%d, %d(r%d)" % (rng.choice(["lfs", "lfd"]),
+                                               rng.randrange(8), rng.randrange(-2, 3) * 8, a))
         elif pick == 17:
             lines.append("\t%s cr%d, f%d, f%d" % (rng.choice(["fcmpu", "fcmpo"]),
                                                   rng.choice(CRF), rng.randrange(8),
@@ -115,7 +129,8 @@ def prog(rng, n=24, callee="f_callee", with_calls=True):
         elif pick == 18:
             if rng.random() < 0.5:
                 lines += anchor(a)
-                lines.append("\tstfs f%d, %d(r%d)" % (rng.randrange(8), rng.randrange(-2, 3) * 4, a))
+                lines.append("\t%s f%d, %d(r%d)" % (rng.choice(["stfs", "stfd"]),
+                                                   rng.randrange(8), rng.randrange(-2, 3) * 8, a))
             else:
                 # the rc form writes cr1 from the FPSCR exception bits
                 fd, fa, fb = (rng.randrange(8) for _ in range(3))
