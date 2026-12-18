@@ -562,9 +562,11 @@ What this says:
 - **The needed-output mask only pays where there is something to skip.** Eight
   texgens set up now cost 1.03x three, where before the mask the same draw cost
   about 2x **[measured]**. On draws that set up three or fewer it saves nothing.
-  How many NSMBW actually sets up is **still unmeasured** — the `[tl]` line and
-  a counter on `s_xp.ngen` would settle it, and it decides whether this change
-  is worth anything in practice.
+  How many NSMBW actually sets up is **still unmeasured**, and it decides
+  whether this change is worth anything in practice. The `[tl]` line now counts
+  it: "CPU transform: N primitives per frame, X texgens set up and Y computed
+  each". If X is at most 3, the mask's texgen half buys nothing on this game and
+  step 3 below matters more than it looks.
 - **`load_vertex` is 38% of an unlit vertex**, mostly clearing attribute slots
   nothing reads. Narrowing it to the slots some texgen references is the
   obvious next step and was deliberately not taken yet (8.4).

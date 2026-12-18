@@ -588,6 +588,9 @@ void gx_light_color(const GXRawVertex *in, int ch, float out[4])
 }
 
 int g_gx_debug_vertex;
+#ifdef __3DS__
+uint32_t g_gx_tl_stats[3];
+#endif
 
 /* Outputs the render backend will read of each transformed vertex. GX computes
  * 8 texgens and 2 color channels; a backend usually samples far fewer, and a
@@ -820,6 +823,9 @@ void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
             } else {
                 set_need(0xFF, 3);
             }
+            g_gx_tl_stats[0]++;
+            g_gx_tl_stats[1] += (uint32_t)s_xp.ngen;
+            g_gx_tl_stats[2] += (uint32_t)__builtin_popcount(s_need_tex & ((1u << s_xp.ngen) - 1));
         }
 #endif
         prep_lights_cached();

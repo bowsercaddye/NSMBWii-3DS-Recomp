@@ -1974,6 +1974,12 @@ void gfx_present(void)
                (unsigned long)(s_tl_count[4] / nf), s_tl_count[5] / (double)nf);
         rt_log("[tl] %lu vertices per frame, %lu with an indirect lookup", (unsigned long)(s_tl_verts[0] / nf),
                (unsigned long)(s_tl_verts[1] / nf));
+        if (g_gx_tl_stats[0])
+            rt_log("[tl] CPU transform: %lu primitives per frame, %.2f texgens set up and %.2f computed each",
+                   (unsigned long)(g_gx_tl_stats[0] / nf),
+                   (double)g_gx_tl_stats[1] / g_gx_tl_stats[0],
+                   (double)g_gx_tl_stats[2] / g_gx_tl_stats[0]);
+        memset(g_gx_tl_stats, 0, sizeof g_gx_tl_stats);
         memset(s_tl_verts, 0, sizeof s_tl_verts);
         struct mallinfo mi = mallinfo();
         rt_log("[mem] GPU %.1f ms drawing per frame, heap %lu/%lu KiB used, linear free %lu KiB, VRAM free %lu KiB, "

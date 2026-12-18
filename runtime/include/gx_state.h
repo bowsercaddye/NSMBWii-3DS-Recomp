@@ -136,6 +136,10 @@ typedef struct {
     uint32_t chan;     /* bit i: color channel i is rasterized */
 } GXCpuNeed;
 void gfx_cpu_need(GXCpuNeed *need);
+/* CPU transform counters: primitives, texgens set up, texgens actually
+ * computed. Says whether narrowing the transform to the sampled outputs is
+ * worth anything on this game's draws, which decides where to optimize next. */
+extern uint32_t g_gx_tl_stats[3];
 #endif
 void gfx_efb_copy(uint32_t trigger);                         /* BP 0x52 */
 void gfx_present(void);
