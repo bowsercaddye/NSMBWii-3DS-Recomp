@@ -124,6 +124,18 @@ The first build takes a while: the generated code is big.
 Saves go to `SD:/3ds/nsmbw/save/`, the log to `SD:/3ds/nsmbw/log.txt`.
 
 **Or try it in Azahar**
+
+For the `cpu_tl` performance run, one script does all of the above:
+
+```bash
+tools/azahar_cpu_tl.sh /c/nsmbw/nsmbwii.iso
+```
+
+It extracts the disc, recompiles, builds the `.cxi`, copies `game.iso` and
+`rel_image.bin` into `%APPDATA%\Azahar\sdmc\3ds\nsmbw\`, creates the
+`cpu_tl` switch file and tells you what to load. Steps whose output already
+exists are skipped, so it is safe to run again. By hand:
+
 1. *Emulation → Configure → System*: turn on **New 3DS mode**.
 2. Set **CPU clock speed to 300%**. A real New 3DS runs at 804 MHz; at 100% Azahar
    emulates 268 MHz.
