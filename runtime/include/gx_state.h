@@ -109,6 +109,8 @@ void gx_texgen(const GXRawVertex *in, int i, float out[3]);
 /* lit vertex color of channel ch; gx_prep_lights() first, once per draw */
 void gx_prep_lights(void);
 void gx_light_color(const GXRawVertex *in, int ch, float out[4]);
+/* color channel ch as transform() computes it, lit or not */
+void gx_chan_color(const GXRawVertex *in, int ch, float out[4]);
 
 /* --- gx_texture.c */
 const GXTexture *gx_get_texture(int unit);

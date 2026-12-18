@@ -142,7 +142,7 @@ int main(void)
 
     long poison_fields = 0;
     long checked = 0, skipped_outputs = 0, proved_skipped = 0, expansions = 0,
-         lit_checked = 0, combined_path = 0;
+         lit_checked = 0, combined_path = 0, chan_checked = 0;
     for (int iter = 0; iter < 200000; iter++) {
         randomize_state();
         g_gx_state_gen++;
@@ -175,6 +175,23 @@ int main(void)
 
         set_need(0xFF, 3);
         transform(&raw, &full);
+
+        /* gx_chan_color must be the same channel colour transform() writes:
+         * the GPU transform path feeds a colour texgen's coordinate from it,
+         * so any difference is a rendering difference on that path. */
+        for (int ch = 0; ch < 2; ch++) {
+            float c[4];
+            memset(c, 0x5A, sizeof c);
+            gx_chan_color(&raw, ch, c);
+            if (memcmp(c, full.color[ch], sizeof c)) {
+                printf("iter %d: gx_chan_color(%d) %g %g %g %g != transform %g %g %g %g\n",
+                       iter, ch, c[0], c[1], c[2], c[3], full.color[ch][0],
+                       full.color[ch][1], full.color[ch][2], full.color[ch][3]);
+                return 1;
+            }
+            chan_checked++;
+        }
+
         set_need(g_need_tex, g_need_chan);
         /* the set after expansion: a requested texgen can pull in another one
          * (emboss) or a color channel (color texgen), and those are computed
@@ -289,8 +306,10 @@ int main(void)
            "    %ld channel colours agree with the original light_channel,\n"
            "    %ld of them computed by the combined colour+alpha pass,\n"
            "    %ld raw fields poisoned without changing a transform output\n"
-           "    (so the narrowed vertex loader may leave them unwritten)\n",
-           checked, skipped_outputs, proved_skipped, expansions, lit_checked, combined_path, poison_fields);
+           "    (so the narrowed vertex loader may leave them unwritten),\n"
+           "    %ld gx_chan_color results identical to transform's channel\n",
+           checked, skipped_outputs, proved_skipped, expansions, lit_checked, combined_path,
+           poison_fields, chan_checked);
     if (poison_fields < 100000) {
         printf("FAIL: barely any raw field was poisoned; the narrowing is untested\n");
         return 1;

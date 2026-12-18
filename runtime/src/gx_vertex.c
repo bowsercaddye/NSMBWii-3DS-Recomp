@@ -629,6 +629,30 @@ void gx_light_color(const GXRawVertex *in, int ch, float out[4])
     }
 }
 
+/* Color channel ch exactly as transform() computes out->color[ch], for callers
+ * that need one channel and not a whole vertex. The GPU transform path uses it
+ * for color texgens, whose coordinate is the channel's rgb (see texgen type 2
+ * and 3 below); the position transform then stays on the GPU. Unlike
+ * transform() this ignores s_need_chan, which only the CPU path maintains. */
+void gx_chan_color(const GXRawVertex *in, int ch, float out[4])
+{
+    if (ch < 0 || ch >= s_xp.nchan) {
+        out[0] = out[1] = out[2] = out[3] = 0;
+        return;
+    }
+    const ChanComp *rgb = &s_comp[ch][0], *alpha = &s_comp[ch][1];
+    if (!rgb->lit && !alpha->lit) {          /* same shortcut transform() takes */
+        const float *crgb = rgb->mat ? rgb->mat : in->col[ch];
+        const float *ca = alpha->mat ? alpha->mat : in->col[ch];
+        out[0] = crgb[0];
+        out[1] = crgb[1];
+        out[2] = crgb[2];
+        out[3] = ca[3];
+        return;
+    }
+    gx_light_color(in, ch, out);
+}
+
 int g_gx_debug_vertex;
 #ifdef __3DS__
 uint32_t g_gx_tl_stats[3];

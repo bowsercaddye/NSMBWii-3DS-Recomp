@@ -1258,6 +1258,7 @@ typedef struct {
     float scale[3][2];
     RtMap m;
     int mode[3];
+    int cgen[3];                  /* mode 3: the color channel the coordinate is */
     uint32_t gen[3];
     int chan, crgb, vrgb, va, lit;
     u8 mcol[4];
@@ -1590,6 +1591,14 @@ static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
                 gx_texgen(in, b->ds.ind[u].icoord, tc);
                 ind_coord(&b->ds.ind[u], tc, &s[0], &s[1]);
                 s[2] = 1.0f;
+            } else if (b->mode[u] == 3) {
+                /* a color texgen's coordinate is the channel's rgb, with no
+                 * texture matrix, projection or post matrix (gx_vertex.c) */
+                float c[4];
+                gx_chan_color(in, b->cgen[u], c);
+                s[0] = c[0];
+                s[1] = c[1];
+                s[2] = 1.0f;
             } else {
                 s[0] = s[1] = 0;
                 s[2] = 1.0f;
@@ -1641,6 +1650,16 @@ int gfx_cpu_tl(void)
     return cpu_tl;
 }
 
+/* "no_gpu_color_texgen" sends color texgens back to the CPU transform, to tell
+ * a rendering bug from this path without a rebuild */
+static int gpu_color_texgen(void)
+{
+    static int v = -1;
+    if (v < 0)
+        v = !rt_debug_flag("no_gpu_color_texgen");
+    return v;
+}
+
 int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uint32_t nidx, int texmtx_direct)
 {
     (void)texmtx_direct;          /* texture matrix rows are per vertex */
@@ -1679,9 +1698,13 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
     int chan = b->ds.chan;
     uint32_t ccr = g_gx.xf_regs[XF_COLOR0_CNTRL + chan], cca = g_gx.xf_regs[XF_ALPHA0_CNTRL + chan];
     b->lit = (uint32_t)chan < nchan && ((ccr | cca) & 2);
-    /* per unit: 0 constant (0, 0), 1 texgen on the GPU, 2 coordinate from the CPU */
+    /* per unit: 0 constant (0, 0), 1 texgen on the GPU, 2 coordinate from the CPU
+     * (indirect), 3 color texgen -- the coordinate is a color channel, so the
+     * CPU supplies it and the shader passes it through the identity matrix,
+     * leaving the position transform on the GPU */
     for (int u = 0; u < 3; u++) {
         b->mode[u] = 0;
+        b->cgen[u] = 0;
         b->gen[u] = 0;
     }
     for (int u = 0; u < b->ds.nunits; u++) {
@@ -1697,7 +1720,17 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
         } else if ((uint32_t)c < ngen) {
             b->gen[u] = g_gx.xf_regs[XF_TEXGEN0 + c];
             uint32_t ty = BITS(b->gen[u], 4, 3);
-            if (ty) {                               /* emboss and color texgens */
+            if (ty == 2 || ty == 3) {               /* color texgen */
+                if (gpu_color_texgen()) {
+                    b->cgen[u] = (int)ty - 2;
+                    b->mode[u] = 3;
+                    continue;
+                }
+                s_tl_gentype |= 1u << ty;
+                s_tl_count[s_fallback = 2]++;
+                return 0;
+            }
+            if (ty) {                               /* emboss texgen */
                 s_tl_gentype |= 1u << ty;
                 s_tl_count[s_fallback = 2]++;
                 return 0;

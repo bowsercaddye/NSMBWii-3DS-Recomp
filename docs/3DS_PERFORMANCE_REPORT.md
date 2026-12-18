@@ -776,8 +776,21 @@ before assuming either is hard — neither is the textbook version:
   is `inclr`, already a shader input. Channel 1 would need a second colour
   attribute, since the GPU path passes only one.
 
-So emboss and colour-channel-0 are both cheap; colour-channel-1 is the only one
-needing a new attribute. But first check a `[tl]` line from a real run: the
-`texgen types that forced the CPU transform` line now names which fired, and
-`s_tl_count[2]` was zero in the scene above. Code that never executes cannot be
-optimized.
+**Colour texgen is now implemented** (2026-12-18). It needs no shader change
+and no new attribute: `gfx_draw_raw` gives the unit `mode 3`, the CPU writes
+the channel colour as that unit's texgen source, and the shader passes it
+through the identity matrix it already reserves at rows 66-68 — so the position
+transform stays on the GPU. `no_gpu_color_texgen` sends it back to the CPU
+without a rebuild.
+
+Correctness is held by `gx_chan_color` in `gx_vertex.c` being exactly the
+channel colour `transform()` writes; `tools/test_transform.c` checks that on
+every iteration (400,000 comparisons bit-identical, and two deliberate
+breakages were caught). The glue in `gfx_draw_raw` is not covered by a test.
+
+**Emboss is still a fallback.** It copies an earlier texgen's *output*, which
+the shader computes per unit, so routing it means either mapping the source
+texgen to a PICA unit or recomputing it on the CPU — more machinery than
+colour, for a case measured at zero. Check the `texgen types that forced the
+CPU transform` line from a real run before building it: code that never
+executes cannot be optimized.
