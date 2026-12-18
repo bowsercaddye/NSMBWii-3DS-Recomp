@@ -635,8 +635,29 @@ programs that behave identically on random inputs.
 | The guest page table biased by its page number, so a guest access needs no mask: `g_membias[a >> 16] + a` | all six kernels smaller, 545 -> 504 instructions (-7.5%) across them | 20 M addresses over every mapped region agree with the old formula (`tools/lifter/biascheck.c`); 200 random programs |
 | A D-form access keeps its base register and displacement apart, so the page lookup comes from the base alone and accesses off one base share it | 504 -> 452 instructions; cumulatively 567 -> 452 (-20%) over the six kernels, with the compare kernel -38% and the matrix kernel -28% | 400 random programs x 5 starting states against a harness that models real regions; `biascheck.c` checks every displacement stays inside an allocation; two deliberate breakages caught |
 
-P8 (plain accessors for `r1`/`r2`/`r13` bases) turned out to be implemented
-already, in `Lifter.acc()`.
+Three items of the list above turned out to need nothing:
+
+- **P8** (plain accessors for `r1`/`r2`/`r13` bases) is implemented already, in
+  `Lifter.acc()`.
+- **P7** (paired-single loads and stores out of line) is implemented already:
+  `Lifter._psq` emits the inline float fast path and falls back to
+  `ppc_psq_l`/`ppc_psq_st` only for the quantized types. What P7 still suggests
+  beyond that -- HLE for `PSMTXConcat` and friends -- is untouched.
+- **P3.1** (the GPRs held in locals) is **measured not to pay**, which is worth
+  recording because it is the riskiest change the list proposes. Rewriting the
+  boundary-free kernels so every GPR they touch is a local, loaded at entry and
+  written back at each return, moves the six kernels from 452 instructions to
+  450: nothing. The aliasing that P3.1 was for is already gone, because the
+  context pointer is `restrict`-qualified (round of 2026-12-17), so GCC keeps
+  the guest registers in host registers by itself and explicit locals add
+  only the entry loads. P3.2, the condition register, was a separate matter
+  and did pay, because those writes are four bytes the compiler must keep
+  because something outside the function might read them.
+
+Also measured and dropped: interleaving `f[]` and `ps1[]` into one array of
+pairs, so a float op writes 16 contiguous bytes instead of two places 256 bytes
+apart. GCC emits the same instructions either way, and the two arrays together
+are 16 cache lines, so there was no locality argument left to test.
 
 Two leads this round measured but did **not** act on, both recorded here with
 their ceiling so the next round can judge them:
