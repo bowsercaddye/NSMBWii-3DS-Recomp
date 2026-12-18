@@ -794,3 +794,41 @@ texgen to a PICA unit or recomputing it on the CPU — more machinery than
 colour, for a case measured at zero. Check the `texgen types that forced the
 CPU transform` line from a real run before building it: code that never
 executes cannot be optimized.
+
+---
+
+## 10. The `ps1` mirror is required, not overhead
+
+Written 2026-12-18. §8 left one lead open with a measured ceiling: every
+single-precision float op and every `lfs` writes its result to both `f[n]` and
+`ps1[n]`, and dropping the second store took `k_mtx` from 159 to 149
+instructions and its stores from 23 to 13. It was left alone because whether
+the Gekko duplicates a scalar single-precision result into `ps1` decides
+whether that is sound.
+
+**It does. The mirror must stay.** Taking it out would be a correctness bug,
+not an optimization, so this lead is closed.
+
+Dolphin's interpreter is the practical ground truth here, and it splits the two
+cases explicitly — `Fill` writes both halves, `SetPS0` writes only `ps0`
+(`Source/Core/Core/PowerPC/Interpreter/Interpreter_FloatingPoint.cpp`):
+
+| Writes both halves (`Fill`) | Writes `ps0` only (`SetPS0`) |
+|---|---|
+| `fadds` `fsubs` `fmuls` `fdivs` | `fadd` `fsub` `fmul` `fdiv` |
+| `fmadds` `fmsubs` `fnmadds` `fnmsubs` | `fmadd` `fmsub` `fnmadd` `fnmsub` |
+| `fres` `frsp` | `frsqrte` `fsel` `fmr` `fabs` `fneg` `fnabs` |
+
+Every single-precision operation fills both; every double-precision one does
+not. A web search is not a reliable source for this — the results conflict,
+and one widely-read forum thread contradicts itself within the same post.
+
+`recomp/lift.py` already matches that table: `op59` lifts with `single=True`
+and writes both, `op63` arithmetic writes `ps0` alone, `frsp` writes both, and
+`fsel` is explicitly forced to the double-precision form (`if xo == 23: single
+= False`) even though it is reached through the same helper. That last one is
+the easy mistake, and it is already right.
+
+Interleaving `f[]` and `ps1[]` into one array of pairs, so the two stores could
+become one `strd`, was tried in §8 and produced byte-identical code. There is
+no cheap win here.
