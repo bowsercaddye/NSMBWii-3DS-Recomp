@@ -53,3 +53,11 @@ __pycache__/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# tools/lifter scratch: generated C, assembled kernels, failing cases
+tools/lifter/gen.c
+tools/lifter/gen.o
+tools/lifter/kernels.bin
+tools/lifter/kernels.o
+tools/lifter/fail_*.s
+tools/lifter/difftest_*/
