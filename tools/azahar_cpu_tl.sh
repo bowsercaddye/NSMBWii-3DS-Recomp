@@ -6,6 +6,10 @@
 #
 #     tools/azahar_cpu_tl.sh /c/nsmbw/nsmbwii.iso
 #
+# It changes to the project folder itself, so it can be started from anywhere:
+#
+#     /c/Documents/GitHub/NSMBWii-3DS-Recomp/tools/azahar_cpu_tl.sh /c/nsmbw/nsmbwii.iso
+#
 # Environment switches:
 #   CPU_TL=1   force the CPU vertex transform (diagnostic; default is the GPU)
 #   TRACE=0    drop the guest function-entry trace (faster, no guest backtrace)
@@ -21,8 +25,19 @@ die()  { printf '\n\033[1;31m!! %s\033[0m\n' "$*" >&2; exit 1; }
 
 ISO=${1:-}
 [ -n "$ISO" ] || die "usage: tools/azahar_cpu_tl.sh /c/path/to/nsmbwii.iso"
+
+# Resolve the ISO before changing directory, so a relative path still works.
+case $ISO in
+    /*) ;;
+    *) ISO="$PWD/$ISO" ;;
+esac
 [ -f "$ISO" ] || die "no such file: $ISO"
-[ -f Makefile ] && [ -d recomp ] || die "run this from the project folder"
+
+# Work from the project folder whatever directory this was started in: the
+# script lives in <project>/tools, so the root is one level up from it.
+SELF=$(cd "$(dirname "$0")" && pwd) || die "cannot resolve $0"
+cd "$SELF/.." || die "cannot enter the project folder above $SELF"
+[ -f Makefile ] && [ -d recomp ] || die "$PWD does not look like the project folder"
 [ -n "${DEVKITARM:-}" ] || die "DEVKITARM is not set: use the devkitPro MSYS2 shell, not Git Bash"
 PY=""
 for c in python python3 py; do command -v "$c" >/dev/null 2>&1 && { PY=$c; break; }; done
