@@ -39,6 +39,17 @@ SELF=$(cd "$(dirname "$0")" && pwd) || die "cannot resolve $0"
 cd "$SELF/.." || die "cannot enter the project folder above $SELF"
 [ -f Makefile ] && [ -d recomp ] || die "$PWD does not look like the project folder"
 [ -n "${DEVKITARM:-}" ] || die "DEVKITARM is not set: use the devkitPro MSYS2 shell, not Git Bash"
+# DEVKITARM is set globally by the installer, so it is set in Git Bash too --
+# which has none of the tools. Check for the tools themselves.
+missing=
+for t in make gcc git; do
+    command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
+done
+[ -z "$missing" ] || die "DEVKITARM is set but these are not on PATH:$missing
+   DEVKITARM is a global variable, so Git Bash passes that check and then fails
+   at the build. Use the devkitPro MSYS2 shell (Start menu -> devkitPro)."
+[ -x "$DEVKITARM/bin/arm-none-eabi-gcc" ] || [ -x "$DEVKITARM/bin/arm-none-eabi-gcc.exe" ] \
+    || die "no arm-none-eabi-gcc under \$DEVKITARM ($DEVKITARM): is the 3ds-dev group installed?"
 PY=""
 for c in python python3 py; do command -v "$c" >/dev/null 2>&1 && { PY=$c; break; }; done
 [ -n "$PY" ] || die "no python on PATH; install Python 3.10+ and reopen the shell"
@@ -99,9 +110,24 @@ CXI=$(ls -t *.cxi 2>/dev/null | head -1)
 CIA=$(ls -t *.cia 2>/dev/null | head -1)
 
 # --- 4. put the data where Azahar looks for it -------------------------------
-APP=$(cygpath -u "${APPDATA:?APPDATA is not set}" 2>/dev/null || echo "$APPDATA")
+# ${APPDATA:?...} inside a command substitution only kills that subshell, and
+# there is no set -e here -- so an unset APPDATA used to leave APP empty and the
+# data was installed to /Azahar/sdmc/3ds/nsmbw instead. A login shell (bash -l)
+# does not inherit APPDATA, so this happens in practice. Check it here instead.
+APP=${APPDATA:-}
+[ -n "$APP" ] || die "APPDATA is not set, so I cannot find Azahar's data folder.
+   A login shell (bash -l) drops it. Either start a normal devkitPro MSYS2
+   shell, or pass it yourself:
+       APPDATA='C:/Users/<you>/AppData/Roaming' $0 $ISO"
+APP=$(cygpath -u "$APP" 2>/dev/null || printf '%s' "$APP")
+[ -d "$APP" ] || die "APPDATA does not resolve to a folder that exists: $APP"
 DATA="$APP/Azahar/sdmc/3ds/nsmbw"
 say "installing the game data in $DATA"
+case $APP in
+    */AppData/*|*/Application?Data/*) ;;
+    *) die "that does not look like Azahar's data folder: $DATA
+   APPDATA resolved to $APP. Refusing to copy the disc image there." ;;
+esac
 mkdir -p "$DATA" || die "could not create $DATA"
 cp -f build/gen/rel_image.bin "$DATA/" || die "could not copy rel_image.bin"
 if [ ! -f "$DATA/game.iso" ] || [ "$ISO" -nt "$DATA/game.iso" ]; then
