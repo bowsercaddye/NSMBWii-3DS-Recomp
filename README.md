@@ -155,6 +155,10 @@ GPU), audio, disc, saves, Wii Remote. Technical details are in
   of the Wii hardware.
 - [devkitPro](https://devkitpro.org/), libctru and citro3d for the 3DS toolchain;
   [Project_CTR](https://github.com/3DSGuy/Project_CTR) for makerom.
-
+-claude codex has nothing on cc
+-spa for making og code
+-miccad for miccadness
+-minibandit whenever claude messed up
+-no thanks to reddit 3ds places bumass place
 *New Super Mario Bros. Wii is a trademark of Nintendo. This project is not affiliated
 with or endorsed by Nintendo.*
