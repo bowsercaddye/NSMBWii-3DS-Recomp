@@ -372,6 +372,31 @@ static void cpu_view(void *data, uint32_t size)
     GSPGPU_InvalidateDataCache(data, size);
 }
 
+/* The PICA reads vertex and index data straight out of physical memory, while
+ * the CPU writes it through a write-back cache. Nothing flushed these two
+ * buffers, so on a console the GPU fetched whatever was in RAM beforehand --
+ * and for index data that means fetching vertices from wherever the stale
+ * indices happen to point. The second frame hung the GPU: C3D_FrameBegin then
+ * blocked for ever waiting for a frame that would never finish (the stall
+ * report's "graphics stage 1"), so the GX thread stopped draining the command
+ * ring, the PE_DONE command in it was never reached, and the guest thread
+ * sitting in GXDrawDone was never woken. Every other guest thread was waiting
+ * on that one, which is the whole-game freeze.
+ *
+ * Azahar has no cache to go stale, which is why this only ever appeared on
+ * hardware. Textures were already flushed (see upload_texture); these were
+ * missed because they are rewritten from scratch every frame.
+ *
+ * Flushed once per submitted frame, over just the range written, at the point
+ * the GPU is actually set loose on it. */
+static void flush_vertex_data(void)
+{
+    if (s_vpos)
+        GSPGPU_FlushDataCache(s_vbuf, s_vpos * sizeof(CVert));
+    if (s_ipos)
+        GSPGPU_FlushDataCache(s_ibuf, s_ipos * sizeof(u16));
+}
+
 static void begin_frame(void)
 {
     if (s_in_frame)
@@ -422,6 +447,7 @@ static void ensure_space(uint32_t nverts, uint32_t nidx)
     batch_flush();
     g_gfx_stage = 3;              /* mid-frame split */
     PROF_BEGIN(w);
+    flush_vertex_data();
     C3D_FrameEnd(0);
     C3D_FrameBegin(0);
     PROF_END(w, PROF_GPUWAIT);
@@ -2303,6 +2329,7 @@ void gfx_present(void)
         draw_verts(q, 6);
     }
     g_gfx_stage = 9;              /* present */
+    flush_vertex_data();
     C3D_FrameEnd(0);
     s_in_frame = 0;
 frame_done:
