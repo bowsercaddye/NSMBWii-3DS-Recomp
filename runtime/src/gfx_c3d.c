@@ -397,6 +397,39 @@ static void flush_vertex_data(void)
         GSPGPU_FlushDataCache(s_ibuf, s_ipos * sizeof(u16));
 }
 
+/* C3D_FrameBegin waits for the GPU to finish the previous frame and it waits
+ * for ever. A GPU that stops finishing frames therefore takes the whole game
+ * down with it: that is how a graphics fault shows up as a dead console with
+ * the stall report blaming "graphics stage 1", and why the guest threads
+ * behind it all end up queued on one that never wakes.
+ *
+ * Waiting with a deadline costs nothing while the GPU is healthy -- it draws
+ * a frame in well under a millisecond, so a quarter of a second means wedged,
+ * not busy -- and when it is not healthy the guest carries on simulating, the
+ * watchdog still fires and the log keeps reporting. A dropped frame is a far
+ * smaller thing than a dead machine. */
+#define FRAME_BEGIN_TIMEOUT_US 250000
+
+static int frame_begin_bounded(u8 flags)
+{
+    uint64_t t0 = plat_time_us();
+    for (;;) {
+        if (C3D_FrameBegin(flags | C3D_FRAME_NONBLOCK))
+            return 1;
+        if (plat_time_us() - t0 >= FRAME_BEGIN_TIMEOUT_US) {
+            static uint32_t said;
+            if (said < 10) {
+                said++;
+                rt_log("gfx: GPU has not finished the previous frame after %d ms (frame %lu): "
+                       "dropping this one%s", (int)(FRAME_BEGIN_TIMEOUT_US / 1000),
+                       (unsigned long)s_frame, said == 10 ? " (last report)" : "");
+            }
+            return 0;
+        }
+        plat_sleep_us(100);
+    }
+}
+
 static void begin_frame(void)
 {
     if (s_in_frame)
@@ -424,9 +457,11 @@ static void begin_frame(void)
     static int sync = -1;
     if (sync < 0)
         sync = rt_debug_flag("gx_sync");
-    C3D_FrameBegin(sync ? C3D_FRAME_SYNCDRAW : 0);
+    int opened = frame_begin_bounded(sync ? C3D_FRAME_SYNCDRAW : 0);
     PROF_END(w, PROF_GPUWAIT);
     g_gfx_stage = 2;
+    if (!opened)
+        return;               /* s_in_frame stays 0: nothing draws this frame */
 
     C3D_FrameDrawOn(s_efb_rt);
     s_vpos = 0;
@@ -449,9 +484,13 @@ static void ensure_space(uint32_t nverts, uint32_t nidx)
     PROF_BEGIN(w);
     flush_vertex_data();
     C3D_FrameEnd(0);
-    C3D_FrameBegin(0);
+    int reopened = frame_begin_bounded(0);
     PROF_END(w, PROF_GPUWAIT);
     g_gfx_stage = 4;
+    if (!reopened) {
+        s_in_frame = 0;       /* the rest of this frame is dropped */
+        return;
+    }
     s_tl_count[5]++;
     C3D_FrameDrawOn(s_efb_rt);
     s_vpos = 0;
@@ -532,17 +571,38 @@ void gfx_init(void)
     if (!s_vbuf || !s_ibuf)
         rt_fatal("gfx: no linear memory for the vertex buffers");
 
-    C3D_TexInitVRAM(&s_efb_tex, RT_SIZE, RT_SIZE, GPU_RGBA8);
+    /* A console has 6 MiB of VRAM in two 3 MiB banks and an allocation cannot
+     * span them, so what fits depends on what libctru's framebuffers took
+     * first -- and the top screen's double when the 3D slider is up. The
+     * three allocations below used to go unchecked: a failed one leaves a
+     * texture with no pixels behind it and a render target aimed at nothing,
+     * which the GPU does not report, it simply stops finishing frames. The
+     * free space is logged either side so a failure says how close it was. */
+    rt_log("gfx: VRAM free %lu KiB before the render targets", (unsigned long)(vramSpaceFree() >> 10));
+    if (!C3D_TexInitVRAM(&s_efb_tex, RT_SIZE, RT_SIZE, GPU_RGBA8)) {
+        rt_log("gfx: no VRAM for the %dx%d EFB texture (%lu KiB free): using linear memory",
+               RT_SIZE, RT_SIZE, (unsigned long)(vramSpaceFree() >> 10));
+        if (!C3D_TexInit(&s_efb_tex, RT_SIZE, RT_SIZE, GPU_RGBA8))
+            rt_fatal("gfx: no memory anywhere for the %dx%d EFB texture", RT_SIZE, RT_SIZE);
+    }
     s_efb_rt = C3D_RenderTargetCreateFromTex(&s_efb_tex, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);
+    if (!s_efb_rt)
+        rt_fatal("gfx: no VRAM for the EFB depth buffer (%lu KiB free, %dx%d needs %lu KiB)",
+                 (unsigned long)(vramSpaceFree() >> 10), RT_SIZE, RT_SIZE,
+                 (unsigned long)((RT_SIZE * RT_SIZE * 4) >> 10));
     C3D_TexSetFilter(&s_efb_tex, GPU_LINEAR, GPU_LINEAR);
     C3D_TexSetWrap(&s_efb_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 
     s_screen = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    if (!s_screen)
+        rt_fatal("gfx: no VRAM for the screen render target (%lu KiB free)",
+                 (unsigned long)(vramSpaceFree() >> 10));
     C3D_RenderTargetSetOutput(s_screen, GFX_TOP, GFX_LEFT,
                               GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
                               GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
                               GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
     C3D_DepthMap(true, -1.0f, 0.0f);
+    rt_log("gfx: VRAM free %lu KiB after the render targets", (unsigned long)(vramSpaceFree() >> 10));
 }
 
 /* --------------------------------------------------------- pipeline state */
@@ -2329,9 +2389,11 @@ void gfx_present(void)
         draw_verts(q, 6);
     }
     g_gfx_stage = 9;              /* present */
-    flush_vertex_data();
-    C3D_FrameEnd(0);
-    s_in_frame = 0;
+    if (s_in_frame) {
+        flush_vertex_data();
+        C3D_FrameEnd(0);
+        s_in_frame = 0;
+    }
 frame_done:
     /* Decide before the next frame's drawing begins: exp_drop() in
      * gx_vertex.c reads the flag for every primitive. */
