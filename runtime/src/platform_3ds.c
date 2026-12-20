@@ -27,6 +27,8 @@ struct plat_sem { LightSemaphore s; };
 plat_sem *plat_sem_create(void)
 {
     plat_sem *s = malloc(sizeof *s);
+    if (!s)
+        rt_fatal("out of memory for a thread semaphore");
     LightSemaphore_Init(&s->s, 0, 0x7FFF);
     return s;
 }
@@ -97,6 +99,8 @@ static void catch_crashes(void)
     void *stack = malloc(CRASH_STACK);
     if (stack)
         threadOnException(crash_handler, (u8 *)stack + CRASH_STACK, WRITE_DATA_TO_HANDLER_STACK);
+    else
+        rt_log("no handler stack: a crash on this thread will not write crash.txt");
 }
 
 /* hangs: no presented frame for 30 s writes hang.txt once (graphics stage,
@@ -236,6 +240,37 @@ static void thread_entry(void *p)
     s.fn(s.arg);
 }
 
+/* ---- thread priorities
+ *
+ * The 3DS kernel schedules strictly by priority and does not time-slice
+ * between threads of equal priority: a thread keeps the core until it blocks
+ * or until a higher-priority thread becomes ready. Guest code busy-waits for
+ * interrupts rather than blocking (see rt_poll in hle_os.c), so a guest thread
+ * waiting on the 1 ms timer never yields -- and if the timer thread shares its
+ * priority, the timer never runs and the wait never ends. That is a deadlock
+ * on hardware. Azahar round-robins equal priorities, so the very same build
+ * runs there, which is why this only ever showed up on a real console: the
+ * boot reached the first guest thread that waits on an interrupt (the nw4r
+ * sound thread) and froze with no further log output.
+ *
+ * The service threads must therefore outrank the guest. The exheader fixes
+ * the main thread's priority and nothing may be created above it, so the
+ * guest tier moves down rather than the services up. The main thread runs
+ * guest code itself, so it joins the guest tier once the services exist. */
+#define GUEST_PRIO_DROP 1
+static s32 s_base_prio = 0x30;    /* services: watchdog, timer, profiler */
+static s32 s_guest_prio = 0x31;   /* guest host threads, and main once lowered */
+
+static void init_priorities(void)
+{
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    s_base_prio = prio;
+    s_guest_prio = prio + GUEST_PRIO_DROP;
+    if (s_guest_prio > 0x3F)
+        s_guest_prio = 0x3F;
+}
+
 static Thread create_thread(void (*fn)(void *), void *arg, uint32_t stack_size, s32 prio, int core)
 {
     ThreadStart *s = malloc(sizeof *s);
@@ -251,18 +286,21 @@ static Thread create_thread(void (*fn)(void *), void *arg, uint32_t stack_size, 
 
 int plat_thread_start(void (*fn)(void *), void *arg, uint32_t stack_size)
 {
-    s32 prio = 0x30;
-    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     /* same core as the main thread: guest threads never run concurrently */
-    Thread t = create_thread(fn, arg, stack_size, prio, -2);
+    Thread t = create_thread(fn, arg, stack_size, s_guest_prio, -2);
+    if (!t)
+        rt_log("cannot create a guest host thread (priority %ld, %lu KiB stack)",
+               (long)s_guest_prio, (unsigned long)(stack_size / 1024));
     return t ? 0 : -1;
 }
 
 int plat_service_thread_start(void (*fn)(void *), void *arg, uint32_t stack_size)
 {
-    s32 prio = 0x30;
-    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    Thread t = create_thread(fn, arg, stack_size, prio > 0x19 ? prio - 1 : prio, -2);
+    /* above the guest tier, so a busy-waiting guest thread cannot starve it */
+    Thread t = create_thread(fn, arg, stack_size, s_base_prio, -2);
+    if (!t)
+        rt_log("cannot create a service thread (priority %ld): the guest will hang "
+               "waiting for an interrupt that never arrives", (long)s_base_prio);
     return t ? 0 : -1;
 }
 
@@ -499,11 +537,18 @@ int main(void)
 {
     osSetSpeedupEnable(true);
     catch_crashes();
-    threadCreate(watchdog, NULL, 16 * 1024, 0x18, -2, true);
+    init_priorities();
+    /* Created before the main thread drops into the guest tier, and at the
+     * service priority: a watchdog the guest can starve never reports the
+     * hang it exists to report. */
+    if (!threadCreate(watchdog, NULL, 16 * 1024, s_base_prio, -2, true))
+        rt_log("cannot create the watchdog thread: hangs will go unreported");
     if (rt_debug_flag("gx_profile")) {
-        Thread th = threadCreate(profiler, NULL, 32 * 1024, 0x18, -2, true);
+        Thread th = threadCreate(profiler, NULL, 32 * 1024, s_base_prio, -2, true);
         rt_log("[guest] sampling profiler thread: %s", th ? "started" : "FAILED");
     }
+    svcSetThreadPriority(CUR_THREAD_HANDLE, s_guest_prio);
+    rt_log("threads: services at priority %ld, guest at %ld", (long)s_base_prio, (long)s_guest_prio);
     gfxInitDefault();
     consoleInit(GFX_BOTTOM, NULL);
     s_romfs = R_SUCCEEDED(romfsInit());
