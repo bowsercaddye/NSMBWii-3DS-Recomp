@@ -118,7 +118,9 @@ volatile uint32_t g_gfx_stage, g_progress;
  *
  * It attributes time to the most recently entered function, so a caller is
  * credited to its last callee -- near enough to find a hotspot. Enable with
- * sdmc:/3ds/nsmbw/gx_profile. */
+ * sdmc:/3ds/nsmbw/gx_profile. Only built when the trace ring exists:
+ * TRACE=0 strips it, and there is nothing to sample without it. */
+#ifdef RT_TRACE_RING
 #define PROF_SLOTS 2048
 static struct { uint32_t addr, hits; } s_psamp[PROF_SLOTS];
 static uint32_t s_psamp_total;
@@ -161,6 +163,7 @@ static void prof_report(void)
     memset(s_psamp, 0, sizeof s_psamp);
     s_psamp_total = 0;
 }
+#endif /* RT_TRACE_RING */
 
 static void profiler(void *arg)
 {
