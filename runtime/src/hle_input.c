@@ -6,6 +6,7 @@
  * down=LEFT. Jump is 2, run/fire is 1, spin is a shake. */
 #include "runtime.h"
 #include "platform.h"
+#include "gx_state.h"
 
 #define WPAD_LEFT  0x0001u
 #define WPAD_RIGHT 0x0002u
@@ -64,6 +65,96 @@ static uint32_t wpad_buttons(uint32_t in)
     return b;
 }
 
+/* Auto-advance the opening: the Peach cake movie and the title screen both
+ * leave on a button press, so synthesising presses skips them without
+ * touching a single asset -- the game still loads everything it expects and
+ * simply does not linger. Deleting MovieDemo/Cake.arc or Layout/openingTitle
+ * instead risks the scene waiting forever on data that never arrives.
+ *
+ * The presses have to be pulses. Menus act on the press edge (KS_TRIG below
+ * is hold & ~prev), so a button held down counts once and never again.
+ *
+ * Plus is only sent early, while the movie is on screen: in a level it is the
+ * pause button, and a held pause would look exactly like the hang this is
+ * meant to avoid. After that only A goes out, which at worst makes Mario jump.
+ *
+ * Tune with a file "skip_intro" in sdmc:/3ds/nsmbw/ holding a frame count, or
+ * create "no_skip_intro" to boot normally. */
+#define INTRO_PLUS_UNTIL 240u            /* movie only; never once a level is up */
+/* A course draws 12,000+ primitives a frame. The opening movie peaks at about
+ * 4,200 and the world map sits near 2,500, so an earlier 4,000 threshold let
+ * the cake cutscene itself look like gameplay: the auto-advance switched off
+ * mid-movie and the intro then played out in full. Sit well above the movie,
+ * and require the level to hold for a while so one spike cannot latch it. */
+#define INTRO_GAMEPLAY_PRIMS 9000u
+#define INTRO_GAMEPLAY_HOLD  15u
+
+static uint32_t intro_skip(uint32_t frame)
+{
+    static int n = -1, done;
+    if (n < 0)
+        n = rt_debug_flag("no_skip_intro") ? 0 : rt_debug_num("skip_intro", 3000);
+    /* Stop for good the moment a level is actually drawing. A frame count
+     * alone cannot tell the title screen from gameplay, and pressing on into
+     * a course is how a stray Plus becomes a pause menu. The cap is only a
+     * backstop for the case where no level is ever reached. */
+    if (done || frame >= (uint32_t)n)
+        return 0;
+    static int fixed = -1;
+    if (fixed < 0)
+        fixed = rt_debug_flag("intro_fixed");
+    /* For measurement: end the auto-advance at a fixed poll instead of when
+     * gameplay is spotted. The detection counts presented frames, so its
+     * timing moves with the frame rate and two builds end up in different
+     * parts of the demo -- useless for comparing them. */
+    if (fixed)
+        return (frame % 10) >= 3 ? 0
+               : (WPAD_A | WPAD_2 | (frame < INTRO_PLUS_UNTIL ? WPAD_PLUS : 0));
+    static uint32_t high;
+    if (g_gfx_prims_last > INTRO_GAMEPLAY_PRIMS) {
+        if (++high >= INTRO_GAMEPLAY_HOLD) {
+            done = 1;
+            rt_log("[intro] gameplay reached at poll %lu (%lu primitives), "
+                   "auto-advance off", (unsigned long)frame,
+                   (unsigned long)g_gfx_prims_last);
+            return 0;
+        }
+    } else {
+        high = 0;
+    }
+    if ((frame % 10) >= 3)               /* 3 frames down, 7 up: one clean edge */
+        return 0;
+    return WPAD_A | WPAD_2 | (frame < INTRO_PLUS_UNTIL ? WPAD_PLUS : 0);
+}
+
+/* Blind autoplay, for testing that levels can be completed at all when no
+ * human can hold the pad. It is not skilled play: it runs right, jumps on a
+ * fixed rhythm, and taps A often enough to walk the world map and enter the
+ * level it is standing on.
+ *
+ * The remote is held sideways, so the game's "right" is WPAD_DOWN -- see
+ * wpad_buttons above, which maps PAD_RIGHT to it. Getting that wrong walks
+ * Mario into the nearest pit.
+ *
+ * Create a file "autoplay" in sdmc:/3ds/nsmbw/ to switch it on. Off by
+ * default: it holds a direction forever, which would fight a real player. */
+static uint32_t autoplay(uint32_t frame)
+{
+    static int on = -1;
+    if (on < 0)
+        on = rt_debug_flag("autoplay");
+    if (!on)
+        return 0;
+    uint32_t b = WPAD_DOWN;                      /* sideways remote: run right */
+    if ((frame % 20) < 7)
+        b |= WPAD_2;                             /* jump, in pulses */
+    if ((frame % 20) < 14)
+        b |= WPAD_1;                             /* hold run most of the time */
+    if ((frame % 150) < 4)
+        b |= WPAD_A;                             /* confirm / enter a level */
+    return b;
+}
+
 /* KPADInit / KPADInitEx */
 void hle_KPADInit(PPCContext *c) { (void)c; }
 
@@ -107,7 +198,7 @@ void hle_KPADRead(PPCContext *c)
         return;
     }
     uint32_t in = plat_input();
-    uint32_t hold = wpad_buttons(in);
+    uint32_t hold = wpad_buttons(in) | intro_skip(s_frame) | autoplay(s_frame);
     memset(guest_ptr(out), 0, KS_SIZE);
     st32(out + KS_HOLD, hold);
     st32(out + KS_TRIG, hold & ~s_prev_hold);

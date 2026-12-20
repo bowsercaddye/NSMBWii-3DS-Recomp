@@ -45,6 +45,16 @@ endif
 ifeq ($(TRACE),0)
 CFLAGS  += -DRT_NO_TRACE
 endif
+# Per-primitive profiling timestamps. plat_time_us() is an SVC, so dropping
+# them (-DRT_PROF_EVERY=0, via NOPROF=1) looks like free speed -- and measured
+# as a 5x LOSS: 8.03 -> 1.58 fps in the heaviest scene, with the guest clock
+# falling from 80% to 38% of real time. Under a Citra-family emulator the
+# guest and GX threads are serialised onto one host thread and an SVC is where
+# they interleave, so the ~768 timestamps a frame are what lets the renderer
+# run at all. Keep them.
+ifeq ($(NOPROF),1)
+CFLAGS  += -DRT_PROF_EVERY=0
+endif
 ASFLAGS := -g $(ARCH)
 LDFLAGS  = -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--gc-sections
 

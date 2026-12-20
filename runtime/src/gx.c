@@ -3,6 +3,7 @@
  * register state and hands draws to the vertex pipeline (gx_vertex.c). */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "runtime.h"
 #include "gx_state.h"
 
@@ -62,6 +63,7 @@ static void xf_write(uint32_t addr, uint32_t v)
             return;
         g_gx.xf_mem[addr] = v;
         g_gx.xf_memf[addr] = gx_xf_float(v);
+        g_gx.xf_row_gen[addr >> 2]++;
         g_gx_xfmem_gen++;
     }
     else if (addr < 0x1058) {
@@ -161,22 +163,101 @@ static void bp_write(uint32_t reg, uint32_t v)
 
 static void parse_bytes(Parser *p, const uint8_t *data, uint32_t n);
 
+/* Display-list volume per frame: [0] calls, [1] bytes. It also used to track
+ * how many lists repeated the previous frame's (addr, size), to price a
+ * cross-frame vertex cache. That question is settled -- 92% of lists repeat
+ * their address but the game rewrites their contents, so only 54% of
+ * primitives carry a payload seen before, too few to pay -- and the tracking
+ * cost two 32 KiB tables and a 32 KiB memcpy every frame. Removed; the
+ * counters stay because they identify the scene in a log. */
+uint32_t g_dl_stats[3];
+
+/* Does a display list hold the same bytes as it did last frame? A static
+ * scene like the world map should rebuild identical commands every frame, in
+ * which case the vertices built from them could be cached instead of
+ * reprocessed. Measuring before building any of that: [2] counts bytes whose
+ * list was byte-identical to the previous frame. Behind gx_dl_hash, because
+ * hashing every command byte is not free. */
+static int s_dlhash = -1;
+#define DLH_SLOTS 2048
+static struct { uint32_t addr, hash; } s_dlh[DLH_SLOTS];
+
+static void dlp_note(uint32_t addr, uint32_t size)
+{
+    g_dl_stats[0]++;
+    g_dl_stats[1] += size;
+    if (s_dlhash < 0)
+        s_dlhash = rt_debug_flag("gx_dl_hash");
+    if (s_dlhash <= 0)
+        return;
+    const uint8_t *p = (const uint8_t *)host_ptr(addr | 0x80000000u);
+    uint32_t h = 2166136261u, n = size;
+    if (((addr & 0xFFFFu) + size) > 0x10000u)
+        return;                       /* spans a page: skip, it is rare */
+    for (uint32_t i = 0; i < n; i += 4) {
+        uint32_t w;
+        memcpy(&w, p + i, 4);
+        h = (h ^ w) * 16777619u;
+    }
+    uint32_t k = (addr * 2654435761u) >> 20 & (DLH_SLOTS - 1);
+    if (s_dlh[k].addr == addr && s_dlh[k].hash == h)
+        g_dl_stats[2] += size;        /* unchanged since last frame */
+    s_dlh[k].addr = addr;
+    s_dlh[k].hash = h;
+}
+
+/* One parser and one staging buffer per nesting depth, kept between calls.
+ * A heavy frame makes 641 of these calls, and the old code did a malloc and a
+ * free of the list for each one, plus -- because the parser was a fresh
+ * {0} -- a realloc of the payload buffer for every draw command inside it.
+ * Reusing them keeps the payload capacity already grown and leaves the
+ * allocator out of the frame entirely. */
+static Parser s_dl_parser[6];
+static uint8_t *s_dl_buf[6];
+static uint32_t s_dl_cap[6];
+
 static void call_display_list(uint32_t addr, uint32_t size)
 {
+    dlp_note(addr, size);
+    /* Measurement only: how much of a frame is spent walking display-list
+     * commands at all? Skipping the parse loses the draws inside the list but
+     * cannot desynchronise the FIFO, because the list is a self-contained
+     * block the caller already measured. */
+    static int skip = -1;
+    if (skip < 0)
+        skip = rt_debug_flag("gx_skip_dl");
+    if (skip)
+        return;
     if (s_depth > 4 || size > 0x400000) {
         rt_log("GX: display list %08lX size %lX ignored", (unsigned long)addr, (unsigned long)size);
         return;
     }
-    uint8_t *buf = malloc(size);
-    if (!buf)
-        return;
-    guest_read(buf, addr | 0x80000000u, size);
-    Parser dl = {0};
+    int d = s_depth;
+    const uint8_t *src;
+    if (((addr & 0xFFFFu) + size) <= 0x10000u) {
+        /* Wholly inside one 64 KiB page, so the host bytes are contiguous and
+         * the parser can read them where they lie: no copy at all. Most lists
+         * take this path -- they average about a kilobyte. */
+        src = (const uint8_t *)host_ptr(addr | 0x80000000u);
+    } else {
+        if (size > s_dl_cap[d]) {              /* spans pages: stage a copy */
+            uint8_t *n = realloc(s_dl_buf[d], size);
+            if (!n)
+                return;
+            s_dl_buf[d] = n;
+            s_dl_cap[d] = size;
+        }
+        guest_read(s_dl_buf[d], addr | 0x80000000u, size);
+        src = s_dl_buf[d];
+    }
+    Parser *dl = &s_dl_parser[d];
+    dl->len = 0;                 /* reset the stream state, keep the payload buffer */
+    dl->payload_len = 0;
+    dl->payload_need = 0;
+    dl->skip = 0;
     s_depth++;
-    parse_bytes(&dl, buf, size);
+    parse_bytes(dl, src, size);
     s_depth--;
-    free(dl.payload);
-    free(buf);
 }
 
 static uint32_t cmd_length(uint8_t op)

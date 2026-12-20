@@ -94,6 +94,7 @@ uint32_t rt_prof_frame(void);   /* frames in the window just reported, else 0 */
  * optimization is better turned off at run time than at compile time; each
  * caller reads its switch once and the answer is logged. */
 int rt_debug_flag(const char *name);
+int rt_debug_num(const char *name, int def);
 void rt_crash_report(void (*out)(const char *line));
 /* 3DS hang/crash reports: where the graphics backend is, and frames shown */
 extern volatile uint32_t g_gfx_stage, g_progress;
