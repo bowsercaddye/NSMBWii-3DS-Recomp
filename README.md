@@ -139,6 +139,15 @@ GPU), audio, disc, saves, Wii Remote. Technical details are in
 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 </details>
 
+## credits
+
+claude cc my goat
+spa for og build
+miccad for miccadness
+minibandit for being good code support
+kwuirry for reasons to continue 
+no thanks to reddit bumass place
+
 ## Documentation
 
 | | |
