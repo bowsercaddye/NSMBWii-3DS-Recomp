@@ -94,6 +94,8 @@ void rt_guest_threads_dump(void)
     static const char *states[] = {"?", "ready", "running", "?", "waiting", "?", "?", "?", "moribund"};
     uint32_t th = ld32(0x800000DC), cur = ld32(0x800000E4);
     rt_log("guest threads (current %08lX):", (unsigned long)cur);
+    hw_state_log();
+    rt_irq_log();
     PPCContext *c = (PPCContext *)s_cur_for_dump();
     if (c) {
         uint32_t off, sp = c->r[1];
@@ -804,6 +806,22 @@ void hle_OSSaveContext_indirect(PPCContext *c)
 
 static int s_in_irq;
 static uint32_t s_resched_fn;
+static uint32_t s_n_external, s_n_decrementer, s_n_callbacks, s_n_blocked;
+
+/* A guest that stops making progress while the VI keeps ticking is either not
+ * being handed its interrupts or is being handed them and ignoring them. The
+ * counts below tell those apart: s_n_blocked rising with the others flat means
+ * check_interrupts is bailing out at the top (interrupts masked, or s_in_irq
+ * left set by a handler that switched context instead of returning). */
+void rt_irq_log(void)
+{
+    PPCContext *c = (PPCContext *)s_cur_for_dump();
+    rt_log("[irq] pending %lu, in_irq %d, live msr %08lX (EE %s)", (unsigned long)g_rt_pending, s_in_irq,
+           c ? (unsigned long)c->msr : 0ul, c ? ((c->msr & MSR_EE) ? "on" : "OFF") : "?");
+    rt_log("[irq] delivered: %lu external, %lu decrementer, %lu callbacks; %lu polls declined",
+           (unsigned long)s_n_external, (unsigned long)s_n_decrementer, (unsigned long)s_n_callbacks,
+           (unsigned long)s_n_blocked);
+}
 
 static void reschedule(PPCContext *c)
 {
@@ -923,8 +941,10 @@ static void check_interrupts(PPCContext *c)
         was_idle = ld32(0x800000E4) == 0;
         last = now;
     }
-    if (!(c->msr & MSR_EE) || s_in_irq)
+    if (!(c->msr & MSR_EE) || s_in_irq) {
+        s_n_blocked++;
         return;
+    }
     g_rt_pending = 0;
     hw_update();
     int delivered = 0;
@@ -934,15 +954,18 @@ static void check_interrupts(PPCContext *c)
      * and it shows its fatal "An error has occurred" screen. */
     if (s_cbq_head != s_cbq_tail) {
         run_callbacks(c);
+        s_n_callbacks++;
         delivered = 1;
     }
     if (s_dec_armed && (int64_t)(rt_ticks() - s_dec_deadline) >= 0) {
         s_dec_armed = 0;
         dispatch_exception(c, EXC_DECREMENTER);
+        s_n_decrementer++;
         delivered = 1;
     }
     for (int n = 0; n < 8 && hw_external_pending(); n++) {
         dispatch_exception(c, EXC_EXTERNAL);
+        s_n_external++;
         delivered = 1;
     }
     if (delivered)

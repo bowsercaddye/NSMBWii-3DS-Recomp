@@ -232,6 +232,26 @@ static void gx_thread(void *arg)
     }
 }
 
+/* Everything a stalled frame needs explaining. A guest blocked in GXDrawDone
+ * is waiting for the PE finish interrupt, and that interrupt has to survive
+ * three separate gates: the GX thread must reach the PE_DONE command in the
+ * ring (draw-done), the status bit must still be set in pe_ctrl, and the PI
+ * mask must let it through. Printing all three says which gate it died at,
+ * which reading the code cannot. */
+void hw_state_log(void)
+{
+    long pe = s_pe_ctrl;
+    uint32_t cause = pi_cause();
+    rt_log("[hw] pe_ctrl %02lX (finish: %s status, %s enabled), pi_cause %05lX, pi_mask %05lX, %s",
+           (unsigned long)(pe & 0xF), (pe & 0x8) ? "has" : "no", (pe & 0x2) ? "is" : "not",
+           (unsigned long)cause, (unsigned long)s_pi_mask,
+           hw_external_pending() ? "EXTERNAL PENDING" : "nothing pending");
+    rt_log("[hw] vi_di0 %04X, draw-done %lu, tokens %lu, gx thread %s, ring r %lu w %lu wl %lu",
+           s_vi_di[0][0], (unsigned long)s_stat_draw_done, (unsigned long)s_stat_tokens,
+           s_gx_threaded > 0 ? "on core 2" : "synchronous", (unsigned long)s_ring_r,
+           (unsigned long)s_ring_w, (unsigned long)s_ring_wl);
+}
+
 static void gx_put(const uint8_t *b, uint32_t n)
 {
     static int init;
@@ -239,6 +259,15 @@ static void gx_put(const uint8_t *b, uint32_t n)
         init = 1;
         const char *e = getenv("NSMBW_GX_THREAD");
         s_gx_threaded = e ? atoi(e) != 0 : plat_cpu_count() > 1;
+        /* On a console the GX thread really does run beside the guest, on
+         * core 2; under an emulator it only appears to. Anything that depends
+         * on the two racing therefore behaves differently on hardware, so
+         * "gx_single" takes the thread away and runs the command processor on
+         * the guest thread, which is the control for that whole class of bug. */
+        if (s_gx_threaded && rt_debug_flag("gx_single")) {
+            rt_log("gx: gx_single set, running the command processor synchronously");
+            s_gx_threaded = 0;
+        }
         if (s_gx_threaded) {
             s_ring = malloc(RING_SIZE);
             s_gx_wake = plat_sem_create();

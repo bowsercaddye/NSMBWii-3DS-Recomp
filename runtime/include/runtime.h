@@ -104,6 +104,8 @@ void rt_raise(void);               /* something became deliverable */
 void hw_init(void);
 void hw_update(void);              /* time-driven devices (VI retrace) */
 int hw_external_pending(void);     /* PI cause & mask */
+void hw_state_log(void);           /* PE/PI/ring state, for a stall report */
+void rt_irq_log(void);             /* interrupt delivery state and counts */
 void gx_fifo_write8(uint8_t v);
 void gx_fifo_write16(uint16_t v);
 void gx_fifo_write32(uint32_t v);
