@@ -1,12 +1,15 @@
 /* 3DS platform layer (libctru). */
 #ifdef __3DS__
 #include <3ds.h>
+#include <malloc.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include "platform.h"
 #include "runtime.h"
+#include "ppc_context.h"   /* g_trace_ring: the profiler samples it */
 
 /* Recompiled code nests host calls as deep as the guest call stack. */
 u32 __stacksize__ = 1024 * 1024;
@@ -100,12 +103,101 @@ static void catch_crashes(void)
  * guest thread, last guest functions) */
 volatile uint32_t g_gfx_stage, g_progress;
 
+/* ---------------------------------------------------------------- profiler
+ * Where does the guest actually spend its time? Every recompiled function
+ * already stores its own address into g_trace_ring on entry, for crash
+ * reports, so the hook costs nothing extra -- this thread just reads the
+ * newest entry at a fixed rate and tallies it.
+ *
+ * Sampling on a timer is the whole point. An earlier attempt sampled the
+ * link register inside rt_poll_slow, which only runs at interrupt polls:
+ * those cluster in particular code paths, so it reported where polls happen,
+ * not where time goes, and it blamed the audio mixer for 70% of a frame that
+ * turning audio off proved was worth a few per cent. A thread on a fixed
+ * tick is unbiased in time.
+ *
+ * It attributes time to the most recently entered function, so a caller is
+ * credited to its last callee -- near enough to find a hotspot. Enable with
+ * sdmc:/3ds/nsmbw/gx_profile. */
+#define PROF_SLOTS 2048
+static struct { uint32_t addr, hits; } s_psamp[PROF_SLOTS];
+static uint32_t s_psamp_total;
+
+static void prof_note(uint32_t addr)
+{
+    uint32_t h = (addr * 2654435761u) >> 19 & (PROF_SLOTS - 1);
+    for (uint32_t i = 0; i < 64; i++) {
+        uint32_t k = (h + i) & (PROF_SLOTS - 1);
+        if (s_psamp[k].addr == addr || !s_psamp[k].addr) {
+            s_psamp[k].addr = addr;
+            s_psamp[k].hits++;
+            s_psamp_total++;
+            return;
+        }
+    }
+}
+
+static void prof_report(void)
+{
+    if (s_psamp_total < 100) {
+        rt_log("[guest] only %lu samples", (unsigned long)s_psamp_total);
+        return;
+    }
+    rt_log("[guest] %lu samples, busiest guest functions:", (unsigned long)s_psamp_total);
+    for (int rank = 0; rank < 15; rank++) {
+        uint32_t best = 0, besti = PROF_SLOTS;
+        for (uint32_t i = 0; i < PROF_SLOTS; i++)
+            if (s_psamp[i].hits > best) { best = s_psamp[i].hits; besti = i; }
+        if (besti == PROF_SLOTS || !best)
+            break;
+        uint32_t off = 0;
+        const char *n = symbol_name(s_psamp[besti].addr, &off);
+        rt_log("[guest]  %2d. %5lu.%01lu%%  %08lX  %s+%lu", rank + 1,
+               (unsigned long)(best * 1000ull / s_psamp_total / 10),
+               (unsigned long)(best * 1000ull / s_psamp_total % 10),
+               (unsigned long)s_psamp[besti].addr, n ? n : "?", (unsigned long)off);
+        s_psamp[besti].hits = 0;        /* consumed: next loop finds the runner-up */
+    }
+    memset(s_psamp, 0, sizeof s_psamp);
+    s_psamp_total = 0;
+}
+
+static void profiler(void *arg)
+{
+    (void)arg;
+#ifdef RT_TRACE_RING
+    rt_log("[guest] profiler thread running");
+    uint64_t next_report = plat_time_us() + 10000000ull;
+    for (;;) {
+        svcSleepThread(1000000LL);            /* 1 ms: about 50 samples a frame */
+        prof_note(g_trace_ring[(g_trace_pos - 1) & 1023]);
+        if (plat_time_us() >= next_report) {
+            next_report = plat_time_us() + 10000000ull;
+            prof_report();
+        }
+    }
+#endif
+}
+
 static void watchdog(void *arg)
 {
     (void)arg;
     uint32_t last = g_progress, still = 0;
+#ifdef RT_TRACE_RING
+    uint32_t trace_rate = 0;
+#endif
     for (;;) {
+#ifdef RT_TRACE_RING
+        uint32_t trace_before = g_trace_pos;
+#endif
         svcSleepThread(5000000000LL);
+#ifdef RT_TRACE_RING
+        /* Guest function entries over the last 5 s. Without this a stalled
+         * frame cannot be told apart from a slow one: a guest blocked on a
+         * semaphore and a guest spinning in a hot loop both just stop
+         * presenting. g_trace_pos advances once per guest function entry. */
+        trace_rate = g_trace_pos - trace_before;
+#endif
         if (g_progress != last) {
             last = g_progress;
             still = 0;
@@ -113,11 +205,19 @@ static void watchdog(void *arg)
         }
         if (++still != 6)
             continue;
-        char buf[96];
+        char buf[128];
         s_report_len = 0;
         snprintf(buf, sizeof buf, "no frame for 30 s: graphics stage %lu, frames %lu", (unsigned long)g_gfx_stage,
                  (unsigned long)g_progress);
         report_line(buf);
+#ifdef RT_TRACE_RING
+        snprintf(buf, sizeof buf, "guest function entries in the last 5 s: %lu (0 means blocked, not spinning)",
+                 (unsigned long)trace_rate);
+        report_line(buf);
+#else
+        report_line("built with TRACE=0: no guest function trace (rebuild without it to tell a");
+        report_line("blocked guest from a spinning one, and to get the guest backtrace)");
+#endif
         rt_crash_report(report_line);
         report_write("hang.txt");
     }
@@ -202,15 +302,95 @@ int plat_gx_thread_start(void (*fn)(void *), void *arg, uint32_t stack_size)
 
 static FILE *s_log;
 
+/* The bottom screen used to be a raw scroll of every log line, which is 96
+ * lines a window of stats nobody can read as it flies past. Lines now go to a
+ * small ring that the status panel prints at a fixed place, so the screen
+ * stays legible and log.txt still receives everything. */
+#define LOGRING 7
+#define LOGCOLS 40
+static char s_ring[LOGRING][LOGCOLS];
+static unsigned s_ring_head;
+
 void plat_log_write(const char *line)
 {
-    printf("%s\n", line);
+    snprintf(s_ring[s_ring_head % LOGRING], LOGCOLS, "%s", line);
+    s_ring_head++;
     if (!s_log)
         s_log = fopen("sdmc:/3ds/nsmbw/log.txt", "w");
     if (s_log) {
         fputs(line, s_log);
         fputc('\n', s_log);
         fflush(s_log);
+    }
+}
+
+/* The bottom screen console is 40 columns by 30 rows -- 320 pixels over an
+ * 8-pixel font. Every line is clamped to 39 characters here rather than
+ * padded by hand at each call site: the first version of this panel wrote
+ * 42- and 50-character lines, each of which wrapped onto a second row and
+ * scrolled the whole layout apart. */
+#define PANEL_COLS 39
+
+static void panel_at(int row, int col) { printf("\x1b[%d;%dH", row, col); }
+
+static void panel_line(const char *fmt, ...)
+{
+    char b[128];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    printf("%-*.*s\n", PANEL_COLS, PANEL_COLS, b);
+}
+
+/* 40x30 characters on the bottom screen. Redrawn twice a second: a console
+ * printf is not free, and at 8-30 fps a per-frame redraw would be a
+ * measurable slice of the very frame time it reports. Cursor positioning
+ * rather than a clear, so nothing flickers. */
+void plat_status(uint32_t prims)
+{
+    static uint64_t next_us, prev_us;
+    static uint32_t frames;
+    static float fps, frame_ms;
+    uint64_t now = plat_time_us();
+    frames++;
+    if (prev_us && now > prev_us) {
+        float ms = (float)(now - prev_us) / 1000.0f;
+        frame_ms = frame_ms ? frame_ms * 0.9f + ms * 0.1f : ms;   /* smoothed */
+    }
+    prev_us = now;
+    if (now < next_us)
+        return;
+    if (next_us) {
+        uint64_t span = now - (next_us - 500000);
+        if (span)
+            fps = (float)frames * 1e6f / (float)span;
+    }
+    next_us = now + 500000;
+    frames = 0;
+
+    struct mallinfo mi = mallinfo();
+    panel_at(1, 1);
+    panel_line("New Super Mario Bros. Wii");
+    panel_line("3DS static recompilation");
+    panel_line("");
+    panel_line("   %6.1f fps     %6.1f ms/frame", (double)fps, (double)frame_ms);
+    panel_line("   %6lu primitives last frame", (unsigned long)prims);
+    panel_line("");
+    panel_line("   heap   %5lu / %5lu KiB",
+               (unsigned long)(mi.uordblks >> 10), (unsigned long)(mi.arena >> 10));
+    panel_line("   linear %5lu KiB free",
+               (unsigned long)(linearSpaceFree() >> 10));
+    panel_line("   VRAM   %5lu KiB free",
+               (unsigned long)(vramSpaceFree() >> 10));
+    panel_line("");
+    panel_line("audio muted. sdmc:/3ds/nsmbw/ flags:");
+    panel_line("  enable_audio  no_skip_intro");
+    panel_line("  autoplay      vtx_stats");
+    panel_line("---------------------------------------");
+    for (unsigned i = 0; i < LOGRING; i++) {
+        unsigned k = (s_ring_head + i) % LOGRING;
+        panel_line("%s", s_ring_head > i ? s_ring[k] : "");
     }
 }
 
@@ -317,6 +497,10 @@ int main(void)
     osSetSpeedupEnable(true);
     catch_crashes();
     threadCreate(watchdog, NULL, 16 * 1024, 0x18, -2, true);
+    if (rt_debug_flag("gx_profile")) {
+        Thread th = threadCreate(profiler, NULL, 32 * 1024, 0x18, -2, true);
+        rt_log("[guest] sampling profiler thread: %s", th ? "started" : "FAILED");
+    }
     gfxInitDefault();
     consoleInit(GFX_BOTTOM, NULL);
     s_romfs = R_SUCCEEDED(romfsInit());

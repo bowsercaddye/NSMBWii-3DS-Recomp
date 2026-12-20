@@ -12,6 +12,10 @@ typedef struct {
     uint32_t cp_array_base[16], cp_array_stride[16];
     uint32_t xf_mem[0x1000];     /* matrices (0x000), normal (0x400), post (0x500), lights (0x600) */
     float xf_memf[0x1000];       /* the same words as floats (kept in sync by xf_write) */
+    /* Bumped by xf_write whenever a word of a matrix row actually changes, so
+     * a backend can tell that a row it uploaded is stale with one compare
+     * instead of re-reading the row. One counter per 4-word row. */
+     uint32_t xf_row_gen[0x400];
     uint32_t xf_regs[0x58];      /* 0x1000..0x1057 */
     uint8_t tmem_tlut[0x80000];  /* palettes loaded with BP 0x64/0x65 */
     /* TEV registers PREV, C0-C2 (signed, /255) and konst K0-K3 (0..1), as
@@ -91,6 +95,13 @@ typedef struct {
 
 /* --- gx_vertex.c */
 void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count);
+extern uint32_t g_dl_stats[3];       /* display-list calls, bytes */
+extern uint32_t g_vtx_stats[24];
+extern uint32_t g_last_index[16];      /* per-vertex work breakdown, see gx_vertex.c */
+extern uint32_t g_gfx_prims_last;
+extern int g_gfx_skip_frame;
+extern uint32_t g_gfx_prims_seen;    /* primitives offered this frame */
+extern int g_gfx_keep;               /* primitives kept per 16; 16 = all */         /* this frame is simulated but not drawn */    /* primitives in the frame just presented */
 uint32_t gx_vertex_size(int vat);
 
 /* model space vertex as read by the vertex loader */
@@ -128,7 +139,11 @@ void gfx_draw_triangles(const GXVertex *v, uint32_t count);   /* count vertices,
 #ifdef __3DS__
 /* model space vertices, transformed by the GPU; 0: the draw needs the CPU
  * transform (color and emboss texgens) */
-int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uint32_t nidx, int texmtx_direct);
+/* mtx_per_vertex: the vertex format carries a matrix index per vertex, so the
+ * indices in v[] may differ between vertices. When it is 0 every vertex of the
+ * draw holds the same indices and v[0] speaks for all of them. */
+int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uint32_t nidx,
+                 int mtx_per_vertex);
 /* What the fragment pipeline will actually read of a transformed vertex. The
  * PICA samples at most 3 texture coordinates and one rasterized color channel,
  * where GX computes up to 8 texgens and 2 channels; the CPU transform skips

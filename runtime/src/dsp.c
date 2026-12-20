@@ -27,6 +27,7 @@
 #define CSR_INT_BITS  (CSR_AIDINT | CSR_ARINT | CSR_DSPINT)
 
 void ax_process_cmdlist(uint32_t addr);   /* ax_hle.c */
+static int audio_off(void);               /* defined above dsp_update */
 
 enum { DSP_OFF, DSP_ROM, DSP_UCODE };
 enum { AX_WAIT_SIZE, AX_WAIT_ADDR, AX_WAIT_TASK };
@@ -97,6 +98,10 @@ static void received_mail(uint32_t m)
             s_ax_state = AX_WAIT_ADDR;
         break;
     case AX_WAIT_ADDR:
+        /* Runs even with audio off. It mixes into a buffer nothing plays, but
+         * it also advances the voice state the guest reads back, and the game
+         * waits on that: skipping it left the attract demo stuck in light
+         * scenes (2,480 primitives a frame against 12,350 with it). */
         ax_process_cmdlist(m);
         dsp_push_mail(0xDCD10002, 1);          /* DSP_YIELD: frame done */
         s_ax_state = AX_WAIT_TASK;
@@ -203,6 +208,22 @@ int dsp_interrupt_pending(void)
 
 /* ------------------------------------------------------------- AI DMA */
 
+/* Audio output is off in this build: the channel swap, peak meter and host
+ * submit below are skipped, so nothing is audible. Everything the guest can
+ * observe still runs -- the AX command list in ax_hle.c and the AI completion
+ * interrupt in dsp_update -- because the game waits on both, and cutting
+ * either one hangs it (see the notes at each). That leaves this worth only a
+ * few per cent, not the 15% first measured at a 300% clock when the interrupt
+ * was suppressed too.
+ * Put a file named "enable_audio" in sdmc:/3ds/nsmbw/ to get sound back. */
+static int audio_off(void)
+{
+    static int v = -1;
+    if (v < 0)
+        v = !rt_debug_flag("enable_audio");
+    return v;
+}
+
 void dsp_update(void)
 {
     if (!(s_dma_ctrl & 0x8000))
@@ -220,7 +241,7 @@ void dsp_update(void)
         s_next_aid_us = now + period;
     /* play the current buffer, then latch the (possibly new) start address */
     uint32_t addr = ((uint32_t)s_dma_hi << 16 | s_dma_lo) & 0x03FFFFE0u;
-    if (len && len <= 0x4000) {
+    if (!audio_off() && len && len <= 0x4000) {
         /* the AI plays (right, left) pairs; the host wants (left, right) */
         static uint8_t lr[0x4000];
         const uint8_t *src = (const uint8_t *)guest_ptr(addr | 0x80000000u);
@@ -244,6 +265,12 @@ void dsp_update(void)
     }
     s_dma_cur = addr;
     s_dma_left = len;
+    /* Raised even with audio off. This is the AI DMA completion interrupt --
+     * the game's "an audio block finished" signal -- and the sound library
+     * advances its frame state on it. Suppressing it stopped the game dead
+     * after the player-count screen, because the transition waits for a sound
+     * to finish and the voice never completed. Muting belongs above, in the
+     * submit, not here in the guest's timing. */
     s_csr |= CSR_AIDINT;
     rt_raise();
 }

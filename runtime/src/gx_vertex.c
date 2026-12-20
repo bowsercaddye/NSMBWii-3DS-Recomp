@@ -80,26 +80,71 @@ static void rd_s8(const uint8_t *p, float scale, int n, float *out)
         out[i] = (int8_t)p[i] * scale;
 }
 
+/* Big-endian values are swapped with REV/REV16 rather than assembled a byte
+ * at a time. Per frame this path runs about 91,000 times for the position
+ * (85% of them f32, so twelve byte loads and six shift-or pairs each) and
+ * again for the normal and texcoord (96% and 75% s16). memcpy is how you ask
+ * GCC for a possibly-unaligned load: on this target it becomes one LDR plus
+ * one REV, and where it cannot, it falls back to the byte loads this
+ * replaced -- never worse. The arithmetic is unchanged. */
 static void rd_u16(const uint8_t *p, float scale, int n, float *out)
+{
+    for (int i = 0; i < n; i++) {
+        uint16_t h;
+        memcpy(&h, p + 2 * i, 2);
+        out[i] = __builtin_bswap16(h) * scale;
+    }
+}
+
+static void rd_s16(const uint8_t *p, float scale, int n, float *out)
+{
+    for (int i = 0; i < n; i++) {
+        uint16_t h;
+        memcpy(&h, p + 2 * i, 2);
+        out[i] = (int16_t)__builtin_bswap16(h) * scale;
+    }
+}
+
+static void rd_f32(const uint8_t *p, float scale, int n, float *out)
+{
+    (void)scale;
+    for (int i = 0; i < n; i++) {
+        uint32_t w;
+        memcpy(&w, p + 4 * i, 4);
+        out[i] = gx_xf_float(__builtin_bswap32(w));
+    }
+}
+
+/* The byte-at-a-time originals, kept so a single build can measure both ways
+ * on identical content. Comparing two builds could not: a faster one reaches a
+ * different part of the self-playing demo, and even aligning on the guest
+ * frame counter does not help, because the intro auto-advance keys off
+ * presented frames and so takes a different path. Select with the
+ * sdmc:/3ds/nsmbw/no_rev_read flag. */
+static void rd_u16_bytewise(const uint8_t *p, float scale, int n, float *out)
 {
     for (int i = 0; i < n; i++)
         out[i] = (uint16_t)(p[2 * i] << 8 | p[2 * i + 1]) * scale;
 }
 
-static void rd_s16(const uint8_t *p, float scale, int n, float *out)
+static void rd_s16_bytewise(const uint8_t *p, float scale, int n, float *out)
 {
     for (int i = 0; i < n; i++)
         out[i] = (int16_t)(p[2 * i] << 8 | p[2 * i + 1]) * scale;
 }
 
-static void rd_f32(const uint8_t *p, float scale, int n, float *out)
+static void rd_f32_bytewise(const uint8_t *p, float scale, int n, float *out)
 {
     (void)scale;
     for (int i = 0; i < n; i++)
         out[i] = gx_xf_float((uint32_t)p[4 * i] << 24 | p[4 * i + 1] << 16 | p[4 * i + 2] << 8 | p[4 * i + 3]);
 }
 
-static const CompReader k_readers[8] = {rd_u8, rd_s8, rd_u16, rd_s16, rd_f32, rd_f32, rd_f32, rd_f32};
+static const CompReader k_readers_rev[8] = {rd_u8, rd_s8, rd_u16, rd_s16, rd_f32, rd_f32, rd_f32, rd_f32};
+static const CompReader k_readers_slow[8] = {rd_u8, rd_s8, rd_u16_bytewise, rd_s16_bytewise,
+                                             rd_f32_bytewise, rd_f32_bytewise,
+                                             rd_f32_bytewise, rd_f32_bytewise};
+static const CompReader *k_readers = k_readers_rev;
 
 /* 4/5/6-bit channels to bytes (exact: v * 255 / max, truncated) and bytes to
  * floats: the ARM11 has no integer divide */
@@ -129,27 +174,6 @@ static void read_color(const uint8_t *p, uint32_t fmt, uint8_t *c, float *out)
     out[0] = s_f255[c[0]]; out[1] = s_f255[c[1]]; out[2] = s_f255[c[2]]; out[3] = s_f255[c[3]];
 }
 
-/* pointer to attribute data: direct (in the stream) or indexed (array) */
-static const uint8_t *attr_ptr(uint32_t type, const uint8_t **cur, int array, uint8_t *tmp, uint32_t size)
-{
-    if (type == 1) {
-        const uint8_t *p = *cur;
-        *cur += size;
-        return p;
-    }
-    uint32_t index;
-    if (type == 2) {
-        index = **cur;
-        *cur += 1;
-    } else {
-        index = (*cur)[0] << 8 | (*cur)[1];
-        *cur += 2;
-    }
-    (void)tmp;
-    (void)size;
-    /* MEM1/MEM2 are contiguous on the host: read the attribute in place */
-    return host_ptr((g_gx.cp_array_base[array] + index * g_gx.cp_array_stride[array]) | 0x80000000u);
-}
 
 /* --------------------------------------------------------- per-draw setup
  * Vertex layout (CP) and transform state (XF regs) only change on register
@@ -169,9 +193,40 @@ typedef struct {
     Attr pos, nrm, col[2], tex[8];
     uint32_t ntex;                          /* last tex attribute present + 1 */
     uint32_t vsize;                         /* bytes per vertex in the stream */
+    /* Host base and stride of each CP vertex array. An indexed attribute used
+     * to pay a page-table lookup per attribute per vertex; MEM1 and MEM2 are
+     * each contiguous on the host (attr_ptr already relies on that to read in
+     * place), so one lookup per array per draw is enough. Safe to cache here
+     * because cp_write sets g_gx_vtx_dirty on every CP write, array base and
+     * stride included, which invalidates every plan. */
+    const uint8_t *abase[16];
+    uint32_t astride[16];
 } VtxPlan;
 
 static VtxPlan s_vplan[8];
+
+/* pointer to attribute data: direct (in the stream) or indexed (array) */
+static const uint8_t *attr_ptr(const VtxPlan *pl, uint32_t type, const uint8_t **cur,
+                               int array, uint32_t size)
+{
+    if (type == 1) {
+        const uint8_t *p = *cur;
+        *cur += size;
+        return p;
+    }
+    uint32_t index;
+    if (type == 2) {
+        index = **cur;
+        *cur += 1;
+    } else {
+        index = (*cur)[0] << 8 | (*cur)[1];
+        *cur += 2;
+    }
+    g_last_index[array & 15] = index;   /* diagnostic, see g_vtx_stats[23] */
+    /* MEM1/MEM2 are contiguous on the host: read the attribute in place, off
+     * the base this draw resolved once (see VtxPlan::abase). */
+    return pl->abase[array] + index * pl->astride[array];
+}
 int g_gx_vtx_dirty = 1;
 
 static struct {
@@ -182,9 +237,26 @@ static struct {
     uint32_t gen[8], post[8];
     uint32_t pnmtx, texmtx[8];              /* defaults from CP matidx */
     uint32_t src_tex;                       /* bit i: raw tex coord i is read */
+    uint32_t src_col;                       /* bit i: colour slot i is read */
     int src_nrm;                            /* any of nrm[0..2] is read */
     int narrow;                             /* skip loading what nothing reads */
 } s_xp;
+
+/* What the per-vertex work actually consists of, to aim optimisation at the
+ * real distribution instead of a guess. [0] vertices, [1] texgens, [2] colour
+ * channels, [3] texcoord attributes, [4] present pos/nrm/col attributes,
+ * [5] vertices with a normal, [6] vertices with a direct texmtx, [7] with an
+ * index16 position. [8..12] position component format (u8, s8, u16, s16,
+ * f32), [13..17] the same for the normal, [18..22] for texcoord 0.
+ * vertex in the [vtx] log line. Only counted with sdmc:/3ds/nsmbw/vtx_stats. */
+uint32_t g_vtx_stats[24];
+/* The index each CP array was read with for the current vertex. GX indexes
+ * every attribute separately; the PICA fetches them all with one shared
+ * index. Where the game happens to use the same index for position, normal
+ * and texcoord, the GPU could read its arrays directly and the per-vertex
+ * rebuild on the CPU would be unnecessary -- so measure how often it does. */
+uint32_t g_last_index[16];
+static int s_vtx_stats;
 
 static void unpack_rgba(uint32_t c, float *out);
 
@@ -206,6 +278,10 @@ static void build_vplan(int vat)
     VtxPlan *pl = &s_vplan[vat];
     uint32_t a = g_gx.cp_vat[0][vat], lo = g_gx.cp_vcd_lo, hi = g_gx.cp_vcd_hi;
     memset(pl, 0, sizeof *pl);
+    for (int i = 0; i < 16; i++) {
+        pl->abase[i] = (const uint8_t *)host_ptr(g_gx.cp_array_base[i] | 0x80000000u);
+        pl->astride[i] = g_gx.cp_array_stride[i];
+    }
     pl->pnmtx_direct = lo & 1;
     pl->texmtx_direct = (lo >> 1) & 0xFF;
     set_attr(&pl->pos, BITS(lo, 9, 2), BITS(a, 1, 3), BITS(a, 0, 1) ? 3 : 2,
@@ -239,7 +315,7 @@ static int narrow_load(void)
 {
     static int v = -1;
     if (v < 0)
-        v = gfx_cpu_tl() && !rt_debug_flag("no_narrow_load");
+        v = !rt_debug_flag("no_narrow_load");
     return v;
 }
 #endif
@@ -282,14 +358,27 @@ static void setup_xf(void)
     for (int i = 0; i < 4; i++)
         s_xp.texmtx[4 + i] = BITS(g_gx.cp_matidx_b, 6 * i, 6);
 
-    /* What the CPU transform will actually read of a loaded vertex. Only a
-     * regular texgen reads a raw source; emboss and color texgens read outputs
-     * transform() has already computed. Clearing the tex slots and the normal
-     * that nothing reads is most of load_vertex's cost, so when the CPU
-     * transform is the only consumer of a raw vertex -- which is exactly what
-     * cpu_tl means, since gfx_draw_raw then never takes a draw -- skip it. */
+    /* What a backend will actually read of a loaded vertex. Only a regular
+     * texgen reads a raw source; emboss and color texgens read outputs that
+     * transform() (CPU) or the vertex shader (GPU) computes. Clearing the tex
+     * slots and the normal that nothing reads is most of load_vertex''+chr(39)+''s cost, so
+     * skip it.
+     *
+     * This mask covers both consumers of a raw vertex:
+     *   - transform(), for the CPU path;
+     *   - tl_write_verts() in gfx_c3d.c, for the GPU path, which reads
+     *     texmtx[unit_coord[u]] only where mode[u] == 1 (and gfx_draw_raw
+     *     takes that branch only for unit_coord[u] < ngen), nrm[] only for
+     *     texgen source rows 1/3/4 or a lit channel (need_normal), and
+     *     tex[row-5] only for rows 5..12 of a texgen below ngen -- gfx_draw_raw
+     *     sends every other case to the CPU path, indirect texgens with
+     *     icoord >= ngen included. */
     s_xp.src_tex = 0;
     s_xp.src_nrm = s_xp.need_normal;
+    /* Only the rasterised channels are read back (the backend takes col8 of
+     * one channel, and lighting takes col of one), so a vertex with one
+     * channel need not have slot 1 filled in with defaults at all. */
+    s_xp.src_col = (1u << s_xp.nchan) - 1u;
     for (int i = 0; i < s_xp.ngen; i++) {
         uint32_t type = BITS(s_xp.gen[i], 4, 3);
         if (type >= 1 && type <= 3)
@@ -299,9 +388,18 @@ static void setup_xf(void)
             s_xp.src_tex |= 1u << (row - 5);
         else if (row == 1 || row == 3 || row == 4)
             s_xp.src_nrm = 1;
+        else if (row == 2)
+            s_xp.src_col |= 1u;      /* texgen row 2 reads col[0] as a coord */
     }
 #ifdef __3DS__
     s_xp.narrow = narrow_load();
+    if (!s_vtx_stats) {
+        s_vtx_stats = rt_debug_flag("vtx_stats") ? 1 : -1;
+        if (rt_debug_flag("no_rev_read")) {
+            k_readers = k_readers_slow;
+            rt_log("[vtx] using the byte-at-a-time component readers");
+        }
+    }
 #endif
 }
 
@@ -322,11 +420,37 @@ uint32_t gx_vertex_size(int vat) { return draw_setup(vat)->vsize; }
 
 static const uint8_t *load_vertex(const VtxPlan *pl, const uint8_t *p, RawVertex *v)
 {
-    uint8_t tmp[64];
     v->pnmtx = s_xp.pnmtx;
-    /* texgen i reads texmtx[i] only for i < ngen, and so does every backend */
-    memcpy(v->texmtx, s_xp.texmtx,
-           s_xp.narrow ? (size_t)s_xp.ngen * sizeof *s_xp.texmtx : sizeof v->texmtx);
+    /* texgen i reads texmtx[i] only for i < ngen, and so does every backend.
+     * Copied by hand rather than with memcpy: the length is a variable, so the
+     * compiler cannot expand it and emitted a real call to memcpy for every
+     * vertex -- 91,000 calls a frame to move about eight bytes. */
+    {
+        int ncopy = s_xp.narrow ? s_xp.ngen : 8;
+        for (int i = 0; i < ncopy; i++)
+            v->texmtx[i] = s_xp.texmtx[i];
+    }
+    if (s_vtx_stats > 0) {
+        g_vtx_stats[0]++;
+        g_vtx_stats[1] += (uint32_t)s_xp.ngen;
+        g_vtx_stats[2] += (uint32_t)s_xp.nchan;
+        g_vtx_stats[3] += pl->ntex;
+        g_vtx_stats[4] += (pl->pos.type != 0) + (pl->nrm.type != 0)
+                        + (pl->col[0].type != 0) + (pl->col[1].type != 0);
+        g_vtx_stats[5] += (pl->nrm.type != 0);
+        g_vtx_stats[6] += (pl->texmtx_direct != 0);
+        g_vtx_stats[7] += (pl->pos.type == 3);
+        if (pl->pos.type >= 2) {
+            uint32_t pi = g_last_index[pl->pos.array & 15];
+            int same = 1;
+            if (pl->nrm.type >= 2 && g_last_index[pl->nrm.array & 15] != pi) same = 0;
+            if (pl->tex[0].type >= 2 && g_last_index[pl->tex[0].array & 15] != pi) same = 0;
+            g_vtx_stats[23] += (uint32_t)same;
+        }
+        g_vtx_stats[8 + (pl->pos.fmt > 4 ? 4 : pl->pos.fmt)]++;
+        if (pl->nrm.type) g_vtx_stats[13 + (pl->nrm.fmt > 4 ? 4 : pl->nrm.fmt)]++;
+        if (pl->tex[0].type) g_vtx_stats[18 + (pl->tex[0].fmt > 4 ? 4 : pl->tex[0].fmt)]++;
+    }
     if (pl->pnmtx_direct)
         v->pnmtx = *p++ & 63;
     if (pl->texmtx_direct)
@@ -336,13 +460,13 @@ static const uint8_t *load_vertex(const VtxPlan *pl, const uint8_t *p, RawVertex
 
     v->pos[2] = 0;
     if (pl->pos.type)
-        pl->pos.rd(attr_ptr(pl->pos.type, &p, 0, tmp, pl->pos.size), pl->pos.scale, pl->pos.n, v->pos);
+        pl->pos.rd(attr_ptr(pl, pl->pos.type, &p, 0, pl->pos.size), pl->pos.scale, pl->pos.n, v->pos);
     if (pl->nrm.type) {
         if (pl->nrm_idx3) {
             for (int k = 0; k < 3; k++)
-                pl->nrm.rd(attr_ptr(pl->nrm.type, &p, 1, tmp, pl->nrm.size), pl->nrm.scale, 3, v->nrm[k]);
+                pl->nrm.rd(attr_ptr(pl, pl->nrm.type, &p, 1, pl->nrm.size), pl->nrm.scale, 3, v->nrm[k]);
         } else {
-            pl->nrm.rd(attr_ptr(pl->nrm.type, &p, 1, tmp, pl->nrm.size), pl->nrm.scale, pl->nrm.n, v->nrm[0]);
+            pl->nrm.rd(attr_ptr(pl, pl->nrm.type, &p, 1, pl->nrm.size), pl->nrm.scale, pl->nrm.n, v->nrm[0]);
             if (pl->nrm.n == 3)
                 memset(v->nrm[1], 0, sizeof v->nrm[1] * 2);
         }
@@ -352,8 +476,8 @@ static const uint8_t *load_vertex(const VtxPlan *pl, const uint8_t *p, RawVertex
     for (int i = 0; i < 2; i++) {
         const Attr *at = &pl->col[i];
         if (at->type)
-            read_color(attr_ptr(at->type, &p, at->array, tmp, at->size), at->fmt, v->col8[i], v->col[i]);
-        else {
+            read_color(attr_ptr(pl, at->type, &p, at->array, at->size), at->fmt, v->col8[i], v->col[i]);
+        else if (!s_xp.narrow || ((s_xp.src_col >> i) & 1)) {
             v->col[i][0] = v->col[i][1] = v->col[i][2] = v->col[i][3] = 1.0f;
             memset(v->col8[i], 255, 4);
         }
@@ -365,7 +489,7 @@ static const uint8_t *load_vertex(const VtxPlan *pl, const uint8_t *p, RawVertex
         const Attr *at = &pl->tex[i];
         if (at->type) {
             v->tex[i][1] = 0;
-            at->rd(attr_ptr(at->type, &p, at->array, tmp, at->size), at->scale, at->n, v->tex[i]);
+            at->rd(attr_ptr(pl, at->type, &p, at->array, at->size), at->scale, at->n, v->tex[i]);
         } else if ((stex >> i) & 1) {
             v->tex[i][0] = v->tex[i][1] = 0;
         }
@@ -808,6 +932,97 @@ void gx_expand_indexed(const GXVertex *v, const uint32_t *idx, uint32_t nidx,
     draw(s_tris, nidx);
 }
 
+#ifdef __3DS__
+/* Performance experiments. Each is off unless a file of that name exists in
+ * sdmc:/3ds/nsmbw/, so one build can be A/B tested on the device; the ones
+ * taking a number read it from the file. They drop geometry on purpose -- the
+ * point is to find which part of the per-vertex path the frame time is in, so
+ * the picture is wrong while one is on.
+ *
+ *   gx_skip_all     draw nothing             the floor: guest + FIFO parse only
+ *   gx_no_submit    load vertices, then stop  the floor plus load_vertex
+ *   gx_prim_budget  N primitives a frame, then stop
+ *   gx_min_verts    drop primitives with fewer than N vertices
+ *   gx_max_verts    drop primitives with more than N vertices
+ *   gx_keep_nth     keep one primitive in N, drop the rest
+ *
+ * gx_keep_nth is the knob for trading geometry against frame rate: unlike
+ * gx_prim_budget, which stops once a frame has drawn N primitives and so
+ * deletes whatever is submitted last (foreground and HUD), it thins evenly
+ * across the whole scene. The counter restarts every frame, so the same
+ * primitives are dropped each time and the image holds still instead of
+ * strobing as the draw order shifts under a running total.
+ *
+ * The parser collects each primitive's payload itself (finish_payload in
+ * gx.c passes a complete one), so returning early never desynchronises it. */
+static struct {
+    int init, skip_all, no_submit, budget, min_verts, max_verts, keep_nth;
+    uint32_t frame, used, nth;
+} s_exp;
+
+static int exp_drop(uint32_t count)
+{
+    if (!s_exp.init) {
+        s_exp.init = 1;
+        s_exp.skip_all  = rt_debug_flag("gx_skip_all");
+        s_exp.no_submit = rt_debug_flag("gx_no_submit");
+        s_exp.budget    = rt_debug_num("gx_prim_budget", 0);
+        s_exp.min_verts = rt_debug_num("gx_min_verts", 0);
+        s_exp.max_verts = rt_debug_num("gx_max_verts", 0);
+        s_exp.keep_nth  = rt_debug_num("gx_keep_nth", 0);
+    }
+    if (s_exp.skip_all)
+        return 1;
+    g_gfx_prims_seen++;          /* counted before any dropping, for the controller */
+    if (g_gfx_skip_frame)        /* this frame is not being drawn at all */
+        return 1;
+    /* Thin the 3D scene only. The HUD, the score, the world name and every
+     * other piece of text are flat quads drawn under an orthographic
+     * projection, and dropping one in N of those deletes whole letters --
+     * "World" came back as "W r d". Geometry the player reads stays whole. */
+    if (g_gfx_keep < 16 && g_gx.xf_regs[XF_PROJECTION + 6] == 0) {
+        /* Keep g_gfx_keep primitives out of every 16. Sixteenths rather than
+         * one in N: with whole steps the only rungs near the 50 ms retrace
+         * are a third of the scene (just over the edge) and a quarter (well
+         * under it, and needlessly bare), so the map juddered between 20 and
+         * 15 fps. The accumulator spreads the kept ones evenly. */
+        if (s_exp.frame != g_progress) { s_exp.frame = g_progress; s_exp.nth = 0; }
+        s_exp.nth += (uint32_t)g_gfx_keep;
+        if (s_exp.nth < 16)
+            return 1;
+        s_exp.nth -= 16;
+    }
+    if (s_exp.min_verts && count < (uint32_t)s_exp.min_verts)
+        return 1;
+    if (s_exp.max_verts && count > (uint32_t)s_exp.max_verts)
+        return 1;
+    if (s_exp.budget) {
+        if (s_exp.frame != g_progress) {
+            s_exp.frame = g_progress;
+            s_exp.used = 0;
+        }
+        if (++s_exp.used > (uint32_t)s_exp.budget)
+            return 1;
+    }
+    if (s_exp.keep_nth > 1) {
+        if (s_exp.frame != g_progress) {
+            s_exp.frame = g_progress;
+            s_exp.nth = 0;
+        }
+        if (s_exp.nth++ % (uint32_t)s_exp.keep_nth)
+            return 1;
+    }
+    return 0;
+}
+#endif
+
+/* A cross-frame vertex cache was measured here and abandoned. 92% of display
+ * lists repeat their address and size, but the game rebuilds their contents
+ * every frame, so only 54% of primitives carry a payload seen before -- and
+ * hashing the payload to find out cost 5% of the frame by itself. At 54% it
+ * could remove about 33 ms of a 119 ms frame, short of the 69 ms that 20 fps
+ * in this scene needs. See the decomposition in the session notes. */
+
 void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
 {
     int vat = op & 7, prim = (op >> 3) & 7;    /* 0 quads,2 tris,3 strip,4 fan,5 lines,6 strip,7 points */
@@ -820,6 +1035,10 @@ void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
     case 3: case 4: ntri = count >= 3 ? count - 2 : 0; break;
     default: return;                               /* lines and points: not drawn yet */
     }
+#ifdef __3DS__
+    if (exp_drop(count))
+        return;
+#endif
     if (count > s_cap) {
         s_cap = count + 256;
         s_verts = realloc(s_verts, s_cap * sizeof *s_verts);
@@ -864,9 +1083,12 @@ void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
     PROF_SEND(tl, PROF_TL);
     uint32_t nidx = (uint32_t)(o - s_idx);
 #ifdef __3DS__
+    if (s_exp.no_submit)
+        return;
     {
         PROF_SBEGIN(sub);
-        int done = gfx_draw_raw(s_raw, count, s_idx, nidx, pl->texmtx_direct != 0);
+        int done = gfx_draw_raw(s_raw, count, s_idx, nidx,
+                                (pl->pnmtx_direct | pl->texmtx_direct) != 0);
         PROF_SEND(sub, PROF_SUBMIT);
         if (done)
             return;

@@ -473,16 +473,18 @@ class FunctionLifter:
     def op47(self, i):          # stmw
         self.emit(f"{{ uint32_t ea = {self.ea(i)}; for (int k = {i.rS}; k < 32; k++, ea += 4) st32(ea, c->r[k]); }}")
 
-    def _lfs(self, i, ea, update):
-        args = None if update else self.dform(i)
+    def _lfs(self, i, ea, update, indexed=False):
+        # indexed (lfsx/lfsux): the address needs rB, so it cannot be split
+        # into base+displacement -- the D-form field is not a displacement.
+        args = None if (update or indexed) else self.dform(i)
         if args:
             self.emit(f"{F(i.rD)} = {P1(i.rD)} = ldf32_o({args});")
             return
         self.emit(f"{{ uint32_t ea = {ea}; {F(i.rD)} = {P1(i.rD)} = ldf32(ea);"
                   + (f" c->r[{i.rA}] = ea;" if update else "") + " }")
 
-    def _lfd(self, i, ea, update):
-        args = None if update else self.dform(i)
+    def _lfd(self, i, ea, update, indexed=False):
+        args = None if (update or indexed) else self.dform(i)
         if args:
             self.emit(f"{FU(i.rD)} = ld64_o({args});")
             return
@@ -603,13 +605,13 @@ class FunctionLifter:
             fn, val = stores_u[xo]
             self.emit(f"{{ uint32_t ea = {X}; {self.acc(fn)}(ea, {val}); c->r[{a}] = ea; }}")
         elif xo == 535:
-            self._lfs(i, X, False)
+            self._lfs(i, X, False, indexed=True)
         elif xo == 567:
-            self._lfs(i, X, True)
+            self._lfs(i, X, True, indexed=True)
         elif xo == 599:
-            self._lfd(i, X, False)
+            self._lfd(i, X, False, indexed=True)
         elif xo == 631:
-            self._lfd(i, X, True)
+            self._lfd(i, X, True, indexed=True)
         elif xo == 0:
             self.cr_set(i.crfD, f"ppc_cmp_v((int32_t){R(a)}, (int32_t){R(b)}, c->so)")
         elif xo == 32:

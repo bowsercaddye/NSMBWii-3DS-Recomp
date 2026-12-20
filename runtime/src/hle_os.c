@@ -355,6 +355,29 @@ int rt_debug_flag(const char *name)
     return f != NULL;
 }
 
+/* Like rt_debug_flag, but the file holds a decimal number, so an experiment
+ * can be retuned on the device without a rebuild. An absent file, an empty
+ * one, or a value <= 0 all mean "use def". */
+int rt_debug_num(const char *name, int def)
+{
+    char path[128];
+    snprintf(path, sizeof path, "%s%s", plat_data_dir(), name);
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        rt_log("[debug] %s: %d (default)", name, def);
+        return def;
+    }
+    char buf[32];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    int v = (int)strtol(buf, NULL, 0);
+    if (v <= 0)
+        v = def;
+    rt_log("[debug] %s: %d", name, v);
+    return v;
+}
+
 /* ------------------------------------------------------- virtual clock */
 
 static uint64_t s_vt_base, s_rt_base, s_idle_us;
@@ -453,13 +476,120 @@ void rt_crash_report(void (*out)(const char *line))
                  (unsigned long)t->cpu.lr, (unsigned long)t->cpu.r[1], (unsigned long)t->cpu.r[3],
                  (unsigned long)t->cpu.ctr);
         out(buf);
+        /* The whole register file. lr/r1/r3/ctr alone cannot say why a loop is
+         * not terminating: that needs the counter and the bound it is compared
+         * against, whichever registers those happen to be. FPRs print as the
+         * single-precision value guest code actually computes with. */
+        for (int i = 0; i < 32; i += 4) {
+            snprintf(buf, sizeof buf, "r%-2d %08lX %08lX %08lX %08lX", i,
+                     (unsigned long)t->cpu.r[i], (unsigned long)t->cpu.r[i + 1],
+                     (unsigned long)t->cpu.r[i + 2], (unsigned long)t->cpu.r[i + 3]);
+            out(buf);
+        }
+        for (int i = 0; i < 32; i += 4) {
+            snprintf(buf, sizeof buf, "f%-2d %-14.7g %-14.7g %-14.7g %-14.7g", i,
+                     (double)(float)t->cpu.f[i].d, (double)(float)t->cpu.f[i + 1].d,
+                     (double)(float)t->cpu.f[i + 2].d, (double)(float)t->cpu.f[i + 3].d);
+            out(buf);
+        }
+        /* Guest call chain from the r1 back chain. The trace ring only records
+         * entries, so a function spinning in a loop over its callees never
+         * reappears in it -- the loop's own frame is exactly what the ring
+         * cannot show. The lifted prologue stores the caller's r1 at 0(new r1)
+         * and this function's return address at 4(caller r1), so each link of
+         * the chain yields one return address.
+         *
+         * Every one of the 65536 pages is mapped (unmapped ones point at
+         * scratch, see mem_init), so a wild link reads a junk value rather than
+         * faulting; the range and ordering checks below stop it running away. */
+        out("guest call chain (innermost first):");
+        {
+            uint32_t sp = t->cpu.r[1];
+            for (int depth = 0; depth < 24; depth++) {
+                uint32_t hi = (sp & 0xF0000000u) == 0x80000000u ? 0x81800000u : 0x94000000u;
+                uint32_t lo = (sp & 0xF0000000u) == 0x80000000u ? 0x80000000u : 0x90000000u;
+                if ((sp & 3) || sp < lo || sp + 8 > hi)
+                    break;
+                uint32_t next = ld32(sp);
+                if (next <= sp)        /* the stack grows down: the chain goes up */
+                    break;
+                uint32_t ra = ld32(next + 4), off;
+                if (ra < 0x80000000u || ra >= 0x81800000u)
+                    break;
+                snprintf(buf, sizeof buf, "  %08lX %s+0x%lX", (unsigned long)ra,
+                         symbol_name(ra, &off), (unsigned long)off);
+                out(buf);
+                sp = next;
+            }
+        }
     }
 #ifdef RT_TRACE_RING
+    /* symbol_name returns the nearest symbol at or below the address, with up
+     * to 64 KiB of slack, so an address inside a function the symbol table does
+     * not name is reported under the previous named one. Printing the name
+     * without its offset turns that into a confident lie: a hang at 80079060
+     * read as "getRightLimit__5dBg_cFv", which actually starts at 80078C10, 450
+     * bytes earlier. Print the offset -- a large one means "not really this
+     * function", as where() in cpu.c already does.
+     *
+     * The register save/restore helpers (_savefpr_23 .. _restgpr_27, one
+     * contiguous block) are entered around almost every guest call, so in a
+     * 32-entry window they crowd out the callers worth seeing. Skip them and
+     * scan further back instead; the ring holds 1024. */
+    /* Which functions dominate the whole 1024-entry ring, not just the tail.
+     * A spin shows up here as a handful of addresses sharing all the counts;
+     * the printed tail alone cannot distinguish "these are the hot cycle" from
+     * "these are merely the last few before the stall". */
+    out("hottest functions in the trace ring (of 1024):");
+    {
+        enum { TOP = 14, HLO = 0x802DCCCCu, HHI = 0x802DCDC0u };
+        uint32_t addr[TOP], cnt[TOP];
+        int n = 0;
+        for (int k = 0; k < 1024; k++) {
+            uint32_t a = g_trace_ring[k];
+            if (!a || (a >= HLO && a <= HHI))   /* skip the save/restore helpers */
+                continue;
+            int j = 0;
+            while (j < n && addr[j] != a)
+                j++;
+            if (j < n) {
+                cnt[j]++;
+            } else if (n < TOP) {
+                addr[n] = a;
+                cnt[n++] = 1;
+            }
+        }
+        for (int i = 0; i < n; i++) {           /* selection sort, n <= 12 */
+            int best = i;
+            for (int j = i + 1; j < n; j++)
+                if (cnt[j] > cnt[best])
+                    best = j;
+            uint32_t ta = addr[i], tc = cnt[i];
+            addr[i] = addr[best]; cnt[i] = cnt[best];
+            addr[best] = ta; cnt[best] = tc;
+            uint32_t off;
+            snprintf(buf, sizeof buf, "  %4lu  %08lX %s+0x%lX", (unsigned long)cnt[i],
+                     (unsigned long)addr[i], symbol_name(addr[i], &off), (unsigned long)off);
+            out(buf);
+        }
+    }
     out("last guest functions entered:");
-    for (uint32_t k = 32; k > 0; k--) {
-        uint32_t a = g_trace_ring[(g_trace_pos - k) & 1023], off;
-        snprintf(buf, sizeof buf, "  %08lX %s", (unsigned long)a, symbol_name(a, &off));
-        out(buf);
+    {
+        enum { TRACE_SHOW = 32, HELPER_LO = 0x802DCCCCu, HELPER_HI = 0x802DCDC0u };
+        uint32_t pick[TRACE_SHOW], n = 0;
+        for (uint32_t k = 1; k <= 1024 && n < TRACE_SHOW; k++) {
+            uint32_t a = g_trace_ring[(g_trace_pos - k) & 1023];
+            if (!a || (a >= HELPER_LO && a <= HELPER_HI))
+                continue;
+            pick[n++] = a;         /* collected newest first */
+        }
+        for (uint32_t i = n; i > 0; i--) {   /* printed oldest first */
+            uint32_t off;
+            const char *nm = symbol_name(pick[i - 1], &off);
+            snprintf(buf, sizeof buf, "  %08lX %s+0x%lX", (unsigned long)pick[i - 1], nm,
+                     (unsigned long)off);
+            out(buf);
+        }
     }
 #endif
 }
@@ -819,7 +949,30 @@ static void check_interrupts(PPCContext *c)
         reschedule(c);
 }
 
+/* A link-register sampler used to run here. It was removed: one sample a
+ * millisecond still lands at the first poll after the tick, so time migrated
+ * out of poll-sparse code into poll-dense code, and it blamed the AX audio
+ * library for 70% of guest time where switching audio off proved 15%. Use the
+ * gx_* switches and compare frame rates instead -- that is what measured the
+ * renderer honestly. */
 void rt_poll_slow(PPCContext *c) { check_interrupts(c); }
+
+/* DCZeroRange: zero whole 32-byte blocks, as dcbz does. The guest loop runs
+ * one dcbz per block with an interrupt poll each time round -- 2,048 of them
+ * to clear 64 KiB -- where the host can do the whole range at once. The
+ * address arithmetic below is the guest's own: round the start down to a
+ * block, and count blocks over the length plus the start's offset into its
+ * block. The sibling cache calls (flush, store, invalidate, icbi) are mapped
+ * to hle_nop instead: there is no guest cache here, stores already go
+ * straight to memory, so maintaining it is pure loop overhead. */
+void hle_DCZeroRange(PPCContext *c)
+{
+    uint32_t addr = c->r[3], len = c->r[4];
+    if (!len)
+        return;
+    uint32_t blocks = (len + (addr & 31u) + 31u) >> 5;
+    memset(host_ptr(addr & ~31u), 0, (size_t)blocks * 32u);
+}
 
 void hle_OSEnableInterrupts(PPCContext *c)
 {
