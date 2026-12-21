@@ -119,11 +119,30 @@ void hw_update(void)
             rt_log("[gx] %.2f ms per VI frame on the GX thread", s_gx_busy_us / 120000.0);
             s_gx_busy_us = 0;
         }
-        if (s_retrace_count % 300 == 0)
-            rt_log("[stats] frame %lu: vi irq %lu, gx %lu KiB, draw-done %lu, tokens %lu (last %04X)",
-                   (unsigned long)s_retrace_count, (unsigned long)s_stat_vi_irq,
+        /* Keyed on presented frames, not on the VI count: the VI is paced from
+         * the wall clock, so "frame N" there is just the time again. The input
+         * the intro_fixed auto-advance synthesises is a function of the poll
+         * count, so the game is in the same state at the same presented frame
+         * whatever the speed -- which makes "seconds to presented frame N" a
+         * fixed-work number two builds can be compared on. */
+        static uint32_t next_mark;
+        if (g_progress >= next_mark) {
+            next_mark = g_progress + 300;
+            /* Elapsed time on this line is what makes two builds comparable.
+             * A faster build reaches a different part of the game by any given
+             * second, so "frames in 180 s" measures the scene mix as much as
+             * the speed; "seconds to frame 3000" is the same work either way. */
+            static uint64_t t_start;
+            uint64_t now = rt_time_us();
+            if (!t_start)
+                t_start = now;
+            rt_log("[stats] drawn %lu at %.1f s (vi %lu): vi irq %lu, gx %lu KiB, draw-done %lu, tokens %lu (last %04X)",
+                   (unsigned long)g_progress, (now - t_start) / 1e6,
+                   (unsigned long)s_retrace_count,
+                   (unsigned long)s_stat_vi_irq,
                    (unsigned long)(s_stat_gx_bytes >> 10), (unsigned long)s_stat_draw_done,
                    (unsigned long)s_stat_tokens, s_pe_token);
+        }
         if (!plat_frame())
             rt_fatal("quit requested after %lu frames", (unsigned long)s_retrace_count);
     }
