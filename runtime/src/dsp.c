@@ -263,6 +263,64 @@ void dsp_update(void)
             peak = blocks = 0;
         }
     }
+    /* Keep audio and video in the proportion the game was written for.
+     *
+     * The AI completion interrupt is paced from the guest clock, and the
+     * guest's own sound thread runs on it: nw4r::snd and the AX library,
+     * recompiled PowerPC, counted in "game+rest" rather than in the audio
+     * slice of the [prof] line. On the console that interrupt lands about
+     * every 3 ms against a 16.7 ms video frame, so the sound library runs
+     * five or six times per frame drawn.
+     *
+     * Here the renderer manages a few frames a second while the AI keeps
+     * firing at its own rate, so the ratio ran to about fifty audio frames
+     * per video frame -- nine times the console's, none of it audible with
+     * the output off. Measured by stretching the period eightfold: the same
+     * scene reached presented frame 600 in 58 s instead of 94, and 1800
+     * frames came up in the time the uncapped build took to reach 600.
+     * The cap itself, on the same scene: presented frame 1500 came up in
+     * 188 s where the uncapped build managed about 600 in 200 s, and the
+     * adaptive guest clock in hle_os.c climbed 80 -> 92 -> 100% instead of
+     * sagging to 51-67%, so the game runs at its proper speed as well as
+     * drawing more often. Audio fell from 7-8% of the frame to 1%.
+     *
+     * Capping the ratio is better than stretching the period, because it is
+     * the ratio the game sequences on: a sound then lasts the number of
+     * video frames it was written to last, whatever the frame rate.
+     *
+     * The escape hatch matters. A loading screen presents no frames at all,
+     * and the game does wait on sounds there, so a cap keyed on presented
+     * frames alone would hold the interrupt back for as long as the load
+     * ran. After a second with nothing drawn, video is plainly not the
+     * thing to be in proportion with, and the cap lifts. */
+    {
+        /* One video frame's worth, worked out from the period the game asked
+         * for rather than from a constant: the AX frame is 3 ms on this title,
+         * but the buffer length is the game's to choose and a 5 ms frame wants
+         * a cap of three, not six. aud_per_frame overrides it for measuring;
+         * lower is faster and more slurred, and 2 bought about another 20%. */
+        uint32_t cap = (uint32_t)(16683 / period);
+        static int over = -1;
+        if (over < 0)
+            over = rt_debug_num("aud_per_frame", 0);
+        if (over > 0)
+            cap = (uint32_t)over;
+        if (cap < 1)
+            cap = 1;
+        {
+            static uint32_t frame, used;
+            static uint64_t last_real;
+            uint64_t real = plat_time_us();
+            if (frame != g_progress) {
+                frame = g_progress;
+                used = 0;
+            }
+            if (used >= cap && real - last_real < 1000000)
+                return;              /* this frame has had its share */
+            used++;
+            last_real = real;
+        }
+    }
     s_dma_cur = addr;
     s_dma_left = len;
     /* Raised even with audio off. This is the AI DMA completion interrupt --
