@@ -61,3 +61,42 @@ DCFlushRangeNoSync   hle_nop
 DCStoreRangeNoSync   hle_nop
 ICInvalidateRange    hle_nop
 DCZeroRange          hle_DCZeroRange   # this one really does zero memory
+
+# ---- compiler register save/restore helpers (runtime/src/hle_ppc.c)
+# A fall-through chain in the game, so each link is its own entry point and
+# the recompiler emits each as a C function tail-calling the next: entering
+# _savegpr_14 costs fourteen calls, and fourteen g_membias lookups, because
+# host_ptr_o can only share a page lookup within one function. Flat C does
+# the whole run in one of each. 5504 call sites in the generated source.
+_savegpr_14   hle_savegpr_14
+_savegpr_15   hle_savegpr_15
+_savegpr_16   hle_savegpr_16
+_savegpr_17   hle_savegpr_17
+_savegpr_18   hle_savegpr_18
+_savegpr_19   hle_savegpr_19
+_savegpr_20   hle_savegpr_20
+_savegpr_21   hle_savegpr_21
+_savegpr_22   hle_savegpr_22
+_savegpr_23   hle_savegpr_23
+_savegpr_24   hle_savegpr_24
+_savegpr_25   hle_savegpr_25
+_savegpr_26   hle_savegpr_26
+_savegpr_27   hle_savegpr_27
+_restgpr_14   hle_restgpr_14
+_restgpr_15   hle_restgpr_15
+_restgpr_16   hle_restgpr_16
+_restgpr_17   hle_restgpr_17
+_restgpr_18   hle_restgpr_18
+_restgpr_19   hle_restgpr_19
+_restgpr_20   hle_restgpr_20
+_restgpr_21   hle_restgpr_21
+_restgpr_22   hle_restgpr_22
+_restgpr_23   hle_restgpr_23
+_restgpr_24   hle_restgpr_24
+_restgpr_25   hle_restgpr_25
+_restgpr_26   hle_restgpr_26
+_restgpr_27   hle_restgpr_27
+_savefpr_23   hle_savefpr_23
+_savefpr_28   hle_savefpr_28
+_restfpr_23   hle_restfpr_23
+_restfpr_28   hle_restfpr_28

@@ -176,6 +176,21 @@ class FunctionLifter:
         v = resolve_const(stream, idx, i.rA, stop_at_return=True)
         return v is not None and 0xCC000000 <= v < 0xCE000000
 
+    def callee(self, target):
+        """The name to use for a direct call to the function at `target`.
+
+        An HLE override is called straight rather than through the generated
+        wrapper. The wrapper body is nothing but that one call, and without
+        link-time optimisation the compiler cannot see through it across a
+        translation unit, so every HLE'd call was paying a second call for
+        nothing. It matters most for the register save/restore helpers, which
+        between them have 5504 call sites.
+
+        The wrapper stays defined: an indirect call through a jump table still
+        has to find the function by address.
+        """
+        return self.overrides.get(target) or f"f_{target:08X}"
+
     def call(self, target, ret_addr):
         self.emit(f"c->lr = {h32(ret_addr)};")
         if target in self.returns_twice:
@@ -184,7 +199,7 @@ class FunctionLifter:
             self.has_setjmp = True
             self.emit("if (setjmp(*rt_save_context(c))) {}")
         elif target in self.starts:
-            self.emit(f"f_{target:08X}(c);")
+            self.emit(f"{self.callee(target)}(c);")
         else:
             self.emit(f"ppc_call_indirect(c, {h32(target)});")
 
@@ -211,7 +226,7 @@ class FunctionLifter:
         if self.fn.contains(target) and target in self.fn.labels:
             jump = f"goto L_{target:08X};"
         elif target in self.starts:
-            jump = f"{{ f_{target:08X}(c); return; }}"
+            jump = f"{{ {self.callee(target)}(c); return; }}"
         else:
             jump = f"{{ ppc_call_indirect(c, {h32(target)}); return; }}"
         self.emit(jump if cond is None else f"if ({cond}) {jump}")
@@ -256,7 +271,7 @@ class FunctionLifter:
                 self.emit(f"ppc_unimplemented(c, {h32(i.addr)}, {h32(i.w)});")
         if last == 0 or not insns[last - 1].ends_block:
             if fn.end in self.starts:
-                self.emit(f"f_{fn.end:08X}(c);")
+                self.emit(f"{self.callee(fn.end)}(c);")
             else:
                 self.emit(f"ppc_fell_off(c, {h32(fn.end)});")
         decls = self.cr_fix()
