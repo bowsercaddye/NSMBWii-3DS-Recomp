@@ -25,8 +25,8 @@ SOURCES     := runtime/src build/gen
 DATA        :=
 INCLUDES    := runtime/include build/gen
 
-APP_TITLE       := NSMBW 3DS
-APP_DESCRIPTION := New Super Mario Bros. Wii static recompilation
+APP_TITLE       := New Super Mario Bros. Wii
+APP_DESCRIPTION := Nintendo 3DS port
 APP_AUTHOR      := nsmbw3ds
 
 #---------------------------------------------------------------------------------
@@ -81,7 +81,7 @@ export HFILES   := $(PICAFILES:.v.pica=_shbin.h)
 export INCLUDE  := $(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
                    $(foreach dir,$(LIBDIRS),-I$(dir)/include) -I$(CURDIR)/$(BUILD)
 export LIBPATHS := $(foreach dir,$(LIBDIRS),-L$(dir)/lib)
-export APP_ICON := $(CTRULIB)/default_icon.png
+export APP_ICON := $(CURDIR)/assets/icon.png
 export _3DSXFLAGS += --smdh=$(CURDIR)/$(TARGET).smdh
 
 .PHONY: all clean recomp cxi cia cia-full

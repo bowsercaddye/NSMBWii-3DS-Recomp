@@ -388,8 +388,55 @@ static void panel_line(const char *fmt, ...)
  * printf is not free, and at 8-30 fps a per-frame redraw would be a
  * measurable slice of the very frame time it reports. Cursor positioning
  * rather than a clear, so nothing flickers. */
+/* The bottom screen a player sees: the title, what the buttons do, and
+ * nothing else. Drawn once and then left alone -- it never changes, and a
+ * console printf twice a second is not free at four frames a second.
+ *
+ * The statistics screen this replaced reported heap, linear and VRAM free,
+ * the flag list and a scrolling log. That is the right screen for finding a
+ * bug and the wrong one for playing a game, so it moved behind a flag:
+ * "debug_panel" in sdmc:/3ds/nsmbw/ brings it back. log.txt is unchanged
+ * either way and still records every line. */
+static void panel_port(void)
+{
+    panel_at(1, 1);
+    panel_line("");
+    panel_line("");
+    panel_line("      New Super Mario Bros. Wii");
+    panel_line("");
+    panel_line("           for Nintendo 3DS");
+    panel_line("");
+    panel_line("  -----------------------------------");
+    panel_line("");
+    panel_line("    Circle Pad / Pad      Move");
+    panel_line("");
+    panel_line("    A  /  B               Jump");
+    panel_line("    Y                     Run");
+    panel_line("    X  /  L  /  R         Spin");
+    panel_line("");
+    panel_line("    START                 Pause");
+    panel_line("    SELECT                Minus");
+    panel_line("");
+    panel_line("    START + SELECT        Quit");
+    panel_line("");
+    panel_line("  -----------------------------------");
+    panel_line("");
+    panel_line("    Sound is off in this build.");
+}
+
 void plat_status(uint32_t prims)
 {
+    static int debug = -1;
+    if (debug < 0)
+        debug = rt_debug_flag("debug_panel");
+    if (!debug) {
+        static int drawn;
+        if (!drawn) {
+            drawn = 1;
+            panel_port();
+        }
+        return;
+    }
     static uint64_t next_us, prev_us;
     static uint32_t frames;
     static float fps, frame_ms;
