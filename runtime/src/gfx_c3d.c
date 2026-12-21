@@ -79,6 +79,28 @@ typedef struct {
 
 #define TL_IDENTITY 66            /* identity rows after the mirrored matrix memory */
 
+/* A matrix row index on its way into the shader, bounded.
+ *
+ * The shader reads mtx[a0.x], mtx[a0.x+1] and mtx[a0.x+2], so a start row
+ * above TL_IDENTITY runs off the end of the 69-register array. The attribute
+ * carrying it is an unnormalised byte, so a stray guest value can be anything
+ * up to 255 -- which indexes clean out of the PICA's 96 vertex uniform
+ * registers. An emulator backs those with an array and reads whatever is
+ * there; on hardware it is undefined. Fall back to the identity, and say so
+ * once, because if this ever fires it is worth knowing. */
+static u8 tl_row(uint32_t row)
+{
+    static uint32_t bad;
+    if (row > TL_IDENTITY) {
+        if (!bad++)
+            rt_log("gfx: matrix row %lu out of range (max %d): using the identity",
+                   (unsigned long)row, TL_IDENTITY);
+        return (u8)TL_IDENTITY;
+    }
+    return (u8)row;
+}
+
+
 static struct {
     int mtx, post, proj, tcs, b_proj, b_dual, b_norm;
     uint32_t gen[66];             /* xf_row_gen of the matrix row the GPU holds */
@@ -1802,10 +1824,10 @@ static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
             else { o->col[0] = b->mcol[0]; o->col[1] = b->mcol[1]; o->col[2] = b->mcol[2]; }
             o->col[3] = b->va ? vc[3] : b->mcol[3];
         }
-        o->mtx[0] = (u8)in->pnmtx;
+        o->mtx[0] = tl_row(in->pnmtx);
         for (int u = 0; u < nu; u++) {
             float *s = o->src[u];
-            o->mtx[1 + u] = b->mode[u] == 1 ? (u8)in->texmtx[b->ds.unit_coord[u]] : (u8)TL_IDENTITY;
+            o->mtx[1 + u] = b->mode[u] == 1 ? tl_row(in->texmtx[b->ds.unit_coord[u]]) : (u8)TL_IDENTITY;
             if (b->mode[u] == 1) {
                 uint32_t g = b->gen[u], row = rowof[u];
                 s[2] = 1.0f;
