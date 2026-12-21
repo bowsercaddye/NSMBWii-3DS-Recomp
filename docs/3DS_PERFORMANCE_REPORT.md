@@ -1218,3 +1218,75 @@ The same arithmetic rules out the micro-optimisations below it: `OSSetCurrentCon
 is 6.3 % of samples and not HLE'd, and `tl_write_verts` has an 8 % ceiling --
 halving either is unverifiable here. Further work on this build wants either
 hardware measurement or better output from the recompiler, not more tuning.
+
+## 17. The ceiling, measured
+
+Asked for 25-30 fps. This section is why that is not reachable by tuning,
+with the numbers rather than an opinion.
+
+### 17.1 What is actually on screen
+
+`[prof] N fps` counts *logical* frames, drawn or not, and the adaptive
+policy draws about a third of them. The rate a player sees is the product:
+
+| mode | logical fps | drawn | visible fps | input lag |
+| --- | --- | --- | --- | --- |
+| adaptive (default) | 5.3 | 34 % | **1.8** | 189 ms |
+| `frameskip` 2 | 4.2 | 50 % | **2.1** | 238 ms |
+| `frameskip` 1 (draw every frame) | 2.8 | 100 % | **2.8** | 357 ms |
+
+Skipping is a real trade, not a free win: it buys logical rate, which is
+responsiveness, and spends visible smoothness. Drawing every frame is 56 %
+more visible frames and twice the input lag. Neither is playable, and which
+looks better is a judgement, so the default is unchanged and `frameskip`
+selects it.
+
+Against a 25 fps target that is **9-14x**, after this session's 2.4x.
+
+### 17.2 Why tuning cannot close it
+
+From §16.3, deleting the entire renderer buys 1.6x, so roughly 63 % is the
+recompiled game logic. Closing 10x would need the renderer gone *and* the
+game logic about 5x faster. The supporting figures all agree:
+
+- guest thread busy 47 % of real time, GX thread 66 %, so about 113 % of one
+  core spread over two -- neither saturated
+- per logical frame: 89 ms of guest work and 125 ms of GX work, which sum to
+  the 190 ms frame. The two are **serialised**, and perfect overlap would
+  give max(89, 125) rather than the sum: about 1.5x, not 10x
+- the GPU does 0.8 ms per frame and is ~99.5 % idle, so nothing is waiting on
+  the hardware
+
+### 17.3 SelectThread, and the one hypothesis Azahar cannot test
+
+With audio no longer masking it, the sampler put 45.8 % on
+`OSGetCurrentContext` -- three instructions with a single static call site,
+so that is the sampler's bias showing its caller's body. The caller is
+`SelectThread` (801B4EA0), the guest scheduler.
+
+That reframes the 53 % "idle": the guest OS has no runnable thread, but it
+does not stop. It spins in `SelectThread` waiting for an interrupt, and the
+spin is recompiled PowerPC walking the thread queues.
+
+On the application core that spin costs nothing by itself, because the
+renderer is on core 2 -- but **the two cores share L2 on a New 3DS**, so the
+spin plausibly takes bandwidth the GX thread wants. `idle_sleep` yields
+instead of spinning. Measured in Azahar it is *worse* (50 us gave 169.4 s
+against 162.8 s, 300 us worse still), which is the expected result there:
+Azahar models no L2, so the only effect it can show is the interrupt delay
+the sleep adds. The flag is left in, defaulting to 0, as a hardware
+experiment -- it is the one idea here whose mechanism this emulator cannot
+reproduce either way.
+
+### 17.4 What would actually move it
+
+Not tuning. Either much better recompiler output -- the 63 % is 100 MB of
+generated C with no profile-guided layout, and §15 already notes layout as
+the lever that needs profile data -- or a reduction in what the game
+simulates, which stops it being a faithful port. Both are projects, not
+passes.
+
+One unknown is worth settling before either: **every number in this report
+is Azahar's.** Its dynarec is not a New 3DS, and for a CPU-bound workload it
+may well be the faster of the two. The hardware rate is not known, and it is
+cheap to find out.

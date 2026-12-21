@@ -940,6 +940,26 @@ static void check_interrupts(PPCContext *c)
         }
         was_idle = ld32(0x800000E4) == 0;
         last = now;
+        /* With no runnable thread the guest OS does not stop: it spins in
+         * SelectThread waiting for an interrupt, and that spin is recompiled
+         * PowerPC -- 46% of the sampler once the audio fix stopped masking
+         * it. The spin is on the application core and the renderer is on
+         * core 2, so the wasted cycles cost nothing by themselves, but the
+         * two cores share L2 on a New 3DS and a spin that walks the thread
+         * queues every pass takes memory bandwidth the GX thread wants.
+         * Yielding instead should hand that bandwidth over. Kept short, and
+         * behind a flag, because sleeping here delays interrupt delivery and
+         * so the start of the next frame. */
+        if (was_idle) {
+            static int us = -1;
+            if (us < 0) {
+                us = rt_debug_num("idle_sleep", 0);
+                if (us > 2000)
+                    us = 2000;
+            }
+            if (us > 0)
+                plat_sleep_us((uint32_t)us);
+        }
     }
     if (!(c->msr & MSR_EE) || s_in_irq) {
         s_n_blocked++;
