@@ -122,7 +122,12 @@ static uint32_t intro_skip(uint32_t frame)
     } else {
         high = 0;
     }
-    if ((frame % 10) >= 3)               /* 3 frames down, 7 up: one clean edge */
+    /* 2 polls down, 2 up: one clean edge every four, where it used to be
+     * one every ten. Each poll is a read by the game, so two is already
+     * margin on the press edge, and the opening is paced in presses, not
+     * seconds -- at four frames a second the old cadence left the cake
+     * movie on screen for the best part of a minute. */
+    if ((frame % 4) >= 2)
         return 0;
     return WPAD_A | WPAD_2 | (frame < INTRO_PLUS_UNTIL ? WPAD_PLUS : 0);
 }

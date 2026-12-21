@@ -27,7 +27,7 @@
 #define CSR_INT_BITS  (CSR_AIDINT | CSR_ARINT | CSR_DSPINT)
 
 void ax_process_cmdlist(uint32_t addr);   /* ax_hle.c */
-static int audio_off(void);               /* defined above dsp_update */
+int dsp_audio_off(void);                  /* defined above dsp_update; ax_hle.c asks too */
 
 enum { DSP_OFF, DSP_ROM, DSP_UCODE };
 enum { AX_WAIT_SIZE, AX_WAIT_ADDR, AX_WAIT_TASK };
@@ -216,7 +216,7 @@ int dsp_interrupt_pending(void)
  * few per cent, not the 15% first measured at a 300% clock when the interrupt
  * was suppressed too.
  * Put a file named "enable_audio" in sdmc:/3ds/nsmbw/ to get sound back. */
-static int audio_off(void)
+int dsp_audio_off(void)
 {
     static int v = -1;
     if (v < 0)
@@ -241,7 +241,7 @@ void dsp_update(void)
         s_next_aid_us = now + period;
     /* play the current buffer, then latch the (possibly new) start address */
     uint32_t addr = ((uint32_t)s_dma_hi << 16 | s_dma_lo) & 0x03FFFFE0u;
-    if (!audio_off() && len && len <= 0x4000) {
+    if (!dsp_audio_off() && len && len <= 0x4000) {
         /* the AI plays (right, left) pairs; the host wants (left, right) */
         static uint8_t lr[0x4000];
         const uint8_t *src = (const uint8_t *)guest_ptr(addr | 0x80000000u);

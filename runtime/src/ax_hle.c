@@ -11,6 +11,7 @@
 #define SAMPLES 96                         /* 3 ms at 32 kHz */
 
 void dsp_push_mail(uint32_t mail, int interrupt);
+int dsp_audio_off(void);
 
 enum { BUF_MAIN_L, BUF_MAIN_R, BUF_MAIN_S, BUF_AUXA_L, BUF_AUXA_R, BUF_AUXA_S,
        BUF_AUXB_L, BUF_AUXB_R, BUF_AUXB_S, BUF_AUXC_L, BUF_AUXC_R, BUF_AUXC_S, NBUF };
@@ -203,6 +204,34 @@ static void process_voice(uint32_t pb)
     ww(pb, PB_YN1, (uint16_t)a.yn1);
     ww(pb, PB_YN2, (uint16_t)a.yn2);
     ww(pb, PB_PRED_SCALE, a.pred_scale);
+
+    /* Audio output is off, so everything from here down only shapes samples
+     * that are never played: dsp.c drops the submit. Skip the whole chain --
+     * volume envelope, low-pass, biquad and the mix into up to twelve buses,
+     * every one of them a loop over all 96 samples -- and advance the two
+     * running sums a muted frame still changes, in closed form.
+     *
+     * The decode above has to stay. It walks the voice through its samples
+     * and clears PB_RUNNING when a sound ends, and waiting for a voice to
+     * finish is how the game sequences its transitions: suppressing that is
+     * what used to stop it dead after the player-count screen (see dsp.c).
+     * The filter states are left alone rather than decayed; they are DSP
+     * scratch, and silence in means nothing downstream reads them. */
+    if (dsp_audio_off()) {
+        ww(pb, PB_VOL, (uint16_t)(rw(pb, PB_VOL) +
+                                  (int16_t)rw(pb, PB_VOL_DELTA) * SAMPLES));
+        uint32_t mc = rl(pb, PB_MIXCTRL);
+        for (int m = 0; m < 12; m++) {
+            if (!((mc & k_mix[m].on) || (mc & k_mix[m].ramp)))
+                continue;
+            uint16_t v = rw(pb, PB_MIXER + 2 * m);
+            if (mc & k_mix[m].ramp)
+                v = (uint16_t)(v + rw(pb, PB_MIXER + 2 * m + 1) * SAMPLES);
+            ww(pb, PB_MIXER + 2 * m, v);
+            ww(pb, PB_DPOP + k_dpop[m], 0);   /* silence: no last sample */
+        }
+        return;
+    }
 
     /* volume envelope (unsigned on Wii) */
     uint16_t vol = rw(pb, PB_VOL);
