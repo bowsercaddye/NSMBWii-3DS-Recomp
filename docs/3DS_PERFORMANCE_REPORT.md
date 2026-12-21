@@ -1114,3 +1114,107 @@ All three configurations (default, `TRACE=1`, `TRACE=0`) compile clean under
   3.48 M-line output, where the effect could differ; code *layout* (ordering
   hot functions together) is the lever that would actually matter there, and
   it needs profile data.
+
+## 16. The audio/video ratio, and what measuring it closed off
+
+### 16.1 A benchmark worth trusting
+
+The old number was "frames reached in 200 s", and it could not settle a 9 %
+difference. Two faults. `[stats] frame N` counted VI retraces, and the VI is
+paced from the wall clock, so that line was the elapsed time under another
+name. And comparing frames drawn in a fixed wall time compares the scene mix
+as much as the speed, because a faster build is somewhere else in the game
+when the clock runs out.
+
+The line is now keyed on `g_progress`, which counts logical frames whether
+drawn or skipped, and prints elapsed seconds beside it. The auto-advance
+`intro_fixed` synthesises is a function of the poll count, so the game is in
+the same place at the same logical frame whatever the speed: **"seconds to
+frame N" is the same work in both builds.** Run-to-run spread on the early
+markers is about 1 % (frame 300 at 16.6/16.7/16.7 s across three builds) and
+widens to 10-13 % later, where SD loading dominates. Anything under ~10 % in
+the late markers is not measurable here.
+
+### 16.2 The win: audio was running nine times too often
+
+With `savegpr` out of the trace ring (§16.3), the guest sampler's hot names
+were suddenly all AX and nw4r::snd. The game's own sound library is
+recompiled PowerPC woken by the AI completion interrupt, so it lands in
+"game+rest" and *not* in the audio slice of the `[prof]` line -- which is why
+muting the DSP chain earlier had looked like it dealt with audio.
+
+The AI interrupt is paced from the guest clock, while the renderer manages a
+few frames a second. On the console the interrupt lands every 3 ms against a
+16.7 ms frame: five or six audio frames per video frame. Here the ratio had
+run to about **fifty**, none of it audible with the output off.
+
+Priced by stretching the period eightfold, then fixed properly by capping the
+ratio -- derived from the period the game asked for, not a constant, and
+lifted after a second with nothing drawn so loading screens still get sound
+progress:
+
+| build | logical frames in ~200 s |
+| --- | --- |
+| uncapped | about 600 |
+| cap 12 | 1200 at 163 s |
+| cap 6 (console ratio) | 1500 at 188 s |
+| cap 2 | 1500 at 153 s |
+
+Audio fell from 7-8 % of the frame to 1-2 %, and the adaptive guest clock in
+`hle_os.c` climbed 80 -> 92 -> 100 % instead of sagging to 51-67 %, so the
+game now runs at its proper speed as well as drawing more often. Same scene,
+same assets (heap within 12 KiB, identical texture totals), no errors, and
+the player-count transition that audio changes have broken before is intact.
+
+**Roughly 2.4x.** Capping the ratio is better than stretching the period
+because the ratio is what the game sequences on: a sound lasts the number of
+video frames it was written to last, whatever the frame rate.
+
+### 16.3 Where the time goes now
+
+Measured with the existing probe flags, as seconds to logical frame 1200
+against a 163.5 s baseline:
+
+| removed | time | share |
+| --- | --- | --- |
+| matrix row scan (`gx_skip_rows`) | 156.5 s | 4 % |
+| GPU vertex building (`gx_skip_write`) | 150.3 s | 8 % |
+| all draw submission (`gx_no_submit`) | ~134 s | ~18 % |
+| the entire renderer (`gx_skip_all`) | ~103 s | **~37 %** |
+
+So **deleting the whole renderer buys only 1.6x; about 63 % is the recompiled
+game logic itself.** Supporting figures: the GPU does 0.8 ms of drawing per
+frame (~99.5 % idle), the GX thread is busy 11 ms per VI frame, and 530
+display-list calls carrying 503 KiB of commands become 87 draws.
+
+### 16.4 Three ideas closed by measurement
+
+- **Flattening the register save/restore chains.** `_savegpr_N`/`_restgpr_N`
+  fall through one into the next and have 5504 call sites between them; they
+  are now HLE'd as plain loops, and direct calls go straight to the override
+  rather than through the generated wrapper (which had *added* a call layer).
+  Measured: frame 900 at 110.4 s against 111.3 s -- inside the spread. Kept,
+  because it is strictly fewer calls and fewer page lookups, but Azahar
+  cannot price what it targets: its dynarec makes a call far cheaper than an
+  ARM11 does, and it does not model the 16 KiB I-cache at all. Needs a
+  hardware A/B to settle. It did buy one thing outright: HLE'd functions no
+  longer emit `RT_TRACE`, and `savegpr` had been over half the sampler's
+  output.
+- **Slowing the VI retrace.** Same shape of argument as the audio fix: nine or
+  ten retraces land inside every frame the game manages, each an interrupt
+  dispatch, a handler and a reschedule. **Wrong.** `vi_div` 2 gave 175.8 s and
+  4 gave ~183 s against 163.5 s. The game is partly VI-gated after all, and
+  the pacing it loses costs more than the interrupt overhead it saves.
+  Reverted.
+- **Caching converted display lists.** `gx_dl_hash` says **50 % of command
+  bytes are byte-identical to the previous frame**, which sounds promising
+  until it is put against §16.3: parse and vertex load together are 19 % of
+  the frame, so a *perfect* cache caps at about 9.5 %, before its own hashing
+  cost and before the state-dependence that stops many unchanged lists being
+  reusable. Under the 10 % noise floor, for a large and risky change to the
+  renderer. Not built.
+
+The same arithmetic rules out the micro-optimisations below it: `OSSetCurrentContext`
+is 6.3 % of samples and not HLE'd, and `tl_write_verts` has an 8 % ceiling --
+halving either is unverifiable here. Further work on this build wants either
+hardware measurement or better output from the recompiler, not more tuning.
