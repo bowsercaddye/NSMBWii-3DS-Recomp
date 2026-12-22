@@ -41,7 +41,7 @@ AccessControlInfo:
   IdealProcessor                : 0
   AffinityMask                  : 1
   Priority                      : 16
-  MaxCpu                        : 0x9E
+  MaxCpu                        : 0      # the default, up to 80% of core 1; 0x9E allows 30%
   HandleTableSize               : 0x200
   DisableDebug                  : false
   EnableForceDebug              : false

@@ -314,16 +314,17 @@ int plat_gx_thread_start(void (*fn)(void *), void *arg, uint32_t stack_size)
 {
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    /* Old 3DS: borrow most of the system core for graphics */
-    if (!is_new3ds() && !rt_debug_flag("gx_core0") && R_SUCCEEDED(APT_SetAppCpuTimeLimit(80))) {
-        Thread s = create_thread(fn, arg, stack_size, prio, 1);
-        if (s) {
-            rt_log("gx: graphics thread on core 1 (80%%)");
-            return 0;
-        }
-    }
-    Thread t = create_thread(fn, arg, stack_size, prio, is_new3ds() ? 2 : -2);
-    rt_log("gx: graphics thread on core %d", t && is_new3ds() ? 2 : 0);
+    /* Old 3DS: borrow most of the system core for graphics. Never fall back to
+     * a thread on core 0: threads of one priority do not take turns, so a
+     * guest that polls for the end of drawing would keep it from ever running.
+     * With -1 the caller draws on the guest's own thread. */
+    int core = is_new3ds() ? 2 : 1;
+    Result rc = core == 1 ? APT_SetAppCpuTimeLimit(80) : 0;
+    Thread t = R_SUCCEEDED(rc) ? create_thread(fn, arg, stack_size, prio, core) : NULL;
+    if (t)
+        rt_log("gx: graphics thread on core %d", core);
+    else
+        rt_log("gx: no thread on core %d (%08lX), drawing on core 0", core, (unsigned long)rc);
     return t ? 0 : -1;
 }
 

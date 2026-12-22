@@ -247,8 +247,11 @@ static void gx_put(const uint8_t *b, uint32_t n)
         if (s_gx_threaded) {
             s_ring = malloc(RING_SIZE);
             s_gx_wake = plat_sem_create();
-            if (!s_ring || plat_gx_thread_start(gx_thread, NULL, GX_STACK) < 0)
+            if (!s_ring || plat_gx_thread_start(gx_thread, NULL, GX_STACK) < 0) {
                 s_gx_threaded = 0;
+                free(s_ring);
+                s_ring = NULL;
+            }
         }
     }
     if (!s_gx_threaded) {
