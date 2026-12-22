@@ -130,12 +130,12 @@ DEPENDS := $(OFILES:.o=.d)
 
 ppc_recomp_%.o: CFLAGS += -Os -fno-ivopts -fno-tree-sra
 
-# shows the build time on the bottom screen: compiled again with every change
-platform_3ds.o: $(filter-out platform_3ds.o,$(OFILES))
-
 $(OUTPUT).3dsx: $(OUTPUT).elf $(OUTPUT).smdh
 $(OFILES_SOURCES) : $(HFILES)
 $(OUTPUT).elf:  $(OFILES)
+
+# shows the build time on the bottom screen: compiled again with every change
+platform_3ds.o: $(filter-out platform_3ds.o,$(OFILES))
 
 .PRECIOUS : %.shbin
 %.shbin.o %_shbin.h : %.shbin
