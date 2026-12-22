@@ -80,7 +80,15 @@ static uint32_t vi_current_line(void)
 
 static void gx_publish(void);
 static int s_gx_threaded;
-static volatile uint64_t s_gx_busy_us;
+/* Monotonic: the GX thread is the only writer, and the reader below takes a
+ * difference rather than zeroing it. It was a uint64_t the reader zeroed,
+ * which lost resets -- the GX thread read it, the guest thread stored 0, the
+ * GX thread stored back read+dt -- so a window's total carried into the next
+ * one and the line reported 127% of wall clock for a single thread. 32 bits
+ * because a single-word load or store is atomic on the ARM11 where a 64-bit
+ * one can tear; the wrapping subtraction stays exact across the 71-minute
+ * overflow. */
+static volatile uint32_t s_gx_busy_us;
 
 void hw_update(void)
 {
@@ -117,8 +125,39 @@ void hw_update(void)
             }
         }
         if (s_retrace_count % 120 == 0 && s_gx_threaded > 0) {
-            rt_log("[gx] %.2f ms per VI frame on the GX thread", s_gx_busy_us / 120000.0);
-            s_gx_busy_us = 0;
+            /* As a share of wall clock, which is the form that can be checked:
+             * one thread cannot exceed 100%. The old line divided by 120 "VI
+             * frames" and called the quotient milliseconds a frame, which was
+             * wrong twice over. The VI is paced from the clock but only
+             * advances when the guest reaches hw_update, so at these frame
+             * rates it ticks about 43 times a second rather than 60 -- "per VI
+             * frame" was not a fixed unit, and the figure was not comparable
+             * between two builds running at different speeds. Combined with the
+             * lost resets above it read 127%, and a 125 ms/frame figure taken
+             * off it is what produced the wrong pipelining ceiling. */
+            /* plat_time_us, not the "now" of this function, which is
+             * rt_time_us: the guest clock, which rt_time_adapt deliberately
+             * slows when the host falls behind -- to 80% of real time on the
+             * world map. s_gx_busy_us is real microseconds, so dividing it by
+             * a guest-clock span inflated the share by 1/0.80, and that -- not
+             * the lost resets -- is where the impossible 126% came from. The
+             * two clocks must not be mixed in one ratio. */
+            static uint32_t gx_last, gx_frames;
+            static uint64_t gx_t0;
+            uint64_t gx_now = plat_time_us();
+            uint32_t busy = s_gx_busy_us - gx_last;     /* wraps correctly */
+            gx_last += busy;
+            if (gx_t0 && gx_now > gx_t0) {
+                uint64_t span = gx_now - gx_t0;
+                uint32_t frames = g_progress - gx_frames;
+                rt_log("[gx] GX thread busy %.0f%% of wall clock, %.1f ms per logical "
+                       "frame (%lu frames in %.1f s)",
+                       100.0 * busy / (double)span,
+                       frames ? busy / 1000.0 / frames : 0.0,
+                       (unsigned long)frames, span / 1e6);
+            }
+            gx_t0 = gx_now;
+            gx_frames = g_progress;
         }
         /* Keyed on presented frames, not on the VI count: the VI is paced from
          * the wall clock, so "frame N" there is just the time again. The input
@@ -133,12 +172,26 @@ void hw_update(void)
              * A faster build reaches a different part of the game by any given
              * second, so "frames in 180 s" measures the scene mix as much as
              * the speed; "seconds to frame 3000" is the same work either way. */
-            static uint64_t t_start;
-            uint64_t now = rt_time_us();
-            if (!t_start)
+            /* Real elapsed time, from plat_time_us. This line used rt_time_us,
+             * so "at 198 s" was 198 guest seconds -- 247 real ones at the 80%
+             * the guest clock had slowed to. Worse for comparing two builds:
+             * rt_time_adapt sets that scale from how far behind each build is,
+             * so a faster build also earns a faster clock and its "seconds to
+             * frame N" shrinks twice over. The guest figure is still worth
+             * printing, because it is the clock the game itself keeps. */
+            static uint64_t t_start, g_start;
+            uint64_t now = plat_time_us(), gnow = rt_time_us();
+            if (!t_start) {
                 t_start = now;
-            rt_log("[stats] drawn %lu at %.1f s (vi %lu): vi irq %lu, gx %lu KiB, draw-done %lu, tokens %lu (last %04X)",
-                   (unsigned long)g_progress, (now - t_start) / 1e6,
+                g_start = gnow;
+            }
+            /* g_progress is logical frames, drawn or skipped; only
+             * g_frames_drawn reached the screen. This line said "drawn" for
+             * g_progress, which overstated the visible rate threefold under
+             * the default one-in-three pacing. */
+            rt_log("[stats] %lu logical frames, %lu drawn at %.1f s real (%.1f s guest) (vi %lu): vi irq %lu, gx %lu KiB, draw-done %lu, tokens %lu (last %04X)",
+                   (unsigned long)g_progress, (unsigned long)g_frames_drawn,
+                   (now - t_start) / 1e6, (gnow - g_start) / 1e6,
                    (unsigned long)s_retrace_count,
                    (unsigned long)s_stat_vi_irq,
                    (unsigned long)(s_stat_gx_bytes >> 10), (unsigned long)s_stat_draw_done,
@@ -246,7 +299,7 @@ static void gx_thread(void *arg)
             n = 65536;
         uint64_t t0 = plat_time_us();
         gx_feed(s_ring + off, n);
-        s_gx_busy_us += plat_time_us() - t0;
+        s_gx_busy_us += (uint32_t)(plat_time_us() - t0);
         full_fence();
         s_ring_r = r + n;
     }

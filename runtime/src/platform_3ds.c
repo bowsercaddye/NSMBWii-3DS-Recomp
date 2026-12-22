@@ -105,7 +105,7 @@ static void catch_crashes(void)
 
 /* hangs: no presented frame for 30 s writes hang.txt once (graphics stage,
  * guest thread, last guest functions) */
-volatile uint32_t g_gfx_stage, g_progress;
+volatile uint32_t g_gfx_stage, g_progress, g_frames_drawn;
 
 /* ---------------------------------------------------------------- profiler
  * Where does the guest actually spend its time? Every recompiled function

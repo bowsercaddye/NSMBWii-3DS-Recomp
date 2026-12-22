@@ -346,8 +346,13 @@ uint32_t rt_prof_frame(void)
     static uint32_t n;
     uint64_t now = plat_time_us();
     if (!t0) {
+        /* This call opens the window; it is not a frame inside it. Counting it
+         * gave n frames for n-1 intervals, overstating the first window's
+         * rate, and its dt of zero put a phantom sample in the "over 60 fps"
+         * bucket. */
         t0 = now;
         tprev = now;
+        return 0;
     }
     uint64_t dt = now - tprev;
     tprev = now;
@@ -365,18 +370,30 @@ uint32_t rt_prof_frame(void)
         return 0;
     if (total <= 0)
         return 0;
-    rt_log("[prof] %.1f fps: T&L %.0f%%, draw submit %.0f%% (textures %.0f%%), audio %.0f%%, GPU wait %.0f%%, idle %.0f%%, game+rest %.0f%%",
-           n * 1e6 / total, 100 * g_prof_us[PROF_TL] / total, 100 * g_prof_us[PROF_SUBMIT] / total,
-           100 * g_prof_us[PROF_TEX] / total, 100 * g_prof_us[PROF_AUDIO] / total,
-           100 * g_prof_us[PROF_GPUWAIT] / total, 100 * g_prof_us[PROF_IDLE] / total,
-           100 * (total - g_prof_us[PROF_TL] - g_prof_us[PROF_SUBMIT] - g_prof_us[PROF_AUDIO] -
-                  g_prof_us[PROF_GPUWAIT] - g_prof_us[PROF_IDLE] - g_prof_us[PROF_RINGFULL] -
-                  g_prof_us[PROF_GXSYNC]) / total);
-    /* How much of "game+rest" was the guest thread waiting on the GX thread.
-     * High here means core 2 is the critical path and guest-code work buys
+    /* Two threads, two lines. The guest runs on core 0 and the renderer on
+     * core 2 at the same time, so their buckets share a wall clock but not a
+     * budget: each line is a share of the same window on its own thread and
+     * sums to at most 100%. The single line this replaced divided core 2's
+     * T&L, submit and GPU-wait time by core 0's wall clock and then subtracted
+     * all of it to form "game+rest", which is why that figure was -31%.
+     *
+     * "blocked on the GX thread" is the number that says which core is the
+     * critical path: high means core 2 is, and making guest code faster buys
      * nothing; near zero means the reverse. */
-    rt_log("[prof] guest thread blocked on the GX thread: %.0f%% ring full, %.0f%% GXDrawDone",
+    rt_log("[prof] %.1f fps logical: guest core 0 -- game code %.0f%%, audio %.0f%%, "
+           "idle %.0f%%, blocked on the GX thread %.0f%% (ring full %.0f%%, GXDrawDone %.0f%%)",
+           n * 1e6 / total,
+           100 * (total - g_prof_us[PROF_AUDIO] - g_prof_us[PROF_IDLE] -
+                  g_prof_us[PROF_RINGFULL] - g_prof_us[PROF_GXSYNC]) / total,
+           100 * g_prof_us[PROF_AUDIO] / total, 100 * g_prof_us[PROF_IDLE] / total,
+           100 * (g_prof_us[PROF_RINGFULL] + g_prof_us[PROF_GXSYNC]) / total,
            100 * g_prof_us[PROF_RINGFULL] / total, 100 * g_prof_us[PROF_GXSYNC] / total);
+    /* PROF_TEX is a part of submit, shown inside it rather than added to it. */
+    rt_log("[prof] renderer core 2 -- T&L %.0f%%, draw submit %.0f%% (textures %.0f%%), "
+           "GPU wait %.0f%%; busy %.0f%% of wall clock",
+           100 * g_prof_us[PROF_TL] / total, 100 * g_prof_us[PROF_SUBMIT] / total,
+           100 * g_prof_us[PROF_TEX] / total, 100 * g_prof_us[PROF_GPUWAIT] / total,
+           100 * (g_prof_us[PROF_TL] + g_prof_us[PROF_SUBMIT] + g_prof_us[PROF_GPUWAIT]) / total);
     rt_log("[frame] %lu frames, worst %lu ms; over 60/30/20/15/10/5/2 fps: "
            "%lu %lu %lu %lu %lu %lu %lu, slower %lu",
            (unsigned long)n, (unsigned long)(s_worst / 1000),

@@ -2372,7 +2372,7 @@ void gfx_present(void)
             s_skip_n = 0;
     }
     int skipped = g_gfx_skip_frame;
-    if (skipped) s_skipped++; else s_drawn++;
+    if (skipped) s_skipped++; else { s_drawn++; g_frames_drawn++; }
     if (!skipped)
         s_rtt_missed = 0;
     if (skipped) {
