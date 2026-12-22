@@ -329,9 +329,77 @@ static void execute(Parser *p)
     }
 }
 
+/* Whole commands read where they lie. The byte loop in parse_bytes below is
+ * correct for any split of the stream, but it is what the slow cases need,
+ * not what the stream mostly is: it assembled every command a byte at a time,
+ * asking cmd_length about each byte -- five times over for a BP write -- and
+ * it copied every draw's vertices and every XF load's words into p->payload
+ * before acting on them. Display lists are already parsed in place (they
+ * average about a kilobyte and nearly all sit inside one 64 KiB page), so for
+ * them that copy was the only one, and it was made for every primitive
+ * including those exp_drop discards on arrival -- fifteen in sixteen of the
+ * map's at its thinnest.
+ *
+ * When the whole command, payload and all, is inside the bytes at hand, this
+ * acts on it there. When it is not -- a command split across two pieces of
+ * the ring -- it returns 0 and the byte loop takes over, unchanged.
+ *
+ * gx_draw_primitive is safe to hand a pointer into the list: it decodes every
+ * vertex into s_raw before it returns and keeps nothing, and its readers go
+ * through memcpy or single bytes, so an unaligned start costs nothing. The
+ * lifetime is no shorter than p->payload's was, which the next draw
+ * overwrote. "gx_parse_slow" restores the byte loop for every command. */
+static int s_parse_slow = -1;
+
+static uint32_t parse_whole(Parser *p, const uint8_t *data, uint32_t n)
+{
+    uint8_t op = data[0];
+    uint32_t cl = cmd_length(op);
+    if (n < cl)
+        return 0;
+    if (op >= 0x80) {
+        uint32_t count = (uint32_t)data[1] << 8 | data[2];
+        uint32_t vn = count * gx_vertex_size(op & 7);
+        if (op >= 0xC0 || !vn) {               /* as execute(): nothing to draw, step over it */
+            p->skip = vn;
+            return cl;
+        }
+        if (n - cl < vn)
+            return 0;
+        gx_draw_primitive(op, data + cl, count);
+        return cl + vn;
+    }
+    if ((op & 0xF8) == 0x10) {                 /* XF load: count-1(2) addr(2), then words */
+        uint32_t words = ((uint32_t)data[1] << 8 | data[2]) + 1;
+        if (n - cl < words * 4)
+            return 0;
+        uint32_t addr = (uint32_t)data[3] << 8 | data[4];
+        if (addr < 0x400) g_xf_stats[0]++;
+        const uint8_t *w = data + cl;
+        for (uint32_t i = 0; i < words; i++)
+            xf_write(addr + i, be32(w + i * 4));
+        return cl + words * 4;
+    }
+    /* Everything else is complete in its header. execute() reads p->cmd,
+     * so the header is copied there -- at most nine bytes. */
+    memcpy(p->cmd, data, cl);
+    execute(p);
+    return cl;
+}
+
 static void parse_bytes(Parser *p, const uint8_t *data, uint32_t n)
 {
+    if (s_parse_slow < 0)
+        s_parse_slow = rt_debug_flag("gx_parse_slow");
     while (n) {
+        if (!p->len && !p->skip && !p->payload_need && !s_parse_slow) {
+            uint32_t k = parse_whole(p, data, n);
+            if (k) {
+                data += k;
+                n -= k;
+                continue;
+            }
+        }
         if (p->skip) {
             uint32_t k = p->skip < n ? p->skip : n;
             p->skip -= k;
