@@ -1488,6 +1488,12 @@ static void set_scissor(void)
     if (y1 > EFB_H) y1 = EFB_H;
     u32 left = (u32)(x0 * RT_SCALE), right = (u32)(x1 * RT_SCALE + 0.5f);
     u32 bottom = (u32)((EFB_H - y1) * RT_SCALE), top = (u32)((EFB_H - y0) * RT_SCALE + 0.5f);
+    if (left >= right || bottom >= top) {
+        /* nothing visible: a pixel outside the EFB's part of the target, not
+         * an inside-out rectangle the GPU has to make sense of */
+        left = bottom = RT_SIZE - 1;
+        right = top = RT_SIZE;
+    }
     C3D_SetScissor(GPU_SCISSOR_NORMAL, left, bottom, right, top);
 }
 

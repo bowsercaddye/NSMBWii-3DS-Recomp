@@ -234,6 +234,15 @@ static void watchdog(void *arg)
         report_line("built with TRACE=0: no guest function trace (rebuild without it to tell a");
         report_line("blocked guest from a spinning one, and to get the guest backtrace)");
 #endif
+        /* also where it can be photographed: 0x10400034 is the GPU's busy flags */
+        u32 gpu = 0;
+        GSPGPU_ReadHWRegs(0x400034, &gpu, 4);
+        snprintf(buf, sizeof buf, "GPU busy flags %08lX", (unsigned long)gpu);
+        report_line(buf);
+        printf("\x1b[25;1H\x1b[31mSTOPPED: no picture for 30 seconds\x1b[0m\n"
+               "stage %lu, GPU %08lX, frames %lu\nSee sdmc:/3ds/nsmbw/hang.txt",
+               (unsigned long)g_gfx_stage, (unsigned long)gpu, (unsigned long)g_progress);
+        gfxFlushBuffers();
         rt_crash_report(report_line);
         report_write("hang.txt");
     }
@@ -400,7 +409,7 @@ void plat_status(uint32_t prims)
     struct mallinfo mi = mallinfo();
     panel_at(1, 1);
     panel_line("New Super Mario Bros. Wii");
-    panel_line("3DS static recompilation");
+    panel_line("3DS, built " __DATE__ " " __TIME__);
     panel_line("");
     panel_line("   %6.1f fps     %6.1f ms/frame", (double)fps, (double)frame_ms);
     panel_line("   %6lu primitives last frame", (unsigned long)prims);
@@ -446,13 +455,35 @@ int plat_mkdir(const char *path) { return mkdir(path, 0777); }
  * the CIA and is easy to back up */
 const char *plat_save_dir(void) { return "sdmc:/3ds/nsmbw/save"; }
 
+/* Ends the title from here. Returning through exit() would free the heap while
+ * the other threads still run on it, and would tell the system too late that
+ * the title has closed: on a console both can take the HOME Menu down. */
+extern void (*__system_retAddr)(void);
+void gx_sync(void);
+static void quit_app(void)
+{
+    rt_log("quit requested");
+    gx_sync();
+    gspWaitForVBlank();
+    gfxExit();
+    void (*before)(void) = __system_retAddr;
+    aptExit();
+    if (__system_retAddr && __system_retAddr != before)
+        __system_retAddr();            /* APT_CloseApplication */
+    svcExitProcess();
+}
+
 int plat_frame(void)
 {
+    /* HOME takes the GPU away until the player comes back: the graphics thread
+     * has to be done with it before aptMainLoop hands it over */
+    if (aptShouldJumpToHome())
+        gx_sync();
     if (!aptMainLoop())
-        return 0;
+        quit_app();
     hidScanInput();
     if ((hidKeysHeld() & (KEY_START | KEY_SELECT)) == (KEY_START | KEY_SELECT))
-        return 0;
+        quit_app();
     return 1;
 }
 

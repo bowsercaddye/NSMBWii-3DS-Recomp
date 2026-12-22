@@ -18,6 +18,8 @@
 .alias  ones  consts.xxxx
 .alias  inv255 consts.zzzz
 
+; Every component of every output has to be written, once: a real PICA200 hangs
+; on the first triangle otherwise. Emulators do not mind, so they do not show it.
 .out outpos position
 .out outclr color
 .out outtc0 texcoord0
@@ -74,6 +76,7 @@
 	mov r4, tcs[0]
 	mul outtc0.x, r2.x, r4.x
 	mad outtc0.y, r2.y, r4.y, r4.z
+	mov outtc0.zw, ones
 
 	; unit 1
 	mov r1.xyz, insrc1
@@ -102,6 +105,7 @@
 	mov r4, tcs[1]
 	mul outtc1.x, r2.x, r4.x
 	mad outtc1.y, r2.y, r4.y, r4.z
+	mov outtc1.zw, ones
 
 	; unit 2
 	mov r1.xyz, insrc2
@@ -130,6 +134,7 @@
 	mov r4, tcs[2]
 	mul outtc2.x, r2.x, r4.x
 	mad outtc2.y, r2.y, r4.y, r4.z
+	mov outtc2.zw, ones
 
 	end
 .end
