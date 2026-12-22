@@ -6,6 +6,7 @@
  * written. Registers with side effects are handled here. */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "runtime.h"
 #include "platform.h"
 
@@ -306,8 +307,19 @@ static void gx_put(const uint8_t *b, uint32_t n)
         } while (s_ring_wl + n - s_ring_r > RING_SIZE);
         PROF_END(rf, PROF_RINGFULL);
     }
-    for (uint32_t i = 0; i < n; i++)
-        s_ring[(s_ring_wl + i) % RING_SIZE] = b[i];
+    {
+        /* Two memcpys rather than a byte at a time: the guest pushes about
+         * 66 KiB a frame through here, and every GX SDK call that writes the
+         * write-gather pipe pays this per byte. RING_SIZE is a power of two,
+         * so the offset is a mask. */
+        uint32_t off = s_ring_wl & (RING_SIZE - 1);
+        uint32_t first = RING_SIZE - off;
+        if (first > n)
+            first = n;
+        memcpy(s_ring + off, b, first);
+        if (n > first)
+            memcpy(s_ring, b + first, n - first);
+    }
     s_ring_wl += n;
     if (s_ring_wl - s_ring_w >= PUBLISH_CHUNK)
         gx_publish();
@@ -331,6 +343,9 @@ void gx_sync(void)
 static uint32_t s_cp_base, s_cp_end;    /* GP (read side) FIFO, from CP registers */
 static uint16_t s_cp_regs[0x40];
 
+/* finish interrupts already raised early by sniff_draw_done below */
+static volatile int s_early_pending;
+
 /* BP writes with side effects, called by the command processor (gx.c) */
 void hw_bp_event(uint32_t reg, uint32_t val)
 {
@@ -338,6 +353,13 @@ void hw_bp_event(uint32_t reg, uint32_t val)
     case 0x45:                      /* PE_DONE: draw done -> finish interrupt */
         if (val & 2) {
             s_stat_draw_done++;
+            /* Already signalled on the guest side by the sniffer in fifo_put:
+             * signalling again would deliver the finish interrupt twice for
+             * one GXDrawDone, and the guest counts them. */
+            if (s_early_pending > 0) {
+                s_early_pending--;
+                break;
+            }
             pe_set(0x8);
             rt_raise();
         }
@@ -362,9 +384,71 @@ static int gp_linked(void)
     return s_cp_base == 0 || ((s_cp_base ^ s_fifo_base) & 0x1FFFFFE0u) == 0;
 }
 
+/* GXDrawDone serialises the whole pipeline: the game emits a PE_DONE write,
+ * then sleeps until the finish interrupt. That interrupt is raised by the
+ * command processor, which runs on the GX thread, so it cannot arrive until
+ * the GX thread has chewed through the entire frame -- about 97 ms against the
+ * guest's own 51 ms. The two never overlap, and the guest sleeping shows up
+ * as "no runnable thread" (two thirds of the wall clock) rather than as a GX
+ * wait.
+ *
+ * With gx_early_done the finish interrupt is raised where the guest emits the
+ * command instead, so the guest starts the next frame while the GX thread is
+ * still drawing this one. That is exactly what real hardware does NOT
+ * guarantee: GXDrawDone is the game's signal that the GP has stopped reading,
+ * and the GX thread here reads display lists and indexed vertex arrays
+ * straight out of guest RAM. If the game reuses either within a frame, this
+ * tears or corrupts.
+ *
+ * It is on by default because it is worth about 1.3x and the picture does
+ * survive: the world map, its HUD and the menus render identically to the
+ * serialised build. That is evidence, not proof -- the test harness cannot
+ * get past the map, so this has never been seen inside a level -- so
+ * no_early_done turns it off if anything ever tears. */
+static uint64_t s_sniff;
+
+static void sniff_draw_done(const uint8_t *b, uint32_t n)
+{
+    static int on = -1;
+    if (on < 0)
+        on = !rt_debug_flag("no_early_done");
+    if (!on)
+        return;
+    for (uint32_t i = 0; i < n; i++) {
+        s_sniff = (s_sniff << 8) | b[i];
+        /* BP write: opcode 0x61, then register and a 24-bit value */
+        if (((s_sniff >> 32) & 0xFF) == 0x61 && ((s_sniff >> 24) & 0xFF) == 0x45 && (s_sniff & 2)) {
+            s_early_pending++;
+            pe_set(0x8);
+            rt_raise();
+        }
+    }
+}
+
 static void fifo_put(const uint8_t *b, uint32_t n)
 {
     uint32_t base = s_fifo_base & 0x1BFFFFFFu, end = s_fifo_end & 0x1BFFFFFFu;
+    /* Fast path for the overwhelmingly common case: the burst is a few bytes
+     * from one write-gather-pipe store, it lands inside the FIFO well short of
+     * the end, and it does not straddle a 64 KiB guest page (so the host bytes
+     * are contiguous). The byte loop below is correct for every case but pays
+     * a bounds test, a wrap test and a page lookup per byte, and this is the
+     * hottest path the guest has -- the GX SDK calls that feed it are about
+     * half of all guest time. */
+    {
+        uint32_t w = s_fifo_wptr & 0x1BFFFFFFu;
+        if (base && end > base && w >= base && n && w + n < end &&
+            (w >> 16) == ((w + n - 1) >> 16)) {
+            memcpy(host_ptr(w), b, n);
+            s_fifo_wptr += n;
+            s_stat_gx_bytes += n;
+            if (gp_linked()) {
+                sniff_draw_done(b, n);
+                gx_put(b, n);
+            }
+            return;
+        }
+    }
     for (uint32_t i = 0; i < n && base && end > base; i++) {
         uint32_t w = s_fifo_wptr & 0x1BFFFFFFu;    /* bit 26 is the wrap flag */
         if (w < base || w > end) {
@@ -377,8 +461,10 @@ static void fifo_put(const uint8_t *b, uint32_t n)
             s_fifo_wptr = s_fifo_base | 0x04000000u;     /* wrap flag */
     }
     s_stat_gx_bytes += n;
-    if (gp_linked())
+    if (gp_linked()) {
+        sniff_draw_done(b, n);
         gx_put(b, n);
+    }
 }
 
 void gx_fifo_write8(uint8_t v) { fifo_put(&v, 1); }

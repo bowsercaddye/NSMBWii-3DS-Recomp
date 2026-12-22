@@ -300,6 +300,17 @@ void dsp_update(void)
          * a cap of three, not six. aud_per_frame overrides it for measuring;
          * lower is faster and more slurred, and 2 bought about another 20%. */
         uint32_t cap = (uint32_t)(16683 / period);
+        /* That derived cap keeps the console's audio-to-video ratio, which
+         * is right when anyone can hear the result. In this build the output
+         * is muted, so the only reason to run the sound library at all is
+         * that the game waits on it -- a loading screen will not advance
+         * until a sound reports finished. One frame's worth per video frame
+         * is enough for that, and at the derived cap the sound library was
+         * still the largest single cost in the guest profile: 15.6% of
+         * samples against 2.0% at one. Fidelity nobody can hear is not
+         * worth five times the work. */
+        if (dsp_audio_off())
+            cap = 1;
         static int over = -1;
         if (over < 0)
             over = rt_debug_num("aud_per_frame", 0);

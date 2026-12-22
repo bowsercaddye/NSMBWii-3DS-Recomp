@@ -462,13 +462,32 @@ static const uint8_t *load_vertex(const VtxPlan *pl, const uint8_t *p, RawVertex
     if (pl->pos.type)
         pl->pos.rd(attr_ptr(pl, pl->pos.type, &p, 0, pl->pos.size), pl->pos.scale, pl->pos.n, v->pos);
     if (pl->nrm.type) {
+        /* src_nrm says whether anything downstream reads the normal: a lit
+         * channel, or a texgen sourcing rows 1, 3 or 4. The narrow path above
+         * already honours it when the attribute is absent, but when it is
+         * present the decode used to run anyway. In this scene 94% of vertices
+         * carry a normal and 5% of the primitives are lit, so nearly all of
+         * that work fed nothing.
+         *
+         * The stream pointer must still advance past the attribute either way,
+         * and for an indexed normal that is only the index -- attr_ptr does
+         * exactly that, and the array read and float conversion are what we
+         * skip. v->nrm is left stale, which is what the absent-attribute path
+         * above already does. */
+        int want = !s_xp.narrow || s_xp.src_nrm;
         if (pl->nrm_idx3) {
-            for (int k = 0; k < 3; k++)
-                pl->nrm.rd(attr_ptr(pl, pl->nrm.type, &p, 1, pl->nrm.size), pl->nrm.scale, 3, v->nrm[k]);
+            for (int k = 0; k < 3; k++) {
+                const uint8_t *a = attr_ptr(pl, pl->nrm.type, &p, 1, pl->nrm.size);
+                if (want)
+                    pl->nrm.rd(a, pl->nrm.scale, 3, v->nrm[k]);
+            }
         } else {
-            pl->nrm.rd(attr_ptr(pl, pl->nrm.type, &p, 1, pl->nrm.size), pl->nrm.scale, pl->nrm.n, v->nrm[0]);
-            if (pl->nrm.n == 3)
-                memset(v->nrm[1], 0, sizeof v->nrm[1] * 2);
+            const uint8_t *a = attr_ptr(pl, pl->nrm.type, &p, 1, pl->nrm.size);
+            if (want) {
+                pl->nrm.rd(a, pl->nrm.scale, pl->nrm.n, v->nrm[0]);
+                if (pl->nrm.n == 3)
+                    memset(v->nrm[1], 0, sizeof v->nrm[1] * 2);
+            }
         }
     } else if (!s_xp.narrow || s_xp.src_nrm) {
         memset(v->nrm, 0, sizeof v->nrm);

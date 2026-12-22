@@ -220,19 +220,59 @@ uint32_t rt_dec_read(void)
 /* poor man's sampling profiler (trace builds): the timer thread counts the
  * guest function entered last, and the counts are logged every ~10 s */
 #define SAMPLE_SLOTS 4096
-static struct { uint32_t addr, hits; } s_samples[SAMPLE_SLOTS];
-static uint32_t s_nsamples;
+struct sample_slot { uint32_t addr, hits; };
+static struct sample_slot s_samples[SAMPLE_SLOTS], s_inc[SAMPLE_SLOTS];
+static uint32_t s_nsamples, s_idle_samples;
 static volatile int s_sample_report;
+
+static void bump(struct sample_slot *tab, uint32_t a)
+{
+    uint32_t h = (a * 2654435761u) >> 20;
+    for (int i = 0; i < SAMPLE_SLOTS; i++, h = (h + 1) & (SAMPLE_SLOTS - 1)) {
+        if (tab[h].addr == a || !tab[h].addr) {
+            tab[h].addr = a;
+            tab[h].hits++;
+            return;
+        }
+    }
+}
+
+/* how far back the inclusive histogram looks; the ring records entries only,
+ * so this stands in for a call stack */
+#define SAMPLE_DEPTH 12
 
 static void take_sample(void)
 {
-    uint32_t a = g_trace_ring[(g_trace_pos - 1) & 1023];
-    uint32_t h = (a * 2654435761u) >> 20;
-    for (int i = 0; i < SAMPLE_SLOTS; i++, h = (h + 1) & (SAMPLE_SLOTS - 1)) {
-        if (s_samples[h].addr == a || !s_samples[h].addr) {
-            s_samples[h].addr = a;
-            s_samples[h].hits++;
-            break;
+    /* A sample taken while the guest OS has no runnable thread measures the
+     * scheduler's idle spin, not the game. Over half the wall clock is that
+     * spin -- the main thread is asleep in GXDrawDone waiting for the GX
+     * thread to drain the frame -- and counting it buries every real hotspot
+     * under SelectThread. Charge only the time the game is actually running. */
+    if (!ld32(0x800000E4)) {
+        s_idle_samples++;
+        return;
+    }
+    uint32_t pos = g_trace_pos;
+    /* Two histograms over the same samples. The exact one credits the newest
+     * entry, which is badly biased: a leaf that has already returned stays
+     * newest for the whole rest of its caller's body, so straight-line time
+     * in the caller lands on the callee. The inclusive one credits the newest
+     * SAMPLE_DEPTH distinct entries, so a caller keeps credit for its own body
+     * and the answer names a subsystem instead of whichever helper happened to
+     * return last. Neither is a true stack profile -- read them together. */
+    bump(s_samples, g_trace_ring[(pos - 1) & 1023]);
+    {
+        uint32_t seen[SAMPLE_DEPTH];
+        int n = 0;
+        for (uint32_t k = 1; k <= SAMPLE_DEPTH; k++) {
+            uint32_t e = g_trace_ring[(pos - k) & 1023];
+            int dup = 0;
+            for (int i = 0; i < n; i++)
+                if (seen[i] == e) { dup = 1; break; }
+            if (dup)
+                continue;
+            seen[n++] = e;
+            bump(s_inc, e);
         }
     }
     if (++s_nsamples == 10000)
@@ -242,21 +282,30 @@ static void take_sample(void)
 static void sample_report(void)
 {
     s_sample_report = 0;
-    rt_log("[samples] last guest function entered, %lu samples:", (unsigned long)s_nsamples);
-    for (int k = 0; k < 30; k++) {
-        int best = -1;
-        for (int i = 0; i < SAMPLE_SLOTS; i++)
-            if (s_samples[i].hits && (best < 0 || s_samples[i].hits > s_samples[best].hits))
-                best = i;
-        if (best < 0)
-            break;
-        uint32_t off;
-        rt_log("  %5.1f%%  %08lX %s", 100.0 * s_samples[best].hits / s_nsamples, (unsigned long)s_samples[best].addr,
-               symbol_name(s_samples[best].addr, &off));
-        s_samples[best].hits = 0;
+    rt_log("[samples] %lu running samples, %lu idle (%.0f%% of the wall clock had no runnable guest thread)",
+           (unsigned long)s_nsamples, (unsigned long)s_idle_samples,
+           100.0 * s_idle_samples / (s_idle_samples + s_nsamples ? s_idle_samples + s_nsamples : 1));
+    for (int pass = 0; pass < 2; pass++) {
+        struct sample_slot *tab = pass ? s_inc : s_samples;
+        rt_log("[samples] %s, excluding idle:",
+               pass ? "inclusive: anywhere in the newest 12 entries" : "exact: last guest function entered");
+        for (int k = 0; k < 24; k++) {
+            int best = -1;
+            for (int i = 0; i < SAMPLE_SLOTS; i++)
+                if (tab[i].hits && (best < 0 || tab[i].hits > tab[best].hits))
+                    best = i;
+            if (best < 0)
+                break;
+            uint32_t off;
+            rt_log("  %5.1f%%  %08lX %s", 100.0 * tab[best].hits / s_nsamples, (unsigned long)tab[best].addr,
+                   symbol_name(tab[best].addr, &off));
+            tab[best].hits = 0;
+        }
     }
     memset(s_samples, 0, sizeof s_samples);
+    memset(s_inc, 0, sizeof s_inc);
     s_nsamples = 0;
+    s_idle_samples = 0;
 }
 #endif
 
