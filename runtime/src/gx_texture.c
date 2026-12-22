@@ -167,11 +167,47 @@ static uint32_t hash(const uint8_t *p, uint32_t n)
 #endif
 
 static uint32_t s_generation = 1;
+/* lookups, content hashes, bytes hashed, invalidations: read and cleared by
+ * the [sub] report in gfx_c3d.c */
+uint32_t g_tex_stats[4];
 
 typedef struct {
     GXTexture tex;
     uint32_t ident, content, verified_gen, bytes;
+    uint32_t sample;            /* sample_hash() of the contents content describes */
 } Entry;
+
+/* Re-verifying a cached texture used to mean hashing all of it, once a frame
+ * for every texture drawn: 77 hashes over 1,002 KiB a frame on the world
+ * map, and 11.7 ms of core 2's frame -- the largest single piece of a draw.
+ * All of it was there to notice the guest rewriting texture memory in place,
+ * which NSMBW does not do for its models (it animates by switching between
+ * textures, not by editing them); the case that does rewrite in place is
+ * video, and a video frame changes every byte.
+ *
+ * So the check each frame is a sample: sixteen 64-byte slices spread across
+ * the texture, plus its palette, which any full rewrite cannot miss. The
+ * full hash still runs, once in FULL_EVERY frames for each texture --
+ * staggered by identity so they do not all fall on one frame -- so an edit
+ * that touches only a few bytes is still caught, within that many frames
+ * rather than one. A texture small enough that the sample would not save
+ * anything is hashed whole every time, as before. "tex_full_verify" restores
+ * the full hash on every check. */
+#define FULL_EVERY 16
+#define SAMPLE_MIN 2048u
+static int s_full_verify = -1;
+
+static uint32_t hash(const uint8_t *p, uint32_t n);
+
+static uint32_t sample_hash(const uint8_t *p, uint32_t n)
+{
+    if (n <= SAMPLE_MIN)
+        return hash(p, n);
+    uint32_t step = (n - 64) / 15, h = n;
+    for (uint32_t i = 0; i < 16; i++)
+        h = h * 0x01000193u ^ hash(p + i * step, 64);
+    return h;
+}
 static Entry s_entries[SETS][WAYS];
 static size_t s_bytes;
 
@@ -228,16 +264,33 @@ const GXTexture *gx_get_texture(int unit)
             e = &set[i];
             break;
         }
+    g_tex_stats[0]++;
     if (e && e->verified_gen == s_generation) {
         e->tex.last_use = s_frame;
         return &e->tex;
     }
     uint32_t size = data_size(fmt, w, h);
     const uint8_t *src = guest_ptr(addr | 0x80000000u);
-    uint32_t content = hash(src, size);
-    if (paletted)
-        content ^= hash(g_gx.tmem_tlut + ((tlut & 0x3FF) << 9), fmt == 8 ? 32 : 512) * 31;
+    uint32_t pal = paletted ? hash(g_gx.tmem_tlut + ((tlut & 0x3FF) << 9), fmt == 8 ? 32 : 512) * 31 : 0;
+    if (s_full_verify < 0)
+        s_full_verify = rt_debug_flag("tex_full_verify");
+    uint32_t sample = sample_hash(src, size) ^ pal;
+    if (e && !s_full_verify && size > SAMPLE_MIN &&
+        ((s_frame + (ident >> 7)) % FULL_EVERY) != 0) {
+        /* Not this texture's turn for a full hash. A matching sample is
+         * taken as unchanged; a different one means it has changed, and
+         * falls through to the full hash and a fresh decode. */
+        if (e->sample == sample) {
+            e->verified_gen = s_generation;
+            e->tex.last_use = s_frame;
+            return &e->tex;
+        }
+    }
+    g_tex_stats[1]++;
+    g_tex_stats[2] += size;
+    uint32_t content = hash(src, size) ^ pal;
     if (e && e->content == content) {
+        e->sample = sample;
         e->verified_gen = s_generation;
         e->tex.last_use = s_frame;
         return &e->tex;
@@ -293,6 +346,7 @@ const GXTexture *gx_get_texture(int unit)
     e->tex.last_use = s_frame;
     e->ident = ident;
     e->content = content;
+    e->sample = sample;
     e->verified_gen = s_generation;
     s_bytes += e->bytes;
     s_shift = shift;
@@ -303,7 +357,7 @@ const GXTexture *gx_get_texture(int unit)
     return &e->tex;
 }
 
-void gx_texture_invalidate(void) { s_generation++; }
+void gx_texture_invalidate(void) { s_generation++; g_tex_stats[3]++; }
 
 void gx_texture_frame(void)
 {

@@ -62,6 +62,16 @@ static void gfx_prim_counted(void) { s_prims_cur++; }
  * counters are meant to avoid; the last is a genuine state change. */
 static uint32_t s_sig_path[3];
 static void batch_flush(void);
+/* "sub_prof": time the pieces of a GPU draw directly. Per-batch sections run
+ * for hundreds of microseconds and there are a couple of hundred a frame, so
+ * an SVC either side is affordable here, unlike the write-gather pipe where
+ * the timer outweighed the code. Off by default; it still costs a few ms a
+ * frame when on, so read its split, not its total. */
+static int s_subprof = -1;
+static uint64_t s_sub_us[7];
+static uint32_t s_sub_n[7];
+#define SUB_T0(v) uint64_t v = s_subprof > 0 ? plat_time_us() : 0
+#define SUB_ADD(k, v) do { if (s_subprof > 0) { s_sub_us[k] += plat_time_us() - (v); s_sub_n[k]++; } } while (0)
 
 /* GPU transform: vertex layout and uniform locations (vshader_tl.v.pica) */
 typedef struct {
@@ -1572,6 +1582,7 @@ static void batch_flush(void)
 {
     if (!s_batch.open)
         return;
+    SUB_T0(tf);
     g_gfx_stage = 5;
     s_batch.open = 0;
     use_program(s_batch.tl);
@@ -1583,6 +1594,7 @@ static void batch_flush(void)
         BufInfo_Add(bi, s_batch.vbase, sizeof(CVert), 5, 0x43210);
     C3D_DrawElements(GPU_TRIANGLES, (int)s_batch.nidx, C3D_UNSIGNED_SHORT, s_batch.ibase);
     s_tl_count[6]++;
+    SUB_ADD(0, tf);
 }
 
 static void batch_open(int tl, uint8_t *vbase, uint32_t nverts, uint32_t slots, u16 *ibase, uint32_t nidx)
@@ -1963,7 +1975,11 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
         }
     }
     if (batch_matches(1)) {
-        if (tl_append(v, nverts, idx, nidx)) {
+        SUB_T0(tapp);
+        int appended = tl_append(v, nverts, idx, nidx);
+        if (appended)
+            SUB_ADD(6, tapp);
+        if (appended) {
             s_tl_count[0]++;
             gfx_prim_counted();
             return 1;
@@ -1974,10 +1990,15 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
     }
     batch_flush();
 
+    if (s_subprof < 0)
+        s_subprof = rt_debug_flag("sub_prof");
+    SUB_T0(tnew);
     Batch *b = &s_batch;
     uint32_t nchan = g_gx.xf_regs[XF_NUM_COLORS] & 3, ngen = g_gx.xf_regs[XF_NUM_TEXGENS] & 15;
     int dual = g_gx.xf_regs[XF_DUALTEX] & 1;
+    SUB_T0(ttex);
     setup_textures(&b->ds, b->scale);
+    SUB_ADD(1, ttex);
     int chan = b->ds.chan;
     uint32_t ccr = g_gx.xf_regs[XF_COLOR0_CNTRL + chan], cca = g_gx.xf_regs[XF_ALPHA0_CNTRL + chan];
     b->lit = (uint32_t)chan < nchan && ((ccr | cca) & 2);
@@ -2041,6 +2062,7 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
     s_ipos += nidx;
 
     /* uniforms */
+    SUB_T0(tuni);
     tl_projection();
     for (int u = 0; u < 3; u++) {
         int proj = 0, dl = 0, nrm = 0;
@@ -2071,17 +2093,23 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
     b->va = cca & 1;
     for (int k = 0; k < 4; k++)
         b->mcol[k] = to_u8(mat[k]);
+    SUB_ADD(2, tuni);
 
+    SUB_T0(tvw);
     tl_write_verts(out, v, nverts);
     rows_of(v, nverts, b->rows);
     rows_upload(b->rows);
     batch_indices(ind, idx, nidx, 0);
+    SUB_ADD(3, tvw);
+    SUB_T0(tprog);
     apply_program(cached_program(&b->ds));
     apply_fragment_ops();
     set_scissor();
     batch_open(1, (uint8_t *)out, nverts, slots, ind, nidx);
+    SUB_ADD(4, tprog);
     s_tl_count[0]++;
     gfx_prim_counted();
+    SUB_ADD(5, tnew);
     return 1;
 }
 
@@ -2682,6 +2710,24 @@ frame_done:
                (unsigned long)(s_sig_path[0] / nf), (unsigned long)(s_sig_path[1] / nf),
                (unsigned long)(gfx_cpu_tl() ? s_nsig_regs : s_nsig),
                (unsigned long)(s_sig_path[2] / nf));
+        if (s_subprof > 0) {
+            static const char *nm[7] = {"draw call", "textures", "uniforms", "vertex write",
+                                        "program+frag+scissor", "new batch total", "append"};
+            char line[512];
+            int o = snprintf(line, sizeof line, "[sub] per frame:");
+            for (int k = 0; k < 7; k++)
+                o += snprintf(line + o, sizeof line - o, " %s %.1f ms/%lu", nm[k],
+                              s_sub_us[k] / 1000.0 / nf, (unsigned long)(s_sub_n[k] / nf));
+            rt_log("%s", line);
+            extern uint32_t g_tex_stats[4];
+            rt_log("[sub] textures per frame: %lu lookups, %lu content hashes over %lu KiB, "
+                   "%lu mid-frame invalidations",
+                   (unsigned long)(g_tex_stats[0] / nf), (unsigned long)(g_tex_stats[1] / nf),
+                   (unsigned long)(g_tex_stats[2] / nf >> 10), (unsigned long)(g_tex_stats[3] / nf));
+            memset(g_tex_stats, 0, sizeof g_tex_stats);
+            memset(s_sub_us, 0, sizeof s_sub_us);
+            memset(s_sub_n, 0, sizeof s_sub_n);
+        }
         memset(s_sig_path, 0, sizeof s_sig_path);
         memset(g_gx_tl_stats, 0, sizeof g_gx_tl_stats);
         memset(s_tl_verts, 0, sizeof s_tl_verts);
