@@ -206,7 +206,7 @@ static void free_retired(int all)
 }
 static uint32_t s_gtex_bytes;
 extern u32 __ctru_heap_size;
-#define GPU_TEX_BUDGET ((g_old3ds ? 6u : 20u) << 20)   /* of 13 and 40 MiB of linear memory */
+#define GPU_TEX_BUDGET (g_old3ds ? 4u << 20 : 20u << 20)   /* of 10 and 40 MiB of linear memory */
 
 static int pow2(int v)
 {
@@ -227,7 +227,7 @@ static void gtex_free(GpuTex *g)
         r->rt = g->rt;
         r->frame = s_frame;
     }
-    s_gtex_bytes -= g->tex.width * g->tex.height * 4;
+    s_gtex_bytes -= g->tex.size;
     memset(g, 0, sizeof *g);
 }
 
@@ -277,7 +277,35 @@ static int tex_shrink(void)
     return v;
 }
 
-/* linear RGBA (R first in memory) -> tiled GPU_RGBA8 (A,B,G,R bytes).
+/* Old 3DS: 16 bits per texel, in the format that keeps the most of this
+ * texture; small ones (glyphs, light ramps) stay at 32. */
+static GPU_TEXCOLOR pick_format(const uint32_t *src, int n, int texels)
+{
+    if (!g_old3ds || texels <= 64 * 64)
+        return GPU_RGBA8;
+    int binary = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t a = src[i] >> 24;
+        if (a > 8 && a < 247)
+            return GPU_RGBA4;
+        binary |= a <= 8;
+    }
+    return binary ? GPU_RGBA5551 : GPU_RGB565;
+}
+
+/* RGBA -> 16 bits, rounded to the nearest level */
+static uint16_t texel16(uint32_t r, uint32_t g, uint32_t b, uint32_t a, GPU_TEXCOLOR f)
+{
+#define Q(v, max) (((v) * (max) + 127) / 255)
+    if (f == GPU_RGB565)
+        return (uint16_t)(Q(r, 31) << 11 | Q(g, 63) << 5 | Q(b, 31));
+    if (f == GPU_RGBA5551)
+        return (uint16_t)(Q(r, 31) << 11 | Q(g, 31) << 6 | Q(b, 31) << 1 | a >> 7);
+    return (uint16_t)(Q(r, 15) << 12 | Q(g, 15) << 8 | Q(b, 15) << 4 | Q(a, 15));
+#undef Q
+}
+
+/* linear RGBA (R first in memory) -> tiled GPU_RGBA8 (A,B,G,R bytes) or 16 bits.
  * fx/fy source texels collapse into one destination texel, box filtered. The
  * source is read with the same edge clamp as before, which is what pads a
  * non-power-of-two texture out to its allocated size. */
@@ -302,9 +330,11 @@ static void upload_rgba(C3D_Tex *tex, const uint32_t *src, int w, int h, int fx,
                 }
             }
             uint32_t n = (uint32_t)(fx * fy);
-            uint32_t c = (r / n) | (g / n) << 8 | (b / n) << 16 | (a / n) << 24;
             uint32_t idx = ((uint32_t)(y >> 3) * (W >> 3) + (x >> 3)) * 64 + morton8(x & 7, y & 7);
-            dst[idx] = __builtin_bswap32(c);
+            if (tex->fmt == GPU_RGBA8)
+                dst[idx] = __builtin_bswap32((r / n) | (g / n) << 8 | (b / n) << 16 | (a / n) << 24);
+            else
+                ((uint16_t *)tex->data)[idx] = texel16(r / n, g / n, b / n, a / n, tex->fmt);
         }
     }
     GSPGPU_FlushDataCache(tex->data, tex->size);
@@ -342,8 +372,9 @@ static GpuTex *gpu_texture(int unit)
     int aw = fw / sk, ah = fh / sk;
     if (aw < 8) aw = 8;
     if (ah < 8) ah = 8;
-    if (!C3D_TexInit(&g->tex, (u16)aw, (u16)ah, GPU_RGBA8)) {
-        s_tex_short += (uint32_t)(aw * ah * 4);   /* make_room() before the next frame */
+    GPU_TEXCOLOR fmt = pick_format(t->rgba, t->width * t->height, aw * ah);
+    if (!C3D_TexInit(&g->tex, (u16)aw, (u16)ah, fmt)) {
+        s_tex_short += (uint32_t)(aw * ah * (fmt == GPU_RGBA8 ? 4 : 2));   /* make_room() before the next frame */
         static int warned;
         if (!warned++)
             rt_log("gfx: texture allocation failed (%dx%d, linear free %lu KiB)", t->width, t->height,
@@ -362,7 +393,7 @@ static GpuTex *gpu_texture(int unit)
     g->fy = (uint8_t)(fh / ah);
     g->last_use = s_frame;
     ghash_insert(g);
-    s_gtex_bytes += g->tex.width * g->tex.height * 4;
+    s_gtex_bytes += g->tex.size;
     upload_rgba(&g->tex, t->rgba, t->width, t->height, fw / aw, fh / ah);
     gx_texture_drop(t);
     evict_to_budget();
@@ -395,7 +426,7 @@ static void make_room(void)
                 old = &s_gtex[i];
         if (!old)
             break;
-        uint32_t n = old->tex.width * old->tex.height * 4;
+        uint32_t n = old->tex.size;
         got += n;
         s_gtex_bytes -= n;
         ghash_remove(old);
@@ -2350,7 +2381,7 @@ static void copy_to_texture(int x0, int y0, int w, int h, int half, uint32_t cop
         g->h = (uint16_t)th;
         g->fx = g->fy = 1;
         ghash_insert(g);
-        s_gtex_bytes += g->tex.width * g->tex.height * 4;
+        s_gtex_bytes += g->tex.size;
     }
     g->last_use = s_frame;
     CVert *q = alloc_verts(6);

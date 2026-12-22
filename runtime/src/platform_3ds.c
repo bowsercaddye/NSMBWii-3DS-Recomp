@@ -15,7 +15,7 @@
 /* Recompiled code nests host calls as deep as the guest call stack. */
 u32 __stacksize__ = 256 * 1024;
 
-/* The one title runs on both consoles: its header asks for 96 MiB on an Old 3DS
+/* The one title runs on both consoles: its header asks for 80 MiB on an Old 3DS
  * (SystemMode) and 178 MiB on a New one (SystemModeExt), and what the system
  * really gave decides the sizes here and all over the runtime (g_old3ds).
  *
@@ -30,8 +30,8 @@ void __real___system_allocateHeaps(void);
 void __wrap___system_allocateHeaps(void)
 {
     g_old3ds = OS_KernelConfig->app_memtype < 6;   /* 6, 7: 124 and 178 MiB, New 3DS only */
-    __ctru_heap_size = (g_old3ds ? 8 : 14) * 1024 * 1024;
-    __ctru_linear_heap_size = (g_old3ds ? 13 : 40) * 1024 * 1024;
+    __ctru_heap_size = (g_old3ds ? 11 : 28) * 512 * 1024;
+    __ctru_linear_heap_size = (g_old3ds ? 20 : 80) * 512 * 1024;
     __real___system_allocateHeaps();
 }
 

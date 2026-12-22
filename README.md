@@ -102,10 +102,10 @@ The Wii Remote is held sideways, as the game expects.
 <summary><b>Does it work on an Old 3DS or 2DS?</b></summary>
 
 Experimentally, yes, with the same `.cia`: it sees at start which console it is on. An
-Old 3DS gives an application at most 96 MB, so there the game only takes the Wii memory
+Old 3DS can give an application 80 MB (with more, the HOME Menu crashes), so there the game only takes the Wii memory
 it really uses (about 36 MB instead of 88) and gives some things up:
 
-- no sound, and large textures at half size;
+- no sound, and large textures at half size and in 16-bit color;
 - it is **very slow**: 2–5 fps in the Azahar emulator. It has not been confirmed on a
   real console yet.
 </details>
@@ -128,7 +128,7 @@ empty file named `aspect_4_3` in the data folder (`SD:/3ds/nsmbw/` on the consol
 <details>
 <summary><b>Why not a <code>.3dsx</code> for the Homebrew Launcher?</b></summary>
 
-A `.3dsx` only gets 64 MB. The `.cia`/`.cxi` ask for 96 MB on an Old 3DS and for the
+A `.3dsx` only gets 64 MB. The `.cia`/`.cxi` ask for 80 MB on an Old 3DS and for the
 extended memory mode (178 MB) on a New one.
 </details>
 

@@ -160,6 +160,13 @@ void gram_log(void)
 {
     rt_log("[ram] guest RAM: %lu KiB in use, %lu KiB idle, peak %lu KiB, %lu failures", (unsigned long)s_live * 4,
            (unsigned long)s_idle * 4, (unsigned long)s_peak * 4, (unsigned long)s_failed);
+#ifdef __3DS__
+    uint32_t runs = 0;                 /* each costs the kernel a memory block record */
+    for (uint32_t p = 1; p < NPG; p++)
+        runs += s_state[p] != NONE && s_state[p - 1] == NONE;
+    rt_log("[ram] %lu KiB of the title's memory still free, guest RAM in %lu pieces",
+           (unsigned long)(osGetMemRegionFree(MEMREGION_APPLICATION) >> 10), (unsigned long)runs);
+#endif
 }
 
 #ifndef __3DS__

@@ -1,6 +1,8 @@
 # makerom settings for the .cxi/.cia build, one title for both consoles: an Old
-# 3DS reads SystemMode (96 MiB, the most it gives a game), a New one SystemModeExt
-# (178 MiB). The program adapts to what it got (runtime/src/platform_3ds.c).
+# 3DS reads SystemMode, a New one SystemModeExt (178 MiB). SystemMode has to be
+# 80MB: 96MB leaves the system 12 MiB, the HOME Menu wants 13 and crashes, taking
+# the console with it (no emulator shows that: they do not run the HOME Menu).
+# The program adapts to what it got (runtime/src/platform_3ds.c).
 
 BasicInfo:
   Title                   : NSMBW3DS
@@ -32,7 +34,7 @@ AccessControlInfo:
     - DirectSdmcWrite
   IoAccessControl:
   MemoryType                    : Application
-  SystemMode                    : 96MB
+  SystemMode                    : 80MB
   SystemModeExt                 : 178MB
   CpuSpeed                      : 804MHz
   EnableL2Cache                 : true

@@ -916,7 +916,7 @@ static void transform(const RawVertex *in, GXVertex *out)
 
 static GXVertex *s_verts, *s_tris;
 static RawVertex *s_raw;
-static uint32_t s_cap, s_tri_cap;
+static uint32_t s_cap, s_verts_cap, s_tri_cap;
 static uint32_t *s_idx;
 static uint32_t s_idx_cap;
 
@@ -1023,6 +1023,27 @@ static int exp_drop(uint32_t count)
  * could remove about 33 ms of a 119 ms frame, short of the 69 ms that 20 fps
  * in this scene needs. See the decomposition in the session notes. */
 
+/* Room for n elements in a buffer whose old contents do not matter: freed
+ * before the new one is taken, an Old 3DS has no memory for both. */
+static void *scratch(void *buf, uint32_t *cap, uint32_t n, size_t size)
+{
+    if (n <= *cap)
+        return buf;
+    free(buf);
+    *cap = n + 256;
+    if (!(buf = malloc(*cap * size))) {
+        *cap = n;
+        buf = malloc(n * size);
+    }
+    static int warned;
+    if (!buf) {
+        *cap = 0;
+        if (!warned++)
+            rt_log("gx: out of memory for %lu vertices, primitive dropped", (unsigned long)n);
+    }
+    return buf;
+}
+
 void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
 {
     int vat = op & 7, prim = (op >> 3) & 7;    /* 0 quads,2 tris,3 strip,4 fan,5 lines,6 strip,7 points */
@@ -1035,15 +1056,16 @@ void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
     case 3: case 4: ntri = count >= 3 ? count - 2 : 0; break;
     default: return;                               /* lines and points: not drawn yet */
     }
+    if (!ntri)
+        return;
 #ifdef __3DS__
     if (exp_drop(count))
         return;
 #endif
-    if (count > s_cap) {
-        s_cap = count + 256;
-        s_verts = realloc(s_verts, s_cap * sizeof *s_verts);
-        s_raw = realloc(s_raw, s_cap * sizeof *s_raw);
-    }
+    s_raw = scratch(s_raw, &s_cap, count, sizeof *s_raw);
+    s_idx = scratch(s_idx, &s_idx_cap, ntri * 3, sizeof *s_idx);
+    if (!s_raw || !s_idx)
+        return;
 #ifdef __3DS__
     g_prof_tick++;
 #endif
@@ -1051,10 +1073,6 @@ void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
     const VtxPlan *pl = draw_setup(vat);
     for (uint32_t i = 0; i < count; i++)
         data = load_vertex(pl, data, &s_raw[i]);
-    if (ntri * 3 > s_idx_cap) {
-        s_idx_cap = ntri * 3 + 256;
-        s_idx = realloc(s_idx, s_idx_cap * sizeof *s_idx);
-    }
     uint32_t *o = s_idx;
     switch (prim) {
     case 0: case 1:
@@ -1094,6 +1112,9 @@ void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
             return;
     }
 #endif
+    s_verts = scratch(s_verts, &s_verts_cap, count, sizeof *s_verts);
+    if (!s_verts)
+        return;
     {
         PROF_SBEGIN(tl);
 #ifdef __3DS__

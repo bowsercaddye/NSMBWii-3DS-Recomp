@@ -30,7 +30,7 @@ APP_DESCRIPTION := New Super Mario Bros. Wii static recompilation
 APP_AUTHOR      := nsmbw3ds
 
 # One program for the Old and the New 3DS: it sees at start how much memory it got
-# (platform_3ds.c). It has to fit the 96 MiB of an Old one, so the recompiled code
+# (platform_3ds.c). It has to fit the 80 MiB of an Old one, so the recompiled code
 # (27 MB) is built for size, and guest RAM is backed on demand (guest_ram.c).
 RSF         := config/nsmbw3ds.rsf
 OPT         := -O2 -DRT_LAZY_RAM -DRT_SMALL_CODE
@@ -95,7 +95,7 @@ export _3DSXFLAGS += --smdh=$(CURDIR)/$(TARGET).smdh
 all: $(BUILD)
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
-# .cxi / .cia ask for 96 MiB on an Old 3DS and 178 MiB on a New one (the .rsf);
+# .cxi / .cia ask for 80 MiB on an Old 3DS and 178 MiB on a New one (the .rsf);
 # a .3dsx only gets 64 MiB, too little for the Wii RAM. makerom: tools/bin.
 MAKEROM ?= $(CURDIR)/tools/bin/makerom.exe
 
@@ -128,7 +128,7 @@ else
 #---------------------------------------------------------------------------------
 DEPENDS := $(OFILES:.o=.d)
 
-ppc_recomp_%.o: CFLAGS += -Os
+ppc_recomp_%.o: CFLAGS += -Os -fno-ivopts -fno-tree-sra
 
 $(OUTPUT).3dsx: $(OUTPUT).elf $(OUTPUT).smdh
 $(OFILES_SOURCES) : $(HFILES)

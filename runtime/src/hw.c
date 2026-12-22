@@ -175,7 +175,7 @@ static void full_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
  * done and token interrupts are raised by the GX thread when it gets there.
  * NSMBW_GX_THREAD=0 runs it synchronously instead. */
 #ifdef __3DS__
-#define RING_SIZE (1u << 20)        /* a few tens of KiB per frame */
+#define RING_SIZE (512u << 10)      /* a few tens of KiB per frame */
 #else
 #define RING_SIZE (8u << 20)
 #endif
