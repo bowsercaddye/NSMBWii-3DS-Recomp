@@ -80,6 +80,7 @@ static uint32_t wpad_buttons(uint32_t in)
  *
  * Tune with a file "skip_intro" in sdmc:/3ds/nsmbw/ holding a frame count, or
  * create "no_skip_intro" to boot normally. */
+extern int g_world_map;                  /* map_still.c */
 #define INTRO_PLUS_UNTIL 240u            /* movie only; never once a level is up */
 /* A course draws 12,000+ primitives a frame. The opening movie peaks at about
  * 4,200 and the world map sits near 2,500, so an earlier 4,000 threshold let
@@ -89,9 +90,17 @@ static uint32_t wpad_buttons(uint32_t in)
 #define INTRO_GAMEPLAY_PRIMS 9000u
 #define INTRO_GAMEPLAY_HOLD  15u
 
-static uint32_t intro_skip(uint32_t frame)
+static uint32_t intro_skip(uint32_t frame, uint32_t in)
 {
     static int n = -1, done;
+    /* The opening is over once the world map runs, and once somebody is
+     * playing. A on the map opens "View Map", so at a few frames a second the
+     * frame cap below meant minutes of it opening by itself. */
+    if (!done && (g_world_map || in)) {
+        done = 1;
+        rt_log("[intro] %s at poll %lu, auto-advance off", in ? "button pressed" : "world map reached",
+               (unsigned long)frame);
+    }
     if (n < 0)
         n = rt_debug_flag("no_skip_intro") ? 0 : rt_debug_num("skip_intro", 3000);
     /* Stop for good the moment a level is actually drawing. A frame count
@@ -198,7 +207,7 @@ void hle_KPADRead(PPCContext *c)
         return;
     }
     uint32_t in = plat_input();
-    uint32_t hold = wpad_buttons(in) | intro_skip(s_frame) | autoplay(s_frame);
+    uint32_t hold = wpad_buttons(in) | intro_skip(s_frame, in) | autoplay(s_frame);
     memset(guest_ptr(out), 0, KS_SIZE);
     st32(out + KS_HOLD, hold);
     st32(out + KS_TRIG, hold & ~s_prev_hold);

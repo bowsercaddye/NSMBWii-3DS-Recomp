@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "runtime.h"
+#include "guest_ram.h"
 #include "platform.h"
 
 /* OSContext layout */
@@ -45,7 +46,7 @@
 /* deep guest call chains; on the 3DS memory is tight (88 MiB of guest RAM in
  * ~110 MiB of heap) and measured depths stay well below this */
 #ifdef __3DS__
-#define HOST_STACK (512 * 1024)
+#define HOST_STACK (g_old3ds ? 160 * 1024 : 320 * 1024)
 #else
 #define HOST_STACK (2 * 1024 * 1024)
 #endif
@@ -971,7 +972,11 @@ void hle_DCZeroRange(PPCContext *c)
     if (!len)
         return;
     uint32_t blocks = (len + (addr & 31u) + 31u) >> 5;
+#ifdef RT_LAZY_RAM
+    gram_zero(addr & ~31u, blocks * 32u);
+#else
     memset(host_ptr(addr & ~31u), 0, (size_t)blocks * 32u);
+#endif
 }
 
 void hle_OSEnableInterrupts(PPCContext *c)
@@ -1023,4 +1028,15 @@ void rt_os_boot(uint32_t entry)
     c->msr = 0x00002032;      /* FP, IR, DR; interrupts off like at boot */
     ppc_call_indirect(c, entry);
     rt_fatal("__start returned");
+}
+
+/* SCGetAspectRatio: the console setting the game lays its picture out by.
+ * 0 is 4:3, where it adds bars above and below the same picture; 1 is 16:9,
+ * the whole screen. A file "aspect_4_3" in the data folder brings 4:3 back. */
+void hle_SCGetAspectRatio(PPCContext *c)
+{
+    static int wide = -1;
+    if (wide < 0)
+        wide = !rt_debug_flag("aspect_4_3");
+    c->r[3] = (uint32_t)wide;
 }

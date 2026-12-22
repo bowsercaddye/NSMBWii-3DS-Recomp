@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <malloc.h>
 #include "runtime.h"
+#include "guest_ram.h"
 #include "platform.h"
 #include "gx_state.h"
 #include "vshader_shbin.h"
@@ -37,7 +38,7 @@
  * buffer filled mid-frame and ensure_space() paid a full GPU sync (one
  * "mid-frame split" per frame in the [tl] line). 120,000 slots hold the whole
  * frame, for 6.7 MB of the ~29 MB of linear memory free at startup. */
-#define VBUF_VERTS 120000
+#define VBUF_VERTS (g_old3ds ? 48000u : 120000u)   /* Old 3DS: heavy frames split */
 
 typedef struct {
     float pos[4];
@@ -103,7 +104,7 @@ static uint32_t s_vpos;
  * overflowed and ensure_space() split the frame even once the vertex buffer was
  * large enough to hold it; both have to fit or the split stays. 300,000 is
  * 600 KB. */
-#define IBUF_INDICES 300000
+#define IBUF_INDICES (g_old3ds ? 120000u : 300000u)
 static u16 *s_ibuf;
 static uint32_t s_ipos;
 static int s_in_frame;
@@ -128,6 +129,8 @@ typedef struct {
 
 #define GPU_TEX_SLOTS 384
 static GpuTex s_gtex[GPU_TEX_SLOTS];
+static uint32_t s_tex_short;             /* bytes that did not fit since the last frame */
+static uint32_t s_drawn_frame;           /* s_frame of the last picture drawn */
 
 /* lookups by (key, kind, size) through hash chains: a linear scan of all
  * slots for every texture of every draw cost tens of ms per frame */
@@ -203,7 +206,7 @@ static void free_retired(int all)
 }
 static uint32_t s_gtex_bytes;
 extern u32 __ctru_heap_size;
-#define GPU_TEX_BUDGET (14u << 20)   /* linear memory: ~29 MiB free, 4.8 MiB vertex buffer */
+#define GPU_TEX_BUDGET ((g_old3ds ? 6u : 20u) << 20)   /* of 13 and 40 MiB of linear memory */
 
 static int pow2(int v)
 {
@@ -319,7 +322,7 @@ static GpuTex *gpu_texture(int unit)
         g->last_use = s_frame;
         return g;
     }
-    const GXTexture *t = gx_get_texture(unit);
+    const GXTexture *t = gx_get_texture_key(unit);
     if (!t)
         return NULL;
     g = ghash_find(t->key, 0, t->width, t->height);
@@ -327,6 +330,9 @@ static GpuTex *gpu_texture(int unit)
         g->last_use = s_frame;
         return g;
     }
+    t = gx_get_texture(unit);
+    if (!t)
+        return NULL;
     PROF_BEGIN(up);
     g = gtex_alloc();
     /* pow2() never returns under 8, which is also the smallest tiled texture,
@@ -337,6 +343,7 @@ static GpuTex *gpu_texture(int unit)
     if (aw < 8) aw = 8;
     if (ah < 8) ah = 8;
     if (!C3D_TexInit(&g->tex, (u16)aw, (u16)ah, GPU_RGBA8)) {
+        s_tex_short += (uint32_t)(aw * ah * 4);   /* make_room() before the next frame */
         static int warned;
         if (!warned++)
             rt_log("gfx: texture allocation failed (%dx%d, linear free %lu KiB)", t->width, t->height,
@@ -357,6 +364,7 @@ static GpuTex *gpu_texture(int unit)
     ghash_insert(g);
     s_gtex_bytes += g->tex.width * g->tex.height * 4;
     upload_rgba(&g->tex, t->rgba, t->width, t->height, fw / aw, fh / ah);
+    gx_texture_drop(t);
     evict_to_budget();
     PROF_END(up, PROF_TEX);
     return g;
@@ -370,6 +378,31 @@ static GpuTex *gpu_texture(int unit)
 static void cpu_view(void *data, uint32_t size)
 {
     GSPGPU_InvalidateDataCache(data, size);
+}
+
+/* A texture did not fit: linear memory is full of the previous scene's, which
+ * stay as long as they are under the budget, and a course kept its blocks and
+ * ground blank. Runs with the GPU idle and nothing drawn yet, so what goes is
+ * free at once; only textures the last picture did not use. */
+static void make_room(void)
+{
+    uint32_t got = 0;
+    while (got < s_tex_short + (512u << 10)) {
+        GpuTex *old = NULL;
+        for (int i = 0; i < GPU_TEX_SLOTS; i++)
+            if (s_gtex[i].used && !s_gtex[i].efb_copy && !s_gtex[i].rt && s_gtex[i].last_use < s_drawn_frame &&
+                (!old || s_gtex[i].last_use < old->last_use))
+                old = &s_gtex[i];
+        if (!old)
+            break;
+        uint32_t n = old->tex.width * old->tex.height * 4;
+        got += n;
+        s_gtex_bytes -= n;
+        ghash_remove(old);
+        C3D_TexDelete(&old->tex);
+        memset(old, 0, sizeof *old);
+    }
+    s_tex_short = 0;
 }
 
 static void begin_frame(void)
@@ -399,7 +432,9 @@ static void begin_frame(void)
     static int sync = -1;
     if (sync < 0)
         sync = rt_debug_flag("gx_sync");
-    C3D_FrameBegin(sync ? C3D_FRAME_SYNCDRAW : 0);
+    C3D_FrameBegin(sync || s_tex_short ? C3D_FRAME_SYNCDRAW : 0);
+    if (s_tex_short)
+        make_room();
     PROF_END(w, PROF_GPUWAIT);
     g_gfx_stage = 2;
 
@@ -457,7 +492,7 @@ static void draw_verts(CVert *v, uint32_t n)
 
 void gfx_init(void)
 {
-    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE * 8);
+    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE * (g_old3ds ? 4 : 8));
     s_dvlb = DVLB_ParseFile((u32 *)vshader_shbin, vshader_shbin_size);
     shaderProgramInit(&s_prog);
     shaderProgramSetVsh(&s_prog, &s_dvlb->DVLE[0]);
@@ -562,13 +597,18 @@ static void apply_fragment_ops(void)
     uint32_t cull = BITS(gen, 14, 2);
     C3D_CullFace(cull == 1 ? GPU_CULL_FRONT_CCW : cull == 2 ? GPU_CULL_BACK_CCW : GPU_CULL_NONE);
 
+    /* constant destination alpha: replaces the alpha written (shadow masks) */
+    uint32_t cm1 = g_gx.bp[BP_CMODE1];
+    int const_a = BITS(cm1, 8, 1);
+    if (const_a)
+        C3D_BlendingColor(BITS(cm1, 0, 8) << 24);
     if (BITS(cm, 0, 1)) {
         GPU_BLENDEQUATION eq = BITS(cm, 11, 1) ? GPU_BLEND_REVERSE_SUBTRACT : GPU_BLEND_ADD;
         GPU_BLENDFACTOR sf = BITS(cm, 11, 1) ? GPU_ONE : gx_blend_factor(BITS(cm, 8, 3), 1);
         GPU_BLENDFACTOR df = BITS(cm, 11, 1) ? GPU_ONE : gx_blend_factor(BITS(cm, 5, 3), 0);
-        C3D_AlphaBlend(eq, eq, sf, df, sf, df);
+        C3D_AlphaBlend(eq, const_a ? GPU_BLEND_ADD : eq, sf, df, const_a ? GPU_CONSTANT_ALPHA : sf, const_a ? GPU_ZERO : df);
     } else {
-        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, const_a ? GPU_CONSTANT_ALPHA : GPU_ONE, GPU_ZERO);
     }
 
     /* alpha test: two comparisons combined; keep the meaningful one */
@@ -617,9 +657,11 @@ typedef struct {
     int m[2][3], shift;          /* matrix rows and (17 - scale) */
     float inv_w, inv_h;          /* 1 / (stage texture size * 128) */
     int gw, gh;                  /* indirect texture size */
+    int ws, wt;                  /* its wrap modes: 0 clamp, 1 repeat, 2 mirror */
     const uint32_t *tiled;       /* EFB copy: PICA tiled RGBA8, bottom-up */
     int tw, th;                  /* its power-of-two size */
     const uint32_t *rgba;        /* decoded texture: linear RGBA */
+    uint32_t key;                /* its key */
     int dw, dh;                  /* its (maybe halved) size */
 } IndUnit;
 
@@ -632,6 +674,8 @@ typedef struct {
     IndUnit ind[3];
     int nunits;
     int chan;             /* rasterized color channel passed as primary color */
+    int mask_map;         /* fourth texture, only multiplying alpha: -1 none */
+    int mask_coord;
 } DrawSetup;
 
 static uint32_t pack_rgba8(const float *c)
@@ -792,10 +836,41 @@ typedef struct {
     In s[3];
     int inv[3];         /* use one-minus operand */
     int prev_op[3];     /* source is the result of the previous op of this channel */
+    int x4;             /* scale the result by 4 */
 } Op;
 
-/* reduces d +/- lerp(a,b,c) to at most two PICA ops */
-static int plan_channel(In a, In b, In c, In d, int sub, uint32_t bias, Op *ops)
+/* the bytes of a color an operand reads */
+static uint32_t operand_bytes(int is_alpha, int op)
+{
+    switch (op & ~1) {
+    case 0: return is_alpha ? 0xFF000000 : 0x00FFFFFF;     /* alpha / color */
+    case 2: return is_alpha ? 0x000000FF : 0xFF000000;     /* r / alpha */
+    case 4: return is_alpha ? 0x0000FF00 : 0x000000FF;     /* g / r */
+    case 6: return 0x00FF0000;                             /* alpha op: b */
+    case 8: return 0x0000FF00;                             /* rgb op: g */
+    default: return 0x00FF0000;                            /* rgb op: b */
+    }
+}
+
+/* a register or konst that holds exactly 0 or 1 in the bytes read */
+static void fold_const(In *in, int is_alpha)
+{
+    if (in->kind != IN_SRC || in->src != GPU_CONSTANT)
+        return;
+    uint32_t bytes = operand_bytes(is_alpha, in->op);
+    if ((in->constant & bytes) == 0)
+        in->kind = IN_ZERO;
+    else if ((in->constant & bytes) == bytes)
+        in->kind = IN_ONE;
+}
+
+static int is_const(const In *in) { return in->kind == IN_HALF || (in->kind == IN_SRC && in->src == GPU_CONSTANT); }
+static int is_prev(const In *in) { return in->kind == IN_SRC && in->src == GPU_PREVIOUS; }
+
+/* reduces d +/- lerp(a,b,c) to at most two PICA ops. The second op no longer
+ * sees the previous TEV stage, only the first op's result: an input that is
+ * the previous stage has to be used up in the first. */
+static int plan_channel(In a, In b, In c, In d, int sub, uint32_t bias, int room, Op *ops)
 {
     memset(ops, 0, 2 * sizeof *ops);
     In L1 = {0}, L2 = {0};
@@ -807,7 +882,24 @@ static int plan_channel(In a, In b, In c, In d, int sub, uint32_t bias, Op *ops)
     else if (b.kind == IN_ZERO) { L1 = a; L2 = c; lkind = 3; }
     else lkind = 4;
 
+    if (bias == 3 && !sub && b.kind == IN_ZERO && a.kind != IN_ZERO) {
+        /* compare mode, "a > 0 ? c : 0" added to d. There is no compare here:
+         * 4a clamped to 1 stands in for the test, exact for masks. */
+        ops[0].func = GPU_REPLACE; ops[0].s[0] = a; ops[0].x4 = 1;
+        ops[1].func = GPU_MULTIPLY_ADD; ops[1].prev_op[0] = 1; ops[1].s[1] = c; ops[1].s[2] = d;
+        return 2;
+    }
+
     int dz = d.kind == IN_ZERO;
+    if (lkind == 4 && !sub && room >= 2 && is_const(&a) && is_const(&b) && !is_const(&d) && !is_prev(&c)) {
+        /* a gradient between two fixed colours (skies): one constant per PICA
+         * stage, so one end of it each. The buffer colour cannot be the second
+         * one in the first stage, where it still reads as black. */
+        ops[0].func = dz ? GPU_MODULATE : GPU_MULTIPLY_ADD;
+        ops[0].s[0] = a; ops[0].s[1] = c; ops[0].inv[1] = 1; ops[0].s[2] = d;
+        ops[1].func = GPU_MULTIPLY_ADD; ops[1].s[0] = b; ops[1].s[1] = c; ops[1].prev_op[2] = 1;
+        return 2;
+    }
     if (lkind == 0) {
         ops[0].func = GPU_REPLACE;
         ops[0].s[0] = dz ? (In){IN_ZERO} : d;
@@ -838,6 +930,13 @@ static int plan_channel(In a, In b, In c, In d, int sub, uint32_t bias, Op *ops)
             ops[0].inv[1] = lkind == 3;
             return 1;
         }
+        if (is_prev(&d) && !is_prev(&b) && !is_prev(&c)) {
+            /* light textures add up one lerp per light: adding d last dropped
+             * every light but the final one */
+            ops[0].func = GPU_MULTIPLY_ADD; ops[0].s[0] = a; ops[0].s[1] = c; ops[0].inv[1] = 1; ops[0].s[2] = d;
+            ops[1].func = GPU_MULTIPLY_ADD; ops[1].s[0] = b; ops[1].s[1] = c; ops[1].prev_op[2] = 1;
+            return 2;
+        }
         ops[0].func = GPU_INTERPOLATE; ops[0].s[0] = b; ops[0].s[1] = a; ops[0].s[2] = c;
         ops[1].func = GPU_ADD; ops[1].s[0] = d; ops[1].prev_op[1] = 1;
         return 2;
@@ -865,18 +964,6 @@ typedef struct {
     uint32_t *bval, *bmask;       /* buffer color, for the whole program */
     int buf_ok;                   /* the buffer still holds its color */
 } Consts;
-
-static uint32_t operand_bytes(int is_alpha, int op)
-{
-    switch (op & ~1) {
-    case 0: return is_alpha ? 0xFF000000 : 0x00FFFFFF;     /* alpha / color */
-    case 2: return is_alpha ? 0x000000FF : 0xFF000000;     /* r / alpha */
-    case 4: return is_alpha ? 0x0000FF00 : 0x000000FF;     /* g / r */
-    case 6: return 0x00FF0000;                             /* alpha op: b */
-    case 8: return 0x0000FF00;                             /* rgb op: g */
-    default: return 0x00FF0000;                            /* rgb op: b */
-    }
-}
 
 static int fits(uint32_t *val, uint32_t *mask, uint32_t want, uint32_t bytes)
 {
@@ -972,16 +1059,28 @@ static void build_program(const DrawSetup *ds, Program *p)
             build_input(0, csel[k], unit, tswap, rswap, kc, ka, rs_rgb, rs_a, cur, buffered, &ci[k]);
             build_input(1, asel[k], unit, tswap, rswap, kc, ka, rs_rgb, rs_a, cur, buffered, &ai[k]);
         }
+        for (int k = 0; k < 4; k++) {
+            fold_const(&ci[k], 0);
+            fold_const(&ai[k], 1);
+        }
+        /* A fourth texture has no unit and reads as white: right for one that
+         * multiplies, but a sheen added on top (the castle of 1-1) burnt the
+         * whole model out. Added ones are left out instead. */
+        if (en && unit < 0 && csel[0] == 15 && csel[3] != 15)
+            for (int k = 1; k < 3; k++)
+                if (csel[k] == 8 || csel[k] == 9)
+                    ci[k].kind = IN_ZERO;
         Op cop[2], aop[2];
-        int nc = plan_channel(ci[0], ci[1], ci[2], ci[3], (int)BITS(cenv, 18, 1), BITS(cenv, 16, 2), cop);
-        int na = plan_channel(ai[0], ai[1], ai[2], ai[3], (int)BITS(aenv, 18, 1), BITS(aenv, 16, 2), aop);
+        int room = 6 - p->n - (nstages - s - 1);    /* leave one for each stage to come */
+        int nc = plan_channel(ci[0], ci[1], ci[2], ci[3], (int)BITS(cenv, 18, 1), BITS(cenv, 16, 2), room, cop);
+        int na = plan_channel(ai[0], ai[1], ai[2], ai[3], (int)BITS(aenv, 18, 1), BITS(aenv, 16, 2), room, aop);
         int steps = nc > na ? nc : na;
         if (p->n + steps > 6)
             steps = 6 - p->n;
         for (int k = 0; k < steps; k++) {
             C3D_TexEnv *env = &p->env[p->n];
             C3D_TexEnvInit(env);
-            Consts consts = {0, 0, &p->buf_color, &buf_bytes, !p->buf_mask_rgb && !p->buf_mask_a};
+            Consts consts = {0, 0, &p->buf_color, &buf_bytes, p->n > 0 && !p->buf_mask_rgb && !p->buf_mask_a};
             if (k < nc) emit_op(env, &cop[k], 0, &consts);
             else { C3D_TexEnvSrc(env, C3D_RGB, GPU_PREVIOUS, 0, 0); C3D_TexEnvFunc(env, C3D_RGB, GPU_REPLACE); }
             if (k < na) emit_op(env, &aop[k], 1, &consts);
@@ -989,9 +1088,12 @@ static void build_program(const DrawSetup *ds, Program *p)
             C3D_TexEnvColor(env, consts.val);
             if (k == steps - 1) {
                 static const GPU_TEVSCALE sc_map[4] = {GPU_TEVSCALE_1, GPU_TEVSCALE_2, GPU_TEVSCALE_4, GPU_TEVSCALE_1};
-                C3D_TexEnvScale(env, C3D_RGB, sc_map[BITS(cenv, 20, 2)]);
-                C3D_TexEnvScale(env, C3D_Alpha, sc_map[BITS(aenv, 20, 2)]);
+                /* bias 3 is compare mode, where these bits are the operand size */
+                C3D_TexEnvScale(env, C3D_RGB, BITS(cenv, 16, 2) == 3 ? GPU_TEVSCALE_1 : sc_map[BITS(cenv, 20, 2)]);
+                C3D_TexEnvScale(env, C3D_Alpha, BITS(aenv, 16, 2) == 3 ? GPU_TEVSCALE_1 : sc_map[BITS(aenv, 20, 2)]);
             }
+            if (k < nc && cop[k].x4) C3D_TexEnvScale(env, C3D_RGB, GPU_TEVSCALE_4);
+            if (k < na && aop[k].x4) C3D_TexEnvScale(env, C3D_Alpha, GPU_TEVSCALE_4);
             p->n++;
         }
         rs_rgb[BITS(cenv, 22, 2)].pica_stage = p->n - 1;
@@ -1104,12 +1206,16 @@ static void setup_indirect(IndUnit *iu, int stage, int map)
         if (!t)
             return;
         iu->rgba = t->rgba;
+        iu->key = t->key;
         iu->dw = t->width;
         iu->dh = t->height;
     }
     iu->gw = w;
     iu->gh = h;
     iu->icoord = icoord;
+    uint32_t imode = g_gx.bp[BP_TX_MODE0(imap)];
+    iu->ws = (int)BITS(imode, 0, 2);
+    iu->wt = (int)BITS(imode, 2, 2);
     uint32_t ss = g_gx.bp[0x25 + bt / 2] >> ((bt & 1) * 8);
     iu->ss_s = (int)BITS(ss, 0, 4);
     iu->ss_t = (int)BITS(ss, 4, 4);
@@ -1128,11 +1234,22 @@ static void setup_indirect(IndUnit *iu, int stage, int map)
     iu->on = 1;
 }
 
+static int wrap_texel(int x, int n, int mode)
+{
+    if (mode == 0)
+        return x < 0 ? 0 : x >= n ? n - 1 : x;
+    int p = mode == 2 ? 2 * n : n;
+    x %= p;
+    if (x < 0)
+        x += p;
+    return x < n ? x : p - 1 - x;
+}
+
 /* indirect texel (x, y) in guest texels, as the (a, b, g) the TEV reads */
 static void ind_texel(const IndUnit *iu, int x, int y, float out[3])
 {
-    x = x < 0 ? 0 : x >= iu->gw ? iu->gw - 1 : x;
-    y = y < 0 ? 0 : y >= iu->gh ? iu->gh - 1 : y;
+    x = wrap_texel(x, iu->gw, iu->ws);
+    y = wrap_texel(y, iu->gh, iu->wt);
     if (iu->tiled) {
         int my = iu->th - 1 - y;
         uint32_t c = iu->tiled[((uint32_t)(my >> 3) * (iu->tw >> 3) + (x >> 3)) * 64 + morton8(x & 7, my & 7)];
@@ -1218,11 +1335,25 @@ static void setup_textures(DrawSetup *ds, float scale[3][2])
     for (int i = 0; i < 8; i++)
         ds->unit[i] = -1;
     ds->nunits = 0;
+    ds->mask_map = -1;
     for (int s = 0; s < nstages; s++) {
         uint32_t tref = g_gx.bp[BP_TREF(s)] >> ((s & 1) * 12);
         uint32_t map = BITS(tref, 0, 3), coord = BITS(tref, 3, 3), en = BITS(tref, 6, 1), chan = BITS(tref, 7, 3);
         if (chan < 2)
             use_chan[chan] = 1;
+        if (en && ds->unit[map] < 0 && ds->nunits >= 3 && ds->mask_map < 0) {
+            /* No unit left. The world map's paths fade in through a mask that
+             * comes fourth, and without it locked paths showed: a stage that
+             * passes the colour on and does alpha = previous * texture can be
+             * done in the vertex alpha instead (tl_write_verts). */
+            uint32_t ce = g_gx.bp[BP_TEV_COLOR(s)], ae = g_gx.bp[BP_TEV_ALPHA(s)];
+            uint32_t ab = BITS(ae, 10, 3), ac = BITS(ae, 7, 3);
+            if ((ce & 0xFFFF) == 0xFFF0 && BITS(ae, 13, 3) == 7 && BITS(ae, 4, 3) == 7 && BITS(ae, 16, 6) == 8 &&
+                ((ab == 4 && ac == 0) || (ab == 0 && ac == 4))) {
+                ds->mask_map = (int)map;
+                ds->mask_coord = (int)coord;
+            }
+        }
         if (!en || ds->unit[map] >= 0 || ds->nunits >= 3)
             continue;
         ds->unit[map] = ds->nunits;
@@ -1699,6 +1830,8 @@ static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
     s_tl_verts[0] += nverts;
     if (b->mode[0] == 2 || b->mode[1] == 2 || b->mode[2] == 2)
         s_tl_verts[1] += nverts;
+    const GXTexture *mask = b->ds.mask_map >= 0 ? gx_get_texture(b->ds.mask_map) : NULL;
+    uint32_t mmode = mask ? g_gx.bp[BP_TX_MODE0(b->ds.mask_map)] : 0;
     for (uint32_t i = 0; i < nverts; i++) {
         const GXRawVertex *in = &v[i];
         TLVert *o = &out[i];
@@ -1715,6 +1848,14 @@ static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
             if (b->vrgb) { o->col[0] = vc[0]; o->col[1] = vc[1]; o->col[2] = vc[2]; }
             else { o->col[0] = b->mcol[0]; o->col[1] = b->mcol[1]; o->col[2] = b->mcol[2]; }
             o->col[3] = b->va ? vc[3] : b->mcol[3];
+        }
+        if (mask) {
+            float t[3];
+            gx_texgen(in, b->ds.mask_coord, t);
+            float q = t[2] != 0 ? t[2] : 1.0f;
+            int x = wrap_texel((int)floorf(t[0] / q * mask->width), mask->width, (int)BITS(mmode, 0, 2));
+            int y = wrap_texel((int)floorf(t[1] / q * mask->height), mask->height, (int)BITS(mmode, 2, 2));
+            o->col[3] = (u8)(o->col[3] * (mask->rgba[y * mask->width + x] >> 24) / 255);
         }
         o->mtx[0] = (u8)in->pnmtx;
         for (int u = 0; u < nu; u++) {
@@ -1815,6 +1956,112 @@ static int gpu_color_texgen(void)
     return v;
 }
 
+/* The light textures are themselves one quad each, whose colour ramps are
+ * looked up through a normal map. Doing that at the four corners only leaves
+ * a flat, dark light, and everything lit by it dark: such a quad is cut into
+ * a grid. Lights rarely move, so the finished vertices are kept. */
+#define GRID 16
+#define GRID_VERTS ((GRID + 1) * (GRID + 1))
+#define GRID_IDX (GRID * GRID * 6)
+#define GRID_CACHE 48
+typedef struct { uint32_t hash, hash2, use; TLVert *v; } GridSlot;
+static GridSlot s_grid[GRID_CACHE];
+static uint32_t s_grid_idx[GRID_IDX], s_grid_hits, s_grid_built;
+
+static int grid_verts(GXRawVertex *g, const GXRawVertex *v, const uint32_t *idx)
+{
+    /* corners p r s q: p and q are the ones the two triangles do not share */
+    int p = -1, q = -1;
+    for (int i = 0; i < 3; i++) {
+        if (idx[i] != idx[3] && idx[i] != idx[4] && idx[i] != idx[5]) p = p < 0 ? i : 9;
+        if (idx[3 + i] != idx[0] && idx[3 + i] != idx[1] && idx[3 + i] != idx[2]) q = q < 0 ? i : 9;
+    }
+    if (p < 0 || p > 2 || q < 0 || q > 2)
+        return 0;
+    const GXRawVertex *c[4] = {&v[idx[p]], &v[idx[(p + 1) % 3]], &v[idx[(p + 2) % 3]], &v[idx[3 + q]]};
+    for (int y = 0; y <= GRID; y++)
+        for (int x = 0; x <= GRID; x++) {
+            GXRawVertex *o = &g[y * (GRID + 1) + x];
+            float fx = (float)x / GRID, fy = (float)y / GRID;
+            float w[4] = {(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy};
+            *o = *c[0];
+#define MIX(f, n) for (int k = 0; k < (n); k++) \
+                ((float *)o->f)[k] = ((const float *)c[0]->f)[k] * w[0] + ((const float *)c[1]->f)[k] * w[1] + \
+                                     ((const float *)c[2]->f)[k] * w[2] + ((const float *)c[3]->f)[k] * w[3]
+            MIX(pos, 3); MIX(nrm, 9); MIX(col, 8); MIX(tex, 16);
+#undef MIX
+            for (int k = 0; k < 8; k++)
+                ((uint8_t *)o->col8)[k] = to_u8(((float *)o->col)[k]);
+        }
+    if (!s_grid_idx[1])
+        for (int y = 0, n = 0; y < GRID; y++)
+            for (int x = 0; x < GRID; x++) {
+                uint32_t a = (uint32_t)(y * (GRID + 1) + x), b = a + 1, d = a + GRID + 1;
+                uint32_t t[6] = {a, b, d, b, d + 1, d};
+                for (int k = 0; k < 6; k++)
+                    s_grid_idx[n++] = t[k];
+            }
+    return 1;
+}
+
+static uint32_t hash_words(uint32_t h, const void *p, size_t bytes)
+{
+    const uint32_t *w = p;
+    for (size_t i = 0; i < bytes / 4; i++)
+        h = (h ^ w[i]) * 16777619u;
+    return h;
+}
+
+/* the open setup's grid vertices, kept or made; NULL: write them directly */
+static const TLVert *grid_cached(const GXRawVertex *v, const GXRawVertex *grid)
+{
+    const Batch *b = &s_batch;
+    if (b->lit)
+        return NULL;
+    uint32_t h[2] = {2166136261u, 0x9E3779B9u};
+    for (int k = 0; k < 2; k++) {
+        h[k] = hash_words(h[k], v, 4 * sizeof *v);
+        h[k] = hash_words(h[k], b->mode, sizeof b->mode);
+        h[k] = hash_words(h[k], b->gen, sizeof b->gen);
+        h[k] = hash_words(h[k], b->mcol, sizeof b->mcol);
+        h[k] = (h[k] ^ (uint32_t)(b->crgb | b->vrgb << 1 | b->va << 2 | b->chan << 3)) * 16777619u;
+        for (int u = 0; u < b->ds.nunits; u++) {
+            const IndUnit *iu = &b->ds.ind[u];
+            if (b->mode[u] != 2)
+                continue;
+            if (iu->tiled)
+                return NULL;               /* rendered: its pixels may change */
+            IndUnit id = *iu;
+            id.rgba = NULL;                /* named by its key */
+            h[k] = hash_words(h[k], &id, sizeof id);
+            for (int i = 0; i < 4; i++) {
+                float tc[3];
+                gx_texgen(&v[i], iu->icoord, tc);
+                h[k] = hash_words(h[k], tc, sizeof tc);
+            }
+        }
+    }
+    GridSlot *old = &s_grid[0];
+    for (int i = 0; i < GRID_CACHE; i++) {
+        GridSlot *g = &s_grid[i];
+        if (g->v && g->hash == h[0] && g->hash2 == h[1]) {
+            g->use = s_frame;
+            s_grid_hits++;
+            return g->v;
+        }
+        if (!g->v || (old->v && g->use < old->use))
+            old = g;
+    }
+    if (!old->v && !(old->v = malloc(GRID_VERTS * sizeof(TLVert))))
+        return NULL;
+    old->hash = h[0];
+    old->hash2 = h[1];
+    old->use = s_frame;
+    s_grid_built++;
+    tl_write_verts(old->v, grid, GRID_VERTS);
+    return old->v;
+}
+
 int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uint32_t nidx,
                  int mtx_per_vertex)
 {
@@ -1837,7 +2084,10 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
             s_tl_count[1]++;
         }
     }
-    if (batch_matches(1)) {
+    int quad_ind = nverts == 4 && nidx == 6 && BITS(g_gx.bp[BP_GENMODE], 16, 3);
+    if (quad_ind) {
+        /* may become a grid: set up afresh */
+    } else if (batch_matches(1)) {
         if (tl_append(v, nverts, idx, nidx)) {
             s_tl_count[0]++;
             gfx_prim_counted();
@@ -1905,6 +2155,19 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
             b->mode[u] = 1;
         }
     }
+    const GXRawVertex *corners = NULL;
+    if (quad_ind && (b->mode[0] == 2 || b->mode[1] == 2 || b->mode[2] == 2)) {
+        static GXRawVertex *grid;
+        if (!grid)
+            grid = malloc(GRID_VERTS * sizeof *grid);
+        if (grid && grid_verts(grid, v, idx)) {
+            corners = v;
+            v = grid;
+            nverts = GRID_VERTS;
+            idx = s_grid_idx;
+            nidx = GRID_IDX;
+        }
+    }
 
     uint32_t slots = tl_slots(nverts);
     ensure_space(slots, nidx);
@@ -1947,7 +2210,11 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
     for (int k = 0; k < 4; k++)
         b->mcol[k] = to_u8(mat[k]);
 
-    tl_write_verts(out, v, nverts);
+    const TLVert *kept = corners ? grid_cached(corners, v) : NULL;
+    if (kept)
+        memcpy(out, kept, nverts * sizeof *out);
+    else
+        tl_write_verts(out, v, nverts);
     rows_of(v, nverts, b->rows);
     rows_upload(b->rows);
     batch_indices(ind, idx, nidx, 0);
@@ -2002,6 +2269,36 @@ static void simple_env(int textured)
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
     C3D_CullFace(GPU_CULL_NONE);
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+}
+
+/* simple_env(1), giving what sampling an EFB copy of this format gives:
+ * intensity, one channel, no alpha. Without it an alpha-only copy (the world
+ * map's shadow mask) came out as the picture itself, and the shadow pass
+ * darkened the whole scene by its own colours. Same rules as gfx_gl.c. */
+static void copy_env(uint32_t fmt)
+{
+    simple_env(1);
+    C3D_TexEnv *env = C3D_GetTexEnv(0);
+    /* pixel formats 0 (RGB8) and 2 (RGB565) have no alpha: it reads as 1 */
+    uint32_t pf = BITS(g_gx.bp[BP_PE_CONTROL], 0, 3);
+    int noalpha = pf == 0 || pf == 2 || fmt == 4;
+    int crgb = GPU_TEVOP_RGB_SRC_COLOR, ca = GPU_TEVOP_A_SRC_ALPHA;
+    switch (fmt) {
+    case 0: case 1: case 8: crgb = GPU_TEVOP_RGB_SRC_R; ca = GPU_TEVOP_A_SRC_R; noalpha = 0; break;
+    case 2: case 3: crgb = GPU_TEVOP_RGB_SRC_R; break;
+    case 7: crgb = GPU_TEVOP_RGB_SRC_ALPHA; break;
+    case 9: crgb = GPU_TEVOP_RGB_SRC_G; ca = GPU_TEVOP_A_SRC_G; noalpha = 0; break;
+    case 10: crgb = GPU_TEVOP_RGB_SRC_B; ca = GPU_TEVOP_A_SRC_B; noalpha = 0; break;
+    case 11: crgb = GPU_TEVOP_RGB_SRC_G; ca = GPU_TEVOP_A_SRC_R; noalpha = 0; break;
+    case 12: crgb = GPU_TEVOP_RGB_SRC_B; ca = GPU_TEVOP_A_SRC_G; noalpha = 0; break;
+    default: break;
+    }
+    C3D_TexEnvColor(env, 0xFFFFFFFF);
+    int white = fmt == 7 && noalpha;
+    C3D_TexEnvSrc(env, C3D_RGB, white ? GPU_CONSTANT : GPU_TEXTURE0, 0, 0);
+    C3D_TexEnvOpRgb(env, white ? GPU_TEVOP_RGB_SRC_COLOR : (GPU_TEVOP_RGB)crgb, 0, 0);
+    C3D_TexEnvSrc(env, C3D_Alpha, noalpha ? GPU_CONSTANT : GPU_TEXTURE0, 0, 0);
+    C3D_TexEnvOpAlpha(env, noalpha ? GPU_TEVOP_A_SRC_ALPHA : (GPU_TEVOP_A)ca, 0, 0);
 }
 
 /* EFB rect -> RT texture coordinates */
@@ -2067,7 +2364,7 @@ static void copy_to_texture(int x0, int y0, int w, int h, int half, uint32_t cop
     static const float white[4] = {1, 1, 1, 1};
     quad(q, -1, -1, x1n, y1n, -0.5f, sx0, st0, sx1, st1, white);
     C3D_FrameDrawOn(g->rt);
-    simple_env(1);
+    copy_env(copy_fmt);
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
     C3D_TexBind(0, &s_efb_tex);
     draw_verts(q, 6);
@@ -2265,8 +2562,10 @@ void gfx_present(void)
     }
     int skipped = g_gfx_skip_frame;
     if (skipped) s_skipped++; else s_drawn++;
-    if (!skipped)
+    if (!skipped) {
         s_rtt_missed = 0;
+        s_drawn_frame = s_frame;
+    }
     if (skipped) {
         /* begin_frame() refuses to open a GPU frame while this flag is set,
          * so there is nothing to close and nothing is presented: the display
@@ -2470,6 +2769,7 @@ frame_done:
                C3D_GetDrawingTime(), (unsigned long)(mi.uordblks >> 10), (unsigned long)(__ctru_heap_size >> 10),
                (unsigned long)(linearSpaceFree() >> 10), (unsigned long)(vramSpaceFree() >> 10),
                (unsigned long)(s_gtex_bytes >> 10));
+        gram_log();
         memset(s_tl_count, 0, sizeof s_tl_count);
         s_tl_gentype = 0;
     }

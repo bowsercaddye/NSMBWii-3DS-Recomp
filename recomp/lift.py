@@ -238,9 +238,11 @@ class FunctionLifter:
 
     def lift(self):
         fn = self.fn
-        if fn.start in self.overrides:
+        override = self.overrides.get(fn.start, "")
+        wrap = override[5:] if override.startswith("wrap:") else None
+        if override and not wrap:
             return [self.header(), f"\tRT_TRACE({h32(fn.start)});",
-                    f"\t{self.overrides[fn.start]}(c);", "}", ""]
+                    f"\t{override}(c);", "}", ""]
         self.emit(f"RT_TRACE({h32(fn.start)});")
         # trim trailing padding after the last block-ending instruction
         insns = fn.insns
@@ -260,7 +262,13 @@ class FunctionLifter:
             else:
                 self.emit(f"ppc_fell_off(c, {h32(fn.end)});")
         decls = self.cr_fix()
-        return [self.header()] + decls + self.out + ["}", ""]
+        body = [self.header()] + decls + self.out + ["}", ""]
+        if wrap:
+            # the recompiled body moves to g_XXXXXXXX; the hook decides when to run it
+            name = f"f_{fn.start:08X}"
+            body[0] = "static " + body[0].replace(name, "g" + name[1:], 1)
+            body += [f"void {name}(PPCContext *c) {{", f"\t{wrap}(c, (void (*)(PPCContext *))g{name[1:]});", "}", ""]
+        return body
 
     def insn(self, i):
         op = i.opcd

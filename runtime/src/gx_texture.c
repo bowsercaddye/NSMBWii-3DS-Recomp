@@ -1,6 +1,7 @@
 /* GX texture decoding to linear RGBA8 with a small cache.
  * Formats: I4 I8 IA4 IA8 RGB565 RGB5A3 RGBA8 C4 C8 C14X2 CMPR (only level 0). */
 #include <stdlib.h>
+#include "guest_ram.h"
 #include "runtime.h"
 #include "gx_state.h"
 
@@ -161,7 +162,7 @@ static uint32_t hash(const uint8_t *p, uint32_t n)
 #define SETS 1024
 #define WAYS 8
 #ifdef __3DS__
-#define BUDGET (8u << 20)       /* the 50 MiB heap also holds MEM1 (24 MiB) */
+#define BUDGET (1u << 20)       /* see gx_texture_drop */
 #else
 #define BUDGET (512u << 20)
 #endif
@@ -175,13 +176,51 @@ typedef struct {
 static Entry s_entries[SETS][WAYS];
 static size_t s_bytes;
 
+/* pixels already uploaded and freed: the entry still answers "same texture?" */
+static uint32_t s_dropped_px;
+#define DROPPED (&s_dropped_px)
+
 static struct { void *p; uint32_t frame; } *s_retired;
 static uint32_t s_nretired, s_retired_cap;
+
+#ifdef RT_LAZY_RAM
+/* Old 3DS: a course load leaves no 256 KiB in one piece on the heap for a few
+ * seconds, and its blocks and ground stayed white. The pixels only live until
+ * the backend has its copy, so one buffer kept aside decodes all of them. */
+static uint8_t s_reserve[256 * 256 * 4] __attribute__((aligned(16)));
+static int s_reserve_used;
+
+static void *pix_alloc(uint32_t n)
+{
+    void *p = malloc(n);
+    if (!p && !s_reserve_used && n <= sizeof s_reserve) {
+        s_reserve_used = 1;
+        p = s_reserve;
+    }
+    return p;
+}
+
+static void pix_free(void *p)
+{
+    if (p == s_reserve)
+        s_reserve_used = 0;
+    else
+        free(p);
+}
+#else
+#define pix_alloc malloc
+#define pix_free free
+#endif
 
 static void retire(Entry *e)
 {
     if (!e->tex.rgba)
         return;
+    if (e->tex.rgba == DROPPED) {
+        e->tex.rgba = NULL;
+        e->ident = 0;
+        return;
+    }
     if (s_nretired == s_retired_cap) {
         s_retired_cap = s_retired_cap ? s_retired_cap * 2 : 256;
         s_retired = realloc(s_retired, s_retired_cap * sizeof *s_retired);
@@ -203,12 +242,42 @@ static void evict_to_budget(void)
         for (int s = 0; s < SETS && s_bytes > BUDGET; s++)
             for (int w = 0; w < WAYS; w++) {
                 Entry *e = &s_entries[s][w];
-                if (e->tex.rgba && e->tex.last_use + ages[k] <= s_frame)
+                if (e->tex.rgba && e->tex.rgba != DROPPED && e->tex.last_use + ages[k] <= s_frame)
                     retire(e);
             }
 }
 
-const GXTexture *gx_get_texture(int unit)
+/* The backend has its own copy of this texture: free the pixels, keep the key. */
+void gx_texture_drop(const GXTexture *t)
+{
+    Entry *e = (Entry *)t;             /* tex is the first member */
+    if (!e->tex.rgba || e->tex.rgba == DROPPED)
+        return;
+    uint32_t ident = e->ident;
+#ifdef RT_LAZY_RAM
+    if ((void *)e->tex.rgba == s_reserve) {    /* wanted again by the next texture */
+        s_bytes -= e->bytes;
+        e->bytes = 0;
+        s_reserve_used = 0;
+    } else
+#endif
+    retire(e);
+    e->ident = ident;
+    e->tex.rgba = DROPPED;
+    /* a scene load uploads megabytes in one frame: do not wait for the frame
+     * to end, only keep what the draw being set up may still read (8 units) */
+    while (s_nretired > 8) {
+        pix_free(s_retired[0].p);
+        memmove(s_retired, s_retired + 1, --s_nretired * sizeof *s_retired);
+    }
+}
+
+static const GXTexture *get_texture(int unit, int pixels);
+const GXTexture *gx_get_texture(int unit) { return get_texture(unit, 1); }
+/* same, but the pixels may be gone: only key and size are valid */
+const GXTexture *gx_get_texture_key(int unit) { return get_texture(unit, 0); }
+
+static const GXTexture *get_texture(int unit, int pixels)
 {
     uint32_t img0 = g_gx.bp[BP_TX_IMAGE0(unit)];
     uint32_t addr = (g_gx.bp[BP_TX_IMAGE3(unit)] & 0xFFFFFF) << 5;
@@ -228,16 +297,28 @@ const GXTexture *gx_get_texture(int unit)
             e = &set[i];
             break;
         }
-    if (e && e->verified_gen == s_generation) {
+    int usable = e && (!pixels || e->tex.rgba != DROPPED);
+    if (usable && e->verified_gen == s_generation) {
         e->tex.last_use = s_frame;
         return &e->tex;
     }
     uint32_t size = data_size(fmt, w, h);
+#ifdef RT_LAZY_RAM
+    /* an EFB copy buffer whose copy is gone, or a stale pointer */
+    static const uint8_t zeros[256];
+    int blank = !gram_backed(addr | 0x80000000u) || !gram_backed((addr + size - 1) | 0x80000000u);
+    if (blank) {                       /* it would read as zeros: 8x8 of them do */
+        w = h = 8;
+        size = data_size(fmt, w, h);
+    }
+    const uint8_t *src = blank ? zeros : guest_ptr(addr | 0x80000000u);
+#else
     const uint8_t *src = guest_ptr(addr | 0x80000000u);
+#endif
     uint32_t content = hash(src, size);
     if (paletted)
         content ^= hash(g_gx.tmem_tlut + ((tlut & 0x3FF) << 9), fmt == 8 ? 32 : 512) * 31;
-    if (e && e->content == content) {
+    if (usable && e->content == content) {
         e->verified_gen = s_generation;
         e->tex.last_use = s_frame;
         return &e->tex;
@@ -262,12 +343,13 @@ const GXTexture *gx_get_texture(int unit)
      * decode and upload time); GX coordinates are normalized, so this is free */
     int shift = 0;
 #ifdef __3DS__
-    while ((w >> shift) > 512 || (h >> shift) > 512)
+    const int limit = g_old3ds ? 256 : 512;    /* a quarter of the memory */
+    while ((w >> shift) > limit || (h >> shift) > limit)
         shift++;
 #endif
     int dw = (w + (1 << shift) - 1) >> shift, dh = (h + (1 << shift) - 1) >> shift;
     e->bytes = (uint32_t)dw * dh * 4;
-    e->tex.rgba = malloc(e->bytes);
+    e->tex.rgba = pix_alloc(e->bytes);
     if (!e->tex.rgba) {
         /* out of host memory: drop everything not drawn this frame and retry */
         static int warned;
@@ -275,12 +357,12 @@ const GXTexture *gx_get_texture(int unit)
             rt_log("gx: out of memory for a %dx%d texture (cache %lu KiB)", w, h, (unsigned long)(s_bytes >> 10));
         for (int s = 0; s < SETS; s++)
             for (int k = 0; k < WAYS; k++)
-                if (s_entries[s][k].tex.rgba && s_entries[s][k].tex.last_use != s_frame)
+                if (s_entries[s][k].tex.rgba && s_entries[s][k].tex.rgba != DROPPED && s_entries[s][k].tex.last_use != s_frame)
                     retire(&s_entries[s][k]);
         for (uint32_t i = 0; i < s_nretired; i++)
-            free(s_retired[i].p);
+            pix_free(s_retired[i].p);
         s_nretired = 0;
-        e->tex.rgba = malloc(e->bytes);
+        e->tex.rgba = pix_alloc(e->bytes);
         if (!e->tex.rgba) {
             e->bytes = 0;
             e->ident = 0;
@@ -312,7 +394,7 @@ void gx_texture_frame(void)
     uint32_t keep = 0;
     for (uint32_t i = 0; i < s_nretired; i++) {
         if (s_retired[i].frame + 2 <= s_frame)
-            free(s_retired[i].p);
+            pix_free(s_retired[i].p);
         else
             s_retired[keep++] = s_retired[i];
     }

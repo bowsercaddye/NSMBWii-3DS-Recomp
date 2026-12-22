@@ -133,25 +133,30 @@ double mmio_ldf32(uint32_t a);
 /* Checked accessors, used in functions that compute hardware addresses at
  * runtime (0xCC000000-0xCDFFFFFF go to the register emulation). */
 #define IS_HW(a) (((a) >> 25) == (0xCC000000u >> 25))
-RT_INLINE uint32_t chk_ld8(uint32_t a)  { return IS_HW(a) ? mmio_ld8(a) : ld8(a); }
-RT_INLINE uint32_t chk_ld16(uint32_t a) { return IS_HW(a) ? mmio_ld16(a) : ld16(a); }
-RT_INLINE uint32_t chk_ld32(uint32_t a) { return IS_HW(a) ? mmio_ld32(a) : ld32(a); }
-RT_INLINE uint64_t chk_ld64(uint32_t a) { return IS_HW(a) ? mmio_ld64(a) : ld64(a); }
-RT_INLINE void chk_st8(uint32_t a, uint8_t v)   { if (IS_HW(a)) mmio_st8(a, v); else st8(a, v); }
-RT_INLINE void chk_st16(uint32_t a, uint16_t v) { if (IS_HW(a)) mmio_st16(a, v); else st16(a, v); }
-RT_INLINE void chk_st32(uint32_t a, uint32_t v) { if (IS_HW(a)) mmio_st32(a, v); else st32(a, v); }
-RT_INLINE void chk_st64(uint32_t a, uint64_t v) { if (IS_HW(a)) mmio_st64(a, v); else st64(a, v); }
-RT_INLINE void chk_stf32(uint32_t a, double v)  { if (IS_HW(a)) mmio_stf32(a, v); else stf32(a, v); }
+#ifdef RT_SMALL_CODE               /* 3DS: out of line, 4 % less code */
+#define CHK_FN static __attribute__((noinline, unused))
+#else
+#define CHK_FN RT_INLINE
+#endif
+CHK_FN uint32_t chk_ld8(uint32_t a)  { return IS_HW(a) ? mmio_ld8(a) : ld8(a); }
+CHK_FN uint32_t chk_ld16(uint32_t a) { return IS_HW(a) ? mmio_ld16(a) : ld16(a); }
+CHK_FN uint32_t chk_ld32(uint32_t a) { return IS_HW(a) ? mmio_ld32(a) : ld32(a); }
+CHK_FN uint64_t chk_ld64(uint32_t a) { return IS_HW(a) ? mmio_ld64(a) : ld64(a); }
+CHK_FN void chk_st8(uint32_t a, uint8_t v)   { if (IS_HW(a)) mmio_st8(a, v); else st8(a, v); }
+CHK_FN void chk_st16(uint32_t a, uint16_t v) { if (IS_HW(a)) mmio_st16(a, v); else st16(a, v); }
+CHK_FN void chk_st32(uint32_t a, uint32_t v) { if (IS_HW(a)) mmio_st32(a, v); else st32(a, v); }
+CHK_FN void chk_st64(uint32_t a, uint64_t v) { if (IS_HW(a)) mmio_st64(a, v); else st64(a, v); }
+CHK_FN void chk_stf32(uint32_t a, double v)  { if (IS_HW(a)) mmio_stf32(a, v); else stf32(a, v); }
 /* the same, with the displacement kept apart; see host_ptr_o */
-RT_INLINE uint32_t chk_ld8_o(uint32_t b, int32_t o)  { uint32_t a = b + (uint32_t)o; return IS_HW(a) ? mmio_ld8(a)  : ld8_o(b, o); }
-RT_INLINE uint32_t chk_ld16_o(uint32_t b, int32_t o) { uint32_t a = b + (uint32_t)o; return IS_HW(a) ? mmio_ld16(a) : ld16_o(b, o); }
-RT_INLINE uint32_t chk_ld32_o(uint32_t b, int32_t o) { uint32_t a = b + (uint32_t)o; return IS_HW(a) ? mmio_ld32(a) : ld32_o(b, o); }
-RT_INLINE uint64_t chk_ld64_o(uint32_t b, int32_t o) { uint32_t a = b + (uint32_t)o; return IS_HW(a) ? mmio_ld64(a) : ld64_o(b, o); }
-RT_INLINE void chk_st8_o(uint32_t b, int32_t o, uint8_t v)   { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) mmio_st8(a, v);  else st8_o(b, o, v); }
-RT_INLINE void chk_st16_o(uint32_t b, int32_t o, uint16_t v) { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) mmio_st16(a, v); else st16_o(b, o, v); }
-RT_INLINE void chk_st32_o(uint32_t b, int32_t o, uint32_t v) { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) mmio_st32(a, v); else st32_o(b, o, v); }
-RT_INLINE void chk_st64_o(uint32_t b, int32_t o, uint64_t v) { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) mmio_st64(a, v); else st64_o(b, o, v); }
-RT_INLINE void chk_stf32_o(uint32_t b, int32_t o, double d) { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) chk_stf32(a, d); else stf32_o(b, o, d); }
+CHK_FN uint32_t chk_ld8_o(uint32_t b, int32_t o)  { uint32_t a = b + (uint32_t)o; return IS_HW(a) ? mmio_ld8(a)  : ld8_o(b, o); }
+CHK_FN uint32_t chk_ld16_o(uint32_t b, int32_t o) { uint32_t a = b + (uint32_t)o; return IS_HW(a) ? mmio_ld16(a) : ld16_o(b, o); }
+CHK_FN uint32_t chk_ld32_o(uint32_t b, int32_t o) { uint32_t a = b + (uint32_t)o; return IS_HW(a) ? mmio_ld32(a) : ld32_o(b, o); }
+CHK_FN uint64_t chk_ld64_o(uint32_t b, int32_t o) { uint32_t a = b + (uint32_t)o; return IS_HW(a) ? mmio_ld64(a) : ld64_o(b, o); }
+CHK_FN void chk_st8_o(uint32_t b, int32_t o, uint8_t v)   { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) mmio_st8(a, v);  else st8_o(b, o, v); }
+CHK_FN void chk_st16_o(uint32_t b, int32_t o, uint16_t v) { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) mmio_st16(a, v); else st16_o(b, o, v); }
+CHK_FN void chk_st32_o(uint32_t b, int32_t o, uint32_t v) { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) mmio_st32(a, v); else st32_o(b, o, v); }
+CHK_FN void chk_st64_o(uint32_t b, int32_t o, uint64_t v) { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) mmio_st64(a, v); else st64_o(b, o, v); }
+CHK_FN void chk_stf32_o(uint32_t b, int32_t o, double d) { uint32_t a = b + (uint32_t)o; if (IS_HW(a)) chk_stf32(a, d); else stf32_o(b, o, d); }
 #define chk_ld16_le ld16_le
 #define chk_ld32_le ld32_le
 #define chk_st16_le st16_le
@@ -254,8 +259,8 @@ static inline void ppc_dcbz(uint32_t a) { memset(host_ptr(a & ~31u), 0, 32); }
  * there are 39,007 of them. Measured with tools/lifter/codegen_cost.py it costs
  * +12.5 % instructions, +23 % loads and +14 % stores across the generated code
  * (465 -> 523 instructions over the kernels), so it is worth being able to turn
- * off. "make TRACE=0" defines RT_NO_TRACE and drops it; the dump sites then
- * compile out with it and a crash report loses the guest backtrace. */
+ * off: the 3DS build defines RT_NO_TRACE unless made with TRACE=1. The dump
+ * sites then compile out with it and a crash report has no guest backtrace. */
 #if defined(RT_TRACE_ENABLED) || (defined(__3DS__) && !defined(RT_NO_TRACE))
 /* on 3DS unless RT_NO_TRACE: crash reports list the last guest functions entered */
 #define RT_TRACE_RING 1

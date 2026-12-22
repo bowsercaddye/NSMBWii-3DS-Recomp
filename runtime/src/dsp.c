@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "runtime.h"
+#include "guest_ram.h"
 #include "platform.h"
 
 #define CSR_RES       0x0001
@@ -220,7 +221,8 @@ static int audio_off(void)
 {
     static int v = -1;
     if (v < 0)
-        v = !rt_debug_flag("enable_audio");
+        /* Old 3DS: the sound heap is too small to load anything */
+        v = g_old3ds || !rt_debug_flag("enable_audio");
     return v;
 }
 

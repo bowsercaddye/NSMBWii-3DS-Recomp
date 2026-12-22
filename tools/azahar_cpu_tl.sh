@@ -12,7 +12,7 @@
 #
 # Environment switches:
 #   CPU_TL=1   force the CPU vertex transform (diagnostic; default is the GPU)
-#   TRACE=0    drop the guest function-entry trace (faster, no guest backtrace)
+#   TRACE=1    keep the guest function-entry trace (slower, guest backtrace on a crash)
 #
 # Every step is skipped if its output is already there, so it is safe to run
 # again after a failure. Then in Azahar: Emulation -> Configure -> System ->
@@ -100,10 +100,9 @@ say "compiling for the 3DS"
 # cia builds the cxi on the way, so this gets both: Azahar loads the .cxi
 # directly, and the .cia is what installs on real hardware.
 #
-# TRACE=0 drops the guest function-entry trace: -11 % instructions across the
-# generated code, at the cost of the guest backtrace in a crash report. Keep it
-# on for a first run, turn it off once the thing is stable:
-#     TRACE=0 tools/azahar_cpu_tl.sh /c/nsmbw/nsmbwii.iso
+# TRACE=1 keeps the guest function-entry trace: a crash report then has a guest
+# backtrace, for +12 % instructions across the generated code:
+#     TRACE=1 tools/azahar_cpu_tl.sh /c/nsmbw/nsmbwii.iso
 make cia -j"$(nproc)" TRACE="${TRACE:-}" || die "the build failed"
 CXI=$(ls -t *.cxi 2>/dev/null | head -1)
 [ -n "$CXI" ] || die "no .cxi was produced"

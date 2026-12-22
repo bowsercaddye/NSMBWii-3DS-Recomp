@@ -15,12 +15,13 @@ int load_dol_from_iso(uint32_t *entry)
         uint32_t off = be32(dh + i * 4), addr = be32(dh + 0x48 + i * 4), len = be32(dh + 0x90 + i * 4);
         if (!len)
             continue;
-        uint8_t *buf = malloc(len);
-        if (!buf)
-            return -1;
-        iso_read(dol + off, buf, len);
-        guest_write(addr, buf, len);
-        free(buf);
+        static uint8_t buf[0x8000];
+        for (uint32_t done = 0; done < len;) {
+            uint32_t n = len - done < sizeof buf ? len - done : (uint32_t)sizeof buf;
+            iso_read(dol + off + done, buf, n);
+            guest_write(addr + done, buf, n);
+            done += n;
+        }
     }
     /* bss: __init_data clears it too, but MEM1 starts zeroed anyway */
     *entry = be32(dh + 0xE0);
@@ -77,15 +78,17 @@ int load_rel_image(const char *path)
         fclose(f);
         return -1;
     }
-    uint8_t *buf = malloc(len);
-    if (!buf || fread(buf, 1, len, f) != len) {
-        rt_log("%s: truncated", path);
-        free(buf);
-        fclose(f);
-        return -1;
+    static uint8_t buf[0x8000];
+    for (uint32_t done = 0; done < len;) {
+        uint32_t n = len - done < sizeof buf ? len - done : (uint32_t)sizeof buf;
+        if (fread(buf, 1, n, f) != n) {
+            rt_log("%s: truncated", path);
+            fclose(f);
+            return -1;
+        }
+        guest_write(base + done, buf, n);
+        done += n;
     }
-    guest_write(base, buf, len);
-    free(buf);
     fclose(f);
     return 0;
 }

@@ -30,11 +30,11 @@ and compiled for the 3DS's ARM11, no emulator involved.*
 | Graphics (lighting, water, animated blocks) | ✅ | ✅ mostly |
 | Audio | ✅ | ⚠️ needs `dspfirm.cdc`, untested |
 | Save data | ✅ | ✅ |
-| Old 3DS / 2DS | — | ❌ not enough memory |
+| Old 3DS / 2DS | — | 🧪 same `.cia`, very slow, no sound (see the FAQ) |
 
-**How fast is the 3DS build?** Measured in the Azahar emulator: about 6–14 fps in
-menus and light scenes and 1–3 fps in the heaviest ones. A real New 3DS should do
-better than Azahar, but it is still far from full speed. The work so far, and what
+**How fast is the 3DS build?** In the Azahar emulator, in New 3DS mode at 300% CPU: about
+12 fps on the World 1 map and 15–19 fps at the start of 1-1; heavier scenes are slower.
+A real console may differ, and it is still far from full speed. The work so far, and what
 comes next, is in the [performance report](docs/3DS_PERFORMANCE_REPORT.md).
 
 ## Get started
@@ -101,16 +101,35 @@ The Wii Remote is held sideways, as the game expects.
 <details>
 <summary><b>Does it work on an Old 3DS or 2DS?</b></summary>
 
-No. The game needs about 125 MB (the Wii's 88 MB of RAM plus the recompiled code),
-and an Old 3DS gives an application at most 96 MB. Its CPU is also three times slower
-than the New 3DS's.
+Experimentally, yes, with the same `.cia`: it sees at start which console it is on. An
+Old 3DS gives an application at most 96 MB, so there the game only takes the Wii memory
+it really uses (about 36 MB instead of 88) and gives some things up:
+
+- no sound, and large textures at half size;
+- it is **very slow**: 2–5 fps in the Azahar emulator. It has not been confirmed on a
+  real console yet.
+</details>
+
+<details>
+<summary><b>Why do the bushes, the lake and the flowers stand still?</b></summary>
+
+On the 3DS the scenery of the world map and the flowers in the courses are not animated,
+to save CPU time. An empty file `SD:/3ds/nsmbw/map_anim` turns the animations back on.
+</details>
+
+<details>
+<summary><b>Is it widescreen?</b></summary>
+
+Yes, 16:9 on Windows and on the 3DS, with no bars above and below. The 3DS screen is
+5:3, so there the picture is squeezed sideways by about 6%. For the old 4:3 layout put an
+empty file named `aspect_4_3` in the data folder (`SD:/3ds/nsmbw/` on the console).
 </details>
 
 <details>
 <summary><b>Why not a <code>.3dsx</code> for the Homebrew Launcher?</b></summary>
 
-A `.3dsx` only gets 64 MB. The `.cia`/`.cxi` ask for the New 3DS's extended memory
-mode (178 MB), which the game needs.
+A `.3dsx` only gets 64 MB. The `.cia`/`.cxi` ask for 96 MB on an Old 3DS and for the
+extended memory mode (178 MB) on a New one.
 </details>
 
 <details>

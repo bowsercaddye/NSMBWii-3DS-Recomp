@@ -1,7 +1,5 @@
 # makerom settings for the "full" .cia: like nsmbw3ds.rsf, plus the disc image
-# and REL image in the RomFS. The guest needs ~88 MiB of RAM on
-# top of ~30 MiB of recompiled code, so the title asks for the New 3DS 178 MiB
-# memory mode (SystemModeExt); it does not fit on an Old 3DS.
+# and REL image in the RomFS.
 
 BasicInfo:
   Title                   : NSMBW3DS
@@ -21,7 +19,7 @@ Option:
   FreeProductCode         : true
   MediaFootPadding        : false
   EnableCrypt             : false
-  EnableCompress          : true
+  EnableCompress          : false
 
 AccessControlInfo:
   CoreVersion                   : 2
@@ -34,7 +32,7 @@ AccessControlInfo:
     - DirectSdmcWrite
   IoAccessControl:
   MemoryType                    : Application
-  SystemMode                    : 64MB
+  SystemMode                    : 96MB
   SystemModeExt                 : 178MB
   CpuSpeed                      : 804MHz
   EnableL2Cache                 : true
@@ -197,7 +195,7 @@ AccessControlInfo:
 SystemControlInfo:
   SaveDataSize: 0KB
   RemasterVersion: 0
-  StackSize: 0x100000
+  StackSize: 0x40000
   Dependency:
     ac: 0x0004013000002402
     act: 0x0004013000003802

@@ -546,7 +546,7 @@ static DWORD WINAPI window_thread(LPVOID p)
     wc.lpszClassName = "nsmbw_pc";
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     RegisterClassA(&wc);
-    RECT r = {0, 0, 960, 684};
+    RECT r = {0, 0, 1216, 684};         /* 16:9 */
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     g_game_window = CreateWindowA("nsmbw_pc", "NSMBW recomp (PC debug)  -  frecce, Z=2/salto, X=1/corsa, C=scuoti, A, Invio=+",
                                   WS_OVERLAPPEDWINDOW | (p ? 0 : WS_VISIBLE), CW_USEDEFAULT, CW_USEDEFAULT,

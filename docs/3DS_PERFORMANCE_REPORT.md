@@ -1095,6 +1095,9 @@ trace stays on, because a crash report without a guest backtrace is hard to act
 on and nothing here has been run yet. `TRACE=0` is for measuring, and for once
 the build is stable. `tools/azahar_cpu_tl.sh` passes `TRACE` through.
 
+**Since 2026-12-22 the default is the other way round**: the ring is off, and
+`make TRACE=1` turns it on.
+
 All three configurations (default, `TRACE=1`, `TRACE=0`) compile clean under
 `-Wall -Wextra`; the dump sites compile out with the ring.
 

@@ -9,18 +9,31 @@
 #include <sys/stat.h>
 #include "platform.h"
 #include "runtime.h"
+#include "guest_ram.h"
 #include "ppc_context.h"   /* g_trace_ring: the profiler samples it */
 
 /* Recompiled code nests host calls as deep as the guest call stack. */
-u32 __stacksize__ = 1024 * 1024;
+u32 __stacksize__ = 256 * 1024;
 
-/* libctru splits free memory between the normal heap and linear memory. By
- * default the normal heap gets all but 32 MiB, ~110 MiB in New 3DS mode, but
- * its address range holds 96 MiB: on hardware the allocation fails and
- * libctru stops before main (svcBreak). The normal heap holds MEM1, decoded
- * textures, the GX ring and thread stacks; linear memory gets the rest
- * (~89 MiB: MEM2 and the GPU's buffers and textures). */
-u32 __ctru_heap_size = 50 * 1024 * 1024;
+/* The one title runs on both consoles: its header asks for 96 MiB on an Old 3DS
+ * (SystemMode) and 178 MiB on a New one (SystemModeExt), and what the system
+ * really gave decides the sizes here and all over the runtime (g_old3ds).
+ *
+ * The normal heap's address range holds 96 MiB (0x08000000-0x0E000000). Guest
+ * RAM takes the top 80 of them (guest_ram.c), so libctru's heap has to end
+ * below 0x08F00000. Linear memory holds the GPU's buffers and textures. */
+int g_old3ds;
+u32 __ctru_heap_size;
+u32 __ctru_linear_heap_size;
+
+void __real___system_allocateHeaps(void);
+void __wrap___system_allocateHeaps(void)
+{
+    g_old3ds = OS_KernelConfig->app_memtype < 6;   /* 6, 7: 124 and 178 MiB, New 3DS only */
+    __ctru_heap_size = (g_old3ds ? 8 : 14) * 1024 * 1024;
+    __ctru_linear_heap_size = (g_old3ds ? 13 : 40) * 1024 * 1024;
+    __real___system_allocateHeaps();
+}
 
 struct plat_sem { LightSemaphore s; };
 
@@ -292,12 +305,23 @@ static int is_new3ds(void)
     return n;
 }
 
-uint32_t plat_cpu_count(void) { return is_new3ds() ? 2 : 1; }
+uint32_t plat_cpu_count(void)
+{
+    return !is_new3ds() && rt_debug_flag("gx_core0") ? 1 : 2;      /* see plat_gx_thread_start */
+}
 
 int plat_gx_thread_start(void (*fn)(void *), void *arg, uint32_t stack_size)
 {
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    /* Old 3DS: borrow most of the system core for graphics */
+    if (!is_new3ds() && !rt_debug_flag("gx_core0") && R_SUCCEEDED(APT_SetAppCpuTimeLimit(80))) {
+        Thread s = create_thread(fn, arg, stack_size, prio, 1);
+        if (s) {
+            rt_log("gx: graphics thread on core 1 (80%%)");
+            return 0;
+        }
+    }
     Thread t = create_thread(fn, arg, stack_size, prio, is_new3ds() ? 2 : -2);
     rt_log("gx: graphics thread on core %d", t && is_new3ds() ? 2 : 0);
     return t ? 0 : -1;

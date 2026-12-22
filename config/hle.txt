@@ -16,6 +16,9 @@ ConfigMEM2_112MB     hle_nop
 RealMode             hle_RealMode
 _Z7OSFatal7GXColorS_PKc  hle_OSFatal   # log why the game gave up, then stop
 
+# --- picture (runtime/src/hle_os.c)
+SCGetAspectRatio     hle_SCGetAspectRatio   # 16:9 instead of 4:3 with bars
+
 # --- IOS client API (runtime/src/hle_ios.c)
 IOS_OpenAsync        hle_IOS_OpenAsync
 IOS_Open             hle_IOS_Open
@@ -61,3 +64,28 @@ DCFlushRangeNoSync   hle_nop
 DCStoreRangeNoSync   hle_nop
 ICInvalidateRange    hle_nop
 DCZeroRange          hle_DCZeroRange   # this one really does zero memory
+
+# --- Guest RAM on demand (runtime/src/guest_ram.c, Old 3DS build)
+# "wrap:name" keeps the recompiled function and calls name(c, original).
+memset               wrap:ram_memset
+0x802B9430           wrap:ram_ChildHeap      # EGG::ExpHeap::create(size, parent)
+0x8016E500           wrap:ram_ChildHeap      # the game's own: exp heap in a parent
+0x8016E630           wrap:ram_ChildHeap      # the game's own: frame heap in a parent
+0x801D3E30           wrap:ram_ExpAllocUsed   # AllocUsedBlockFromFreeBlock
+0x801D4210           wrap:ram_ExpRecycle     # RecycleRegion
+0x801D4510           wrap:ram_ExpResize      # MEMResizeForMBlockExpHeap
+0x801D4380           wrap:ram_ExpCreate      # MEMCreateExpHeapEx
+0x801D4B80           wrap:ram_FrmCreate      # MEMCreateFrmHeapEx
+0x801D4C40           wrap:ram_FrmAlloc       # MEMAllocFromFrmHeapEx
+0x801D4E80           wrap:ram_FrmRecord      # MEMRecordStateForFrmHeap
+0x801D4D60           wrap:ram_FrmFree        # MEMFreeToFrmHeap
+0x801D4F60           wrap:ram_FrmFree        # MEMFreeByStateToFrmHeap
+0x801D50B0           wrap:ram_FrmResize      # MEMResizeForMBlockFrmHeap
+0x800E5200           wrap:ram_NoTouch        # reserve a contiguous area by plugging every hole
+0x802BC120           wrap:ram_NoTouch        # EGG::Xfb buffer allocation
+0x802D3490           wrap:ram_NoTouch        # EGG::TextureBuffer::initialize (EFB copies)
+0x800EFB50           wrap:map_Calc           # world map model: per-frame calc (map_still.c)
+0x8016A1A0           wrap:map_CalcWorld      # m3d::mdl_c::calcWorld
+0x80169D90           wrap:map_MdlSetup       # m3d::mdl_c::setup
+0x80167A00           wrap:map_TexSrt         # m3d::anmTexSrt_c::process
+0x9350CEE0           wrap:flower_Exec        # course flowers and grass: execute

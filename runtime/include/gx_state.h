@@ -125,6 +125,8 @@ void gx_chan_color(const GXRawVertex *in, int ch, float out[4]);
 
 /* --- gx_texture.c */
 const GXTexture *gx_get_texture(int unit);
+const GXTexture *gx_get_texture_key(int unit);   /* pixels may have been dropped */
+void gx_texture_drop(const GXTexture *t);
 void gx_texture_invalidate(void);
 void gx_texture_frame(void);
 

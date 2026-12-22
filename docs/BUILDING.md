@@ -11,7 +11,7 @@ Every command runs from the project folder.
 1. [Install the tools](#1-install-the-tools)
 2. [Prepare the game](#2-prepare-the-game) (both platforms)
 3. [Windows](#3-windows)
-4. [New 3DS](#4-new-3ds)
+4. [3DS](#4-3ds)
 5. [Something went wrong?](#5-something-went-wrong)
 
 ---
@@ -79,11 +79,12 @@ build\pc\nsmbw_pc.exe
 Saves go to `%LOCALAPPDATA%\NSMBWii\`. Controls are in the
 [README](../README.md#controls).
 
-## 4. New 3DS
+## 4. 3DS
 
 > [!NOTE]
-> Only a **New** 3DS / 2DS with custom firmware (Luma3DS). The Old 3DS does not have
-> enough memory.
+> A 3DS / 2DS with custom firmware (Luma3DS), better a **New** one. The same `.cia` also
+> starts on an Old 3DS / 2DS, but that is experimental: very slow, no sound, smaller
+> textures.
 
 **① Open the devkitPro shell**: Start menu → *devkitPro* → **MSYS2**. Git Bash or
 PowerShell will not work. Go to the project folder (adjust the path):
@@ -97,7 +98,7 @@ cd /c/Users/YOURNAME/Documents/GitHub/NSMBWii-3DS-Recomp
 | Command | You get | Game data |
 |---|---|---|
 | `make cia-full` ⭐ | `nsmbw3ds_full.cia` (~375 MB) | **inside the CIA**: nothing else to copy. Do [step 3 ②](#3-windows) first, it is taken from `pcdata/` |
-| `make cia` | `nsmbw3ds.cia` (~16 MB) | on the SD card (see below) |
+| `make cia` | `nsmbw3ds.cia` (~27 MB) | on the SD card (see below) |
 | `make cxi` | `nsmbw3ds.cxi` | on the SD card; opens directly in Azahar |
 
 ```bash
@@ -136,7 +137,8 @@ It extracts the disc, recompiles, builds the `.cxi`, copies `game.iso` and
 `cpu_tl` switch file and tells you what to load. Steps whose output already
 exists are skipped, so it is safe to run again. By hand:
 
-1. *Emulation → Configure → System*: turn on **New 3DS mode**.
+1. *Emulation → Configure → System*: turn on **New 3DS mode** (off, the game runs as on
+   an Old 3DS).
 2. Set **CPU clock speed to 300%**. A real New 3DS runs at 804 MHz; at 100% Azahar
    emulates 268 MHz.
 3. *File → Install CIA…*, or *File → Load File…* for the `.cxi`.
@@ -152,7 +154,7 @@ exists are skipped, so it is safe to run again. By hand:
 | the log says `transform on the CPU (cpu_tl)` when you wanted the GPU | delete `cpu_tl` from the Azahar data folder; the script does this unless `CPU_TL=1` |
 | the PC build closes saying `game.iso` is missing | check `pcdata/game.iso` |
 | `bad header (rebuild with the same recompiler version)` | copy `rel_image.bin` again from `build/gen/` after recompiling |
-| "not enough memory" on 3DS | you started the `.3dsx`, or it is an Old 3DS |
+| "not enough memory" on 3DS | you started the `.3dsx`; use the `.cia` or `.cxi` |
 | very slow on 3DS | expected for now (see the [performance report](3DS_PERFORMANCE_REPORT.md)); in Azahar use 300% CPU |
 
 To boil a run's `log.txt` down to the handful of numbers that say whether it is

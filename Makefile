@@ -29,20 +29,25 @@ APP_TITLE       := NSMBW 3DS
 APP_DESCRIPTION := New Super Mario Bros. Wii static recompilation
 APP_AUTHOR      := nsmbw3ds
 
+# One program for the Old and the New 3DS: it sees at start how much memory it got
+# (platform_3ds.c). It has to fit the 96 MiB of an Old one, so the recompiled code
+# (27 MB) is built for size, and guest RAM is backed on demand (guest_ram.c).
+RSF         := config/nsmbw3ds.rsf
+OPT         := -O2 -DRT_LAZY_RAM -DRT_SMALL_CODE
+
 #---------------------------------------------------------------------------------
 ARCH    := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 
-CFLAGS  := -g -Wall -Wno-unused-label -O2 -std=gnu11 -mword-relocations \
+CFLAGS  := -g -Wall -Wno-unused-label $(OPT) -std=gnu11 -mword-relocations \
            -ffunction-sections $(ARCH)
 CFLAGS  += $(INCLUDE) -D__3DS__
 ifeq ($(TRACE),1)
 CFLAGS  += -DRT_TRACE_ENABLED
 endif
-# TRACE=0 drops the function-entry trace ring as well. It costs +12.5 %
-# instructions across the generated code (see RT_TRACE in ppc_context.h); the
-# cost is paid by default because a crash report without a guest backtrace is
-# hard to act on. Turn it off to measure, or once the build is stable.
-ifeq ($(TRACE),0)
+# The function-entry trace ring costs +12.5 % instructions across the generated
+# code (see RT_TRACE in ppc_context.h). It adds a guest backtrace to crash
+# reports: make TRACE=1 brings it back.
+ifneq ($(TRACE),1)
 CFLAGS  += -DRT_NO_TRACE
 endif
 # Per-primitive profiling timestamps. plat_time_us() is an SVC, so dropping
@@ -56,7 +61,8 @@ ifeq ($(NOPROF),1)
 CFLAGS  += -DRT_PROF_EVERY=0
 endif
 ASFLAGS := -g $(ARCH)
-LDFLAGS  = -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--gc-sections
+LDFLAGS  = -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--gc-sections \
+           -Wl,--wrap=__system_allocateHeaps
 
 LIBS    := -lcitro3d -lctru -lm
 LIBDIRS := $(CTRULIB)
@@ -89,12 +95,12 @@ export _3DSXFLAGS += --smdh=$(CURDIR)/$(TARGET).smdh
 all: $(BUILD)
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
-# .cxi / .cia ask for the New 3DS 178 MiB memory mode (config/nsmbw3ds.rsf);
+# .cxi / .cia ask for 96 MiB on an Old 3DS and 178 MiB on a New one (the .rsf);
 # a .3dsx only gets 64 MiB, too little for the Wii RAM. makerom: tools/bin.
 MAKEROM ?= $(CURDIR)/tools/bin/makerom.exe
 
 cxi: all
-	$(MAKEROM) -f cxi -o $(TARGET).cxi -rsf config/nsmbw3ds.rsf -target t -elf $(TARGET).elf -icon $(TARGET).smdh
+	$(MAKEROM) -f cxi -o $(TARGET).cxi -rsf $(RSF) -target t -elf $(TARGET).elf -icon $(TARGET).smdh
 
 cia: cxi
 	$(MAKEROM) -f cia -o $(TARGET).cia -content $(TARGET).cxi:0:0
@@ -121,6 +127,8 @@ clean:
 else
 #---------------------------------------------------------------------------------
 DEPENDS := $(OFILES:.o=.d)
+
+ppc_recomp_%.o: CFLAGS += -Os
 
 $(OUTPUT).3dsx: $(OUTPUT).elf $(OUTPUT).smdh
 $(OFILES_SOURCES) : $(HFILES)
