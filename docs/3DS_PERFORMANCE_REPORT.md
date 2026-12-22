@@ -1531,3 +1531,90 @@ What the floor does buy is headroom for a *drawn* 2D map: at 0/16 core 2 is
 full-detail frame and blitted on the flat ones would cost almost nothing of
 that, and the camera on the map is static except when the player moves
 between nodes. That path is untried.
+
+## 21. Cutting the guest: 20,400 stores a frame, and two controllers at odds
+
+Section 20 ended with the renderer at its floor and the guest holding the
+map to 13.9 fps. This section is what came off the guest.
+
+### The write-gather pipe
+
+`[stats]` now counts the stores as well as the bytes: **43.9 million stores
+in 2,100 frames, about 20,400 a frame** for 58 KiB. Every one of them was a
+four-byte burst that descended four calls -- `mmio_st32`, `gx_fifo_write32`,
+`fifo_put`, `stage_add` -- building a byte buffer on the way, then paid for a
+bounds test, a `host_ptr` lookup and a four-byte copy into guest memory, a
+per-byte draw-done scan, and a ring append with its own full test and wrap
+mask.
+
+Four changes, each measured on the flat map:
+
+| | logical fps | guest game code |
+|---|---|---|
+| per store, as before (`gx_block:1`) | 12.0 | 86% |
+| 256-byte blocks to the sniffer and ring | 14.9 | 79% |
+| + the copy into guest memory batched too | 15.0 | 74% |
+| + the fast path inlined into its callers | 15.0 | 68% |
+
+The frame rate saturates because of the rung structure below, but game code
+fell from 86% of core 0 to 68%, and at full detail from 51% to 38% -- about
+15 ms a frame. 1024-byte blocks measured the same as 256.
+
+The sniffer was rewritten as part of this. It shifted a 64-bit value and made
+two masked compares for every byte the guest pushed -- 58 KiB a frame, and a
+64-bit shift is several instructions on the 32-bit ARM11. A five-byte state
+machine costs one compare against 0x61 for the common byte, and is stricter
+in one way that matters: the old window anchored on any 0x61 four bytes back,
+so the value bytes of one BP write could be read as the opcode of another.
+
+Two things that did **not** work, recorded so they are not tried again.
+Switching the path off to price it hung twice: dropping the bytes parked
+every thread of the game in `SelectThread`, because the guest blocks in
+`OSReceiveMessage` on GX draw-done and the sniffer is what raises it; keeping
+the sniffer but cutting the feed to core 2 hung too, logging "0 frames in 2.0
+s", because `gfx_present` is called from `gfx_efb_copy` inside the command
+stream -- the ring is the frame clock. Timing it from the inside failed as
+well: sampling one call in 256 and scaling reported the path as 93% of core 0
+where game code was 87%, with one window at 481%, because `plat_time_us` is
+an SVC and costs more than the few dozen instructions it brackets.
+
+### The rung structure
+
+The guest advances one logical frame per whole number of VI retraces, so the
+rates available are 60/N: 30, 20, 15, 12, 10. The flat map sits between two
+of them -- `[frame] over 60/30/20/15/10/5/2 fps: 0 0 0 67 53 0 0, worst 67
+ms`, which is 67 frames of 120 at the 20 fps rung and 53 spilling to 4
+retraces. The average of 15.0 is that straddle, not a limit, and the next
+rung needs the guest frame under 50 ms against about 46 now.
+
+### Two controllers solving the same problem
+
+The map's frame target was 83,415 us -- 12 fps -- which was the rate it
+already held, so the thinning controller was never late and never cut
+anything. Raised to the 50 ms rung, with its floor lowered from 4/16 to 2/16,
+it walks itself down: `[q] 10920 primitives at 101 ms, target 50 ms: keeping
+2/16`.
+
+That exposed the real waste. Skipping protects the simulation's pace by
+dropping pictures; thinning protects it by drawing less of each one. Run
+together, the controller cut the map to 2/16 and the skipper then showed one
+frame in three of the result -- 15 logical frames a second delivered as 5.
+Only one of them adapts now.
+
+### Where the map stands
+
+| | logical fps | frames drawn | visible fps | primitives drawn |
+|---|---|---|---|---|
+| before | 8.4 | 34% | 2.9 | 3,734 |
+| defaults now | 11.5 | 100% | 11.5 | 1,491 |
+| `map_2d` | 15.0 | 100% | 15.0 | 150 |
+
+Four times the visible rate, and short of the 20-25 asked for. The guest is
+the wall: 48% game code, 21% idle and 30% blocked on core 2 at the default
+setting. The remaining lever large enough to matter is HLE for the GX SDK --
+`GXLoadTexMtxImm` is 18.1% of guest running time by itself and the hot GX
+calls together are about half -- which was worth nothing while core 2 was the
+critical path and is worth everything now that it is not. It needs
+`config/hle.txt`, hence regeneration of 100 MB of C, and FIFO encodings
+derived from what the game emits rather than guessed, because a wrong one
+hangs a console.

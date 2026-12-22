@@ -64,7 +64,14 @@ void rt_time_adapt(void);
  * clock:
  *   core 0, the guest:    PROF_AUDIO, PROF_IDLE, PROF_RINGFULL, PROF_GXSYNC
  *   core 2, the renderer: PROF_TL, PROF_SUBMIT, PROF_TEX, PROF_GPUWAIT
- * PROF_TEX is a part of PROF_SUBMIT, not a bucket beside it. rt_prof_frame
+ * PROF_TEX is a part of PROF_SUBMIT, not a bucket beside it.
+ *
+ * There is deliberately no bucket for the write-gather pipe. One was tried:
+ * plat_time_us is an SVC and costs more than the few dozen instructions of
+ * fifo_put, so sampling one call in 256 and scaling reported that path as
+ * 93% of core 0 where game code was 87%, with one window at 481%. A section
+ * too short to bracket has to be weighed by cutting it and watching the
+ * frame rate, not by timing it from the inside. rt_prof_frame
  * reports the two threads on two lines for this reason; the single line it
  * used to print subtracted core 2's time from core 0's wall clock and
  * reported a "game+rest" of -31%. */

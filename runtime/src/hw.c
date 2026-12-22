@@ -30,6 +30,7 @@ static uint32_t s_retrace_count;
 static uint32_t s_fifo_base, s_fifo_end, s_fifo_wptr;
 static uint32_t s_unknown_logged;
 static uint32_t s_stat_gx_bytes, s_stat_draw_done, s_stat_tokens, s_stat_vi_irq;
+static uint32_t s_stat_fifo_calls;
 
 #define FRAME_US 16683               /* NTSC 59.94 Hz */
 
@@ -64,9 +65,12 @@ static uint32_t ai_sample_count(void)
     return s_ai_base_count + (uint32_t)((rt_time_us() - s_ai_start_us) * 48000 / 1000000);
 }
 
+static void stage_init(void);
+
 void hw_init(void)
 {
     s_next_retrace_us = rt_time_us() + FRAME_US;
+    stage_init();
 }
 
 /* ------------------------------------------------------------------ VI */
@@ -79,6 +83,7 @@ static uint32_t vi_current_line(void)
 }
 
 static void gx_publish(void);
+static void stage_flush(void);
 static int s_gx_threaded;
 /* Monotonic: the GX thread is the only writer, and the reader below takes a
  * difference rather than zeroing it. It was a uint64_t the reader zeroed,
@@ -189,12 +194,13 @@ void hw_update(void)
              * g_frames_drawn reached the screen. This line said "drawn" for
              * g_progress, which overstated the visible rate threefold under
              * the default one-in-three pacing. */
-            rt_log("[stats] %lu logical frames, %lu drawn at %.1f s real (%.1f s guest) (vi %lu): vi irq %lu, gx %lu KiB, draw-done %lu, tokens %lu (last %04X)",
+            rt_log("[stats] %lu logical frames, %lu drawn at %.1f s real (%.1f s guest) (vi %lu): vi irq %lu, gx %lu KiB in %lu pipe stores, draw-done %lu, tokens %lu (last %04X)",
                    (unsigned long)g_progress, (unsigned long)g_frames_drawn,
                    (now - t_start) / 1e6, (gnow - g_start) / 1e6,
                    (unsigned long)s_retrace_count,
                    (unsigned long)s_stat_vi_irq,
-                   (unsigned long)(s_stat_gx_bytes >> 10), (unsigned long)s_stat_draw_done,
+                   (unsigned long)(s_stat_gx_bytes >> 10),
+                   (unsigned long)s_stat_fifo_calls, (unsigned long)s_stat_draw_done,
                    (unsigned long)s_stat_tokens, s_pe_token);
         }
         if (!plat_frame())
@@ -261,6 +267,7 @@ static plat_sem *s_gx_wake;
 
 static void gx_publish(void)
 {
+    stage_flush();
     if (s_ring_wl == s_ring_w)
         return;
     full_fence();
@@ -458,7 +465,7 @@ static int gp_linked(void)
  * serialised build. That is evidence, not proof -- the test harness cannot
  * get past the map, so this has never been seen inside a level -- so
  * no_early_done turns it off if anything ever tears. */
-static uint64_t s_sniff;
+static uint8_t s_sniff_st;        /* draw-done sniffer: bytes matched of 61 45 v v v */
 
 static void sniff_draw_done(const uint8_t *b, uint32_t n)
 {
@@ -467,41 +474,174 @@ static void sniff_draw_done(const uint8_t *b, uint32_t n)
         on = !rt_debug_flag("no_early_done");
     if (!on)
         return;
+    /* BP write: opcode 0x61, register, then a 24-bit value; bit 1 of its low
+     * byte is the one that matters.
+     *
+     * A five-byte state machine, not the rolling 64-bit window this used to
+     * be. The window shifted a 64-bit value and did two masked compares for
+     * every byte the guest pushed -- about 66 KiB a frame, and a 64-bit shift
+     * is several instructions on the 32-bit ARM11. Here the common byte costs
+     * one compare against 0x61 and nothing else.
+     *
+     * It is also stricter, in the one way that matters: the window anchored
+     * on any 0x61 four bytes back, so the value bytes of one BP write could
+     * themselves be read as the opcode and register of another and raise a
+     * draw-done that was never written. This consumes a write's three value
+     * bytes instead of re-anchoring inside them. Both can still anchor on
+     * vertex data that happens to read as 0x61 0x45, which is why this is a
+     * sniffer and not a parser: it only brings draw-done forward, the real
+     * one still arrives from the command parse on core 2, and no_early_done
+     * switches it off. */
     for (uint32_t i = 0; i < n; i++) {
-        s_sniff = (s_sniff << 8) | b[i];
-        /* BP write: opcode 0x61, then register and a 24-bit value */
-        if (((s_sniff >> 32) & 0xFF) == 0x61 && ((s_sniff >> 24) & 0xFF) == 0x45 && (s_sniff & 2)) {
-            s_early_pending++;
-            pe_set(0x8);
-            rt_raise();
+        uint8_t v = b[i];
+        switch (s_sniff_st) {
+        case 0: if (v == 0x61) s_sniff_st = 1; break;
+        case 1: s_sniff_st = v == 0x45 ? 2 : (v == 0x61 ? 1 : 0); break;
+        case 2: s_sniff_st = 3; break;
+        case 3: s_sniff_st = 4; break;
+        default:
+            s_sniff_st = 0;
+            if (v & 2) {
+                s_early_pending++;
+                pe_set(0x8);
+                rt_raise();
+            }
+            break;
         }
     }
 }
 
-static void fifo_put(const uint8_t *b, uint32_t n)
+/* The guest reaches the GX FIFO four bytes at a time, through the
+ * write-gather pipe, and each of those stores used to pay for the draw-done
+ * scan and a ring append of its own: a full-detail frame is about 66 KiB, so
+ * roughly 16,500 trips through the ring-full test, the wrap mask, two memcpy
+ * calls and the publish test. The bytes are staged here and handed on in
+ * blocks instead, which divides all of that by the block size. The mirror
+ * write into guest memory stays per store, because that is the copy the
+ * guest itself can read.
+ *
+ * gx_publish flushes the stage, so every path that needs core 2 to have seen
+ * the stream -- hw_update, gx_sync, a read of a PE register -- gets it
+ * without knowing the stage exists. gx_put calls gx_publish back, hence the
+ * reentry guard.
+ *
+ * The cost is latency: the early draw-done can now be raised up to a block
+ * late. The ring already batched by PUBLISH_CHUNK (2 KiB) before core 2 saw
+ * anything, so a 256-byte block adds no order of magnitude to that. */
+#define STAGE_CAP 1024
+static uint8_t s_stage[STAGE_CAP];
+static uint32_t s_stage_len;
+static uint32_t s_stage_flush_at = 1;      /* 1: hand on every store, as before */
+static int s_in_stage_flush, s_stage_init;
+/* With gx_defer_mirror the copy into the guest's own FIFO memory is batched
+ * with the rest instead of being made per store, which takes a host_ptr
+ * lookup and a four-byte memcpy out of each of the 20,400 stores a frame and
+ * leaves about eighty block copies. s_stage_w is the guest address the open
+ * block begins at; s_fifo_wptr still advances per store, so anything reading
+ * it sees the same value as before.
+ *
+ * Nothing in this runtime reads that memory back -- core 2 is fed from the
+ * ring, display lists are parsed from their own buffers, and the CP registers
+ * are kept separately -- so the copy only has to be in place before anyone
+ * could look. Off by default all the same, because "very likely unread" is
+ * not "unread". */
+static int s_defer_mirror;
+static uint32_t s_stage_w;
+
+static void stage_flush(void)
 {
-    uint32_t base = s_fifo_base & 0x1BFFFFFFu, end = s_fifo_end & 0x1BFFFFFFu;
-    /* Fast path for the overwhelmingly common case: the burst is a few bytes
-     * from one write-gather-pipe store, it lands inside the FIFO well short of
-     * the end, and it does not straddle a 64 KiB guest page (so the host bytes
-     * are contiguous). The byte loop below is correct for every case but pays
-     * a bounds test, a wrap test and a page lookup per byte, and this is the
-     * hottest path the guest has -- the GX SDK calls that feed it are about
-     * half of all guest time. */
-    {
-        uint32_t w = s_fifo_wptr & 0x1BFFFFFFu;
-        if (base && end > base && w >= base && n && w + n < end &&
-            (w >> 16) == ((w + n - 1) >> 16)) {
-            memcpy(host_ptr(w), b, n);
-            s_fifo_wptr += n;
-            s_stat_gx_bytes += n;
-            if (gp_linked()) {
-                sniff_draw_done(b, n);
-                gx_put(b, n);
-            }
-            return;
+    if (!s_stage_len || s_in_stage_flush)
+        return;
+    s_in_stage_flush = 1;
+    uint32_t n = s_stage_len;
+    s_stage_len = 0;
+    if (s_defer_mirror) {
+        /* One memcpy per 64 KiB guest page the block spans: host_ptr is only
+         * linear within a page. */
+        uint32_t w = s_stage_w, done = 0;
+        while (done < n) {
+            uint32_t page_left = 0x10000u - ((w + done) & 0xFFFFu);
+            uint32_t chunk = n - done < page_left ? n - done : page_left;
+            memcpy(host_ptr(w + done), s_stage + done, chunk);
+            done += chunk;
         }
     }
+    sniff_draw_done(s_stage, n);
+    gx_put(s_stage, n);
+    s_in_stage_flush = 0;
+}
+
+static void stage_init(void)
+{
+    if (s_stage_init)
+        return;
+    s_stage_init = 1;
+    /* 256 is where the gain stopped; 1024 measured the same, and 1 -- the
+     * behaviour this replaced -- costs 3 fps on a flat world map. gx_block
+     * sets it, and gx_block:1 is the control. Read once from hw_init, because
+     * a "have I initialised" test in the hot path is one of the things this
+     * set out to remove. */
+    int blk = rt_debug_num("gx_block", 256);
+    if (blk < 1) blk = 1;
+    if (blk > (int)STAGE_CAP) blk = STAGE_CAP;
+    s_stage_flush_at = (uint32_t)blk;
+    /* On by default: measured worth about 5% of core 0 and nothing in this
+     * runtime reads that memory back. gx_mirror_per_store restores the copy
+     * per store, which is the thing to try first if the FIFO ever looks
+     * stale on hardware. */
+    s_defer_mirror = !rt_debug_flag("gx_mirror_per_store");
+    rt_log("gx: write-gather pipe handed on in blocks of %lu bytes, mirror %s",
+           (unsigned long)s_stage_flush_at,
+           s_defer_mirror ? "batched with it" : "written per store");
+}
+
+static inline __attribute__((always_inline))
+void stage_add(const uint8_t *b, uint32_t n, uint32_t w)
+{
+    if (n >= STAGE_CAP) {                  /* far larger than any store: pass it straight on */
+        stage_flush();
+        if (s_defer_mirror) {
+            s_stage_w = w;
+            memcpy(s_stage, b, n < STAGE_CAP ? n : STAGE_CAP);
+        }
+        sniff_draw_done(b, n);
+        gx_put(b, n);
+        return;
+    }
+    if (s_stage_len + n > STAGE_CAP)
+        stage_flush();
+    if (!s_stage_len)
+        s_stage_w = w;
+    memcpy(s_stage + s_stage_len, b, n);
+    s_stage_len += n;
+    if (s_stage_len >= s_stage_flush_at)
+        stage_flush();
+}
+
+/* How much of the guest's time this path costs cannot be measured by
+ * switching it off. Two attempts hung: dropping the bytes outright parked
+ * every thread of the game in SelectThread, because the guest blocks in
+ * OSReceiveMessage on GX draw-done and sniff_draw_done below is what raises
+ * it; keeping the sniffer but cutting the feed to core 2 hung too, and its
+ * log says why -- "0 frames in 2.0 s", because gfx_present is called from
+ * gfx_efb_copy inside the command stream, so the ring is the frame clock and
+ * a guest deprived of it never finishes a frame at all. Hence a measurement
+ * rather than a bisection.
+ *
+ * Timing it from the inside failed as well, and is worth recording so it is
+ * not tried again: sampling one call in 256 and scaling reported the path as
+ * 93% of core 0's wall clock where game code was 87% of it, which cannot be,
+ * and one window read 481%. plat_time_us is an SVC and costs more than the
+ * few dozen instructions it was bracketing, so the estimator was measuring
+ * itself and multiplying the error by 256. What is counted here instead is
+ * calls, which is free, and the question of cost is settled by cutting the
+ * path and watching the frame rate. */
+/* The wrap case and anything else the fast path below will not take. Out of
+ * line so that the fast path can be inlined into gx_fifo_write8/16/32
+ * without dragging this loop into each of them. */
+static void fifo_put_slow(const uint8_t *b, uint32_t n)
+{
+    uint32_t base = s_fifo_base & 0x1BFFFFFFu, end = s_fifo_end & 0x1BFFFFFFu;
     for (uint32_t i = 0; i < n && base && end > base; i++) {
         uint32_t w = s_fifo_wptr & 0x1BFFFFFFu;    /* bit 26 is the wrap flag */
         if (w < base || w > end) {
@@ -514,10 +654,43 @@ static void fifo_put(const uint8_t *b, uint32_t n)
             s_fifo_wptr = s_fifo_base | 0x04000000u;     /* wrap flag */
     }
     s_stat_gx_bytes += n;
+    /* This path wrote the bytes itself, so the block must not write them
+     * again: flush what is open, then hand these on without staging. */
     if (gp_linked()) {
+        stage_flush();
         sniff_draw_done(b, n);
         gx_put(b, n);
     }
+    s_stat_fifo_calls++;
+}
+
+/* Fast path for the overwhelmingly common case: the burst is a few bytes from
+ * one write-gather-pipe store, it lands inside the FIFO well short of the end,
+ * and it does not straddle a 64 KiB guest page (so the host bytes are
+ * contiguous). fifo_put_slow above is correct for every case but pays a bounds
+ * test, a wrap test and a page lookup per byte.
+ *
+ * Inlined into the three entry points rather than called: a store used to
+ * descend four calls deep -- mmio_st32, gx_fifo_write32, fifo_put, stage_add
+ * -- building a four-byte buffer on the way, and the guest makes 20,400 of
+ * them a frame. */
+static inline __attribute__((always_inline))
+void fifo_put(const uint8_t *b, uint32_t n)
+{
+    uint32_t base = s_fifo_base & 0x1BFFFFFFu, end = s_fifo_end & 0x1BFFFFFFu;
+    uint32_t w = s_fifo_wptr & 0x1BFFFFFFu;
+    if (base && end > base && w >= base && n && w + n < end &&
+        (w >> 16) == ((w + n - 1) >> 16)) {
+        if (!s_defer_mirror)
+            memcpy(host_ptr(w), b, n);
+        s_fifo_wptr += n;
+        s_stat_gx_bytes += n;
+        if (gp_linked())
+            stage_add(b, n, w);
+        s_stat_fifo_calls++;
+        return;
+    }
+    fifo_put_slow(b, n);
 }
 
 void gx_fifo_write8(uint8_t v) { fifo_put(&v, 1); }

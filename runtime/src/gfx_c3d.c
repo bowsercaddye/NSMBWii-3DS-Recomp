@@ -2341,6 +2341,12 @@ static uint32_t s_thin_min = 2000;
  * the world name. See the init below for why it is scoped by weight. */
 static int s_flat;
 static uint32_t s_flat_min = 3000;
+/* How far the controller may thin. It stopped at 4/16 because below that the
+ * map lost its castle, but 4/16 was also chosen against a 12 fps target that
+ * it never had to work for. With a 20 fps target it needs the room: 2/16 is
+ * sparse, 0/16 is map_2d and leaves nothing, so 2 is the floor and
+ * thin_floor moves it. */
+static int s_thin_floor = 2;
 uint32_t g_gfx_prims_seen;            /* primitives offered this frame, dropped or not */
 static uint32_t s_prims_seen_last;
 
@@ -2351,11 +2357,20 @@ static uint32_t s_prims_seen_last;
  * available this early, and by that measure the title screen and a level
  * look the same -- both a couple of thousand primitives. They therefore
  * share the 30 target; the title settles around 20 of its own accord. */
+/* The world map's target. It was 83415 us -- 12 fps -- which was the rate the
+ * map could hold with all its geometry, and which therefore told the thinning
+ * controller it had already won: it never cut anything, because nothing was
+ * ever late. With the write-gather pipe batched the guest can carry about 20
+ * fps on this scene, so the target is what decides how much geometry has to
+ * go, and asking for 12 asks for none. 50 ms is the 20 fps rung; map_target_us
+ * moves it. */
+static uint32_t s_map_target_us = 50000;
+
 static uint32_t target_us(uint32_t prims)
 {
     if (prims < 1000)  return 33366;  /* loading screens and menus: 30 */
     if (prims < 9000)  return 33366;  /* a level, and the title screen: 30 */
-    return 83415;                     /* the world map: 12, drawn in full */
+    return s_map_target_us;           /* the world map */
 }
 static uint64_t s_step_due;
 
@@ -2377,12 +2392,19 @@ void gfx_present(void)
          * one while a frame is being skipped. Set frameskip to 1 to switch
          * the pacing off, or N > 1 to force a draw every Nth frame. */
         s_skip_n = rt_debug_num("frameskip", 0);
-        /* Off by default: dropping primitives to hit a frame-rate target
-         * fragments whatever it touches, and on the world map that cost the
-         * castle and left holes in the terrain. Correct pictures win. Put a
-         * file "auto_quality" in sdmc:/3ds/nsmbw/ to trade detail for the
-         * 60/30/20 targets instead. */
-        s_thin_auto = rt_debug_flag("auto_quality");
+        /* On by default now, which reverses the earlier call. It was off
+         * because thinning fragments what it touches -- on the world map it
+         * cost the castle and left holes in the terrain -- and a correct
+         * picture was judged worth more than the rate.
+         *
+         * What changed is the price. With the write-gather pipe batched the
+         * map holds 11.5 frames a second with every one of them drawn, where
+         * at full detail it manages 8.4 logical frames of which a third reach
+         * the screen: 2.9 fps. Four times the motion is no longer a trade
+         * against detail, it is a different order of thing, and a map that
+         * updates three times a second is not a correct picture of a game.
+         * "full_detail" puts it back. */
+        s_thin_auto = !rt_debug_flag("full_detail");
         /* Below this many primitives a scene is held to be limited by the
          * game's own logic rather than by drawing, and is left alone. It also
          * keeps gameplay out of it: a level is mostly ground the player
@@ -2390,6 +2412,10 @@ void gfx_present(void)
          * rate. Lower it (sdmc:/3ds/nsmbw/thin_min_prims) to let levels thin
          * towards 30 as well. */
         s_thin_min = (uint32_t)rt_debug_num("thin_min_prims", 2000);
+        s_map_target_us = (uint32_t)rt_debug_num("map_target_us", 50000);
+        s_thin_floor = rt_debug_num("thin_floor", 2);
+        if (s_thin_floor < 1) s_thin_floor = 1;   /* 0 would divide by zero below */
+        if (s_thin_floor > 15) s_thin_floor = 15;
         /* "gx_keep" pins the sixteenths of 3D geometry drawn and switches the
          * controller off (the whole of it sits under s_thin_auto, including
          * the reset to 16 on a scene change, so nothing puts the value back).
@@ -2419,6 +2445,21 @@ void gfx_present(void)
          * the map alone; raise map_2d_min if a level turns out to cross it. */
         s_flat = rt_debug_flag("map_2d");
         s_flat_min = (uint32_t)rt_debug_num("map_2d_min", 3000);
+        /* Thinning and skipping were each solving the same problem and
+         * halving what the other won. Skipping protects the simulation's pace
+         * by dropping pictures; thinning protects it by drawing less of each
+         * one. Run together on the thinned map, the controller cut geometry
+         * to 2/16 and the skipper then showed one frame in three of the
+         * result: 15 logical frames a second delivered as 5. With skipping
+         * off the same scene draws every frame at 11.5. So whichever is
+         * adapting, only one of them does.
+         *
+         * After s_thin_auto is read, not before: an earlier version tested it
+         * on the line above and got the initialiser rather than the setting,
+         * so full_detail would have switched thinning off and left skipping
+         * off with it. */
+        if (s_thin_auto && s_skip_n == 0)
+            s_skip_n = 1;                      /* 1: draw every frame */
         if (s_skip_n < 0)
             s_skip_n = 0;
     }
@@ -2497,7 +2538,7 @@ frame_done:
                 g_gfx_keep = 16;
                 grace = 0;
             }
-            if (took > want && g_gfx_keep > 4 && s_prims_seen_last >= s_thin_min) {
+            if (took > want && g_gfx_keep > s_thin_floor && s_prims_seen_last >= s_thin_min) {
                 if (++grace >= 8) { g_gfx_keep--; grace = 0;
                     rt_log("[q] %lu primitives at %lu ms, target %lu ms: keeping %d/16",
                            (unsigned long)s_prims_seen_last, (unsigned long)(took / 1000),
@@ -2529,6 +2570,18 @@ frame_done:
             uint64_t dur = now - prev_any;
             if (skipped) { s_dur_skip += dur; s_n_skip++; }
             else         { s_dur_drawn += dur; s_n_drawn++; }
+            /* Halve both once either side has 64 samples, so the comparison
+             * below is a moving average rather than the scene's whole
+             * history. Without this the evidence never aged: the thinning
+             * controller spends the first seconds of the world map cutting
+             * geometry, and the expensive frames from before it had finished
+             * outvoted every cheap one after, so the map went on dropping two
+             * frames in three long after drawing had stopped being what held
+             * it back -- 15 fps of logical frames shown as 5. */
+            if (s_n_drawn >= 64 || s_n_skip >= 64) {
+                s_dur_drawn /= 2; s_n_drawn /= 2;
+                s_dur_skip  /= 2; s_n_skip  /= 2;
+            }
         }
         prev_any = now;
         if (!s_step_due || now > s_step_due + 40 * (uint64_t)step)
