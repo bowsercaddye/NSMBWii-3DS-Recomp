@@ -205,6 +205,8 @@ typedef struct {
 
 static VtxPlan s_vplan[8];
 
+static int s_vtx_stats;   /* declared here: attr_ptr below gates a counter on it */
+
 /* pointer to attribute data: direct (in the stream) or indexed (array) */
 static const uint8_t *attr_ptr(const VtxPlan *pl, uint32_t type, const uint8_t **cur,
                                int array, uint32_t size)
@@ -222,7 +224,13 @@ static const uint8_t *attr_ptr(const VtxPlan *pl, uint32_t type, const uint8_t *
         index = (*cur)[0] << 8 | (*cur)[1];
         *cur += 2;
     }
-    g_last_index[array & 15] = index;   /* diagnostic, see g_vtx_stats[23] */
+    /* Feeds g_vtx_stats[23] (how often the attributes of one vertex share an
+     * index) and nothing else, so it is worth nothing unless vtx_stats asked
+     * for it -- and this is the hottest line in the renderer: three or four
+     * indexed attributes for each of 25,788 vertices is about 90,000 stores to
+     * a global every frame. */
+    if (s_vtx_stats > 0)
+        g_last_index[array & 15] = index;
     /* MEM1/MEM2 are contiguous on the host: read the attribute in place, off
      * the base this draw resolved once (see VtxPlan::abase). */
     return pl->abase[array] + index * pl->astride[array];
@@ -256,7 +264,6 @@ uint32_t g_vtx_stats[24];
  * and texcoord, the GPU could read its arrays directly and the per-vertex
  * rebuild on the CPU would be unnecessary -- so measure how often it does. */
 uint32_t g_last_index[16];
-static int s_vtx_stats;
 
 static void unpack_rgba(uint32_t c, float *out);
 

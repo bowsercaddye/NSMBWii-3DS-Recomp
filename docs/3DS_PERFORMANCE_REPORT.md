@@ -1391,3 +1391,83 @@ visible frames are fewer still.
 One caveat on all of it: every number here is Azahar's, and every scene here is
 the world map. `autoplay` presses buttons blind and never got past it, so
 nothing in this section was measured inside a level.
+
+## 19. Where core 2's 119 ms actually goes, and why 25-30 is not in Azahar
+
+Section 18 fixed the profiler. This section is the first decomposition taken
+with instruments that are all in the same clock, and it closes the question the
+previous three attempts left open.
+
+### The scene
+
+World map, `intro_fixed`, steady state: 8.4 logical fps, 33% of frames drawn,
+3,692 primitives and 25,788 vertices a frame, 530 display-list calls carrying
+503 KiB of commands. Core 2 is busy 100% of wall clock at 119 ms per logical
+frame; core 0 spends 51% in game code and is blocked 40% on a full ring. Core 2
+is therefore the only core whose work sets the frame rate -- making the guest
+faster while this holds changes nothing but the size of its wait.
+
+### The decomposition
+
+Six runs, 150 s each, one piece of the renderer removed in each:
+
+| removed | logical fps | core 2 ms/frame | saved |
+|---|---|---|---|
+| nothing | 8.4 | 119.3 | -- |
+| `rows_of` + conflict + upload | 9.7 | 104.1 | 15.2 |
+| texgen source block | 9.8 | 100.4 | 18.9 |
+| all of `tl_write_verts` | 10.2 | 93.1 | 26.2 |
+| all of `gfx_draw_raw` | 12.0 | 84.6 | 34.7 |
+| the whole renderer | 13.9 | 32.1 | 87.2 |
+
+So core 2's 119 ms is about **52 ms loading vertices, 35 ms submitting, and
+32 ms parsing commands**. Nothing in it exceeds 16%.
+
+### Three independent proofs that the target is out of reach here
+
+1. **Delete the renderer outright and the guest alone reaches 13.9 fps.** 25 fps
+   needs twice as much again from code that is not the renderer.
+2. **Total CPU work is about 190 ms a frame across the two cores** (119 on core
+   2, ~70 of real work on core 0). 25 fps is a 40 ms budget. That is 4.7x, and a
+   perfect two-core rebalance of the work that exists buys 1.25x.
+3. **The cost is diffuse.** Two targeted per-vertex optimizations -- hoisting the
+   constant matrix row bytes out of `tl_write_verts`, and gating the
+   `g_last_index` diagnostic store that ran about 90,000 times a frame on the
+   hottest line in the renderer -- are strictly less work per vertex and
+   measured 8.4 -> 8.5 fps, 119.3 -> 121.7 ms. Nothing. Both were kept: they
+   cost nothing either.
+
+Two things that sound like levers and are not. **The GPU cannot take the
+transform, because it already has it**: `[tl]` reports 3,692 of 3,692 primitives
+on the GPU transform path, zero on the CPU path, and the PICA draws in 0.2-0.7
+ms a frame while sitting 99.5% idle. And **HLE'ing the GX SDK does not help
+yet**: it is 51% of the guest's running time (`GXLoadTexMtxImm` 18.1% by itself,
+then `GXInvalidateTexAll` 7.5%, `__GXSetMatrixIndex` 6.4%,
+`GXLoadTexObjPreLoaded` 4.5%, `GXLoadPosMtxImm` 3.6%, and a long `GXSet*`
+tail), and `GXLoadTexMtxImm` in particular is an ideal HLE -- its payload is
+big-endian in guest RAM and big-endian in the FIFO, so it is a 48-byte copy
+instead of thirteen stores through the MMIO dispatch. But it emits the same
+FIFO bytes, so core 2 parses the same stream, and core 2 is the wall. It raises
+the ceiling of 13.9 fps; it does not raise 8.4.
+
+### What is left, and the one thing not yet tried
+
+Within this design the honest remaining headroom is a two-core split of the
+vertex work (1.25x, from proof 2) and the GX SDK HLE (worth nothing until the
+first lands). Neither, nor both, is 3x.
+
+The one number that has never been checked is the one that matters most. Core
+2 spends 119 ms a frame on 25,788 vertices and 503 KiB of command bytes: at 804
+MHz that is roughly 3,700 cycles per vertex, for reading about fifteen
+components, byte-swapping them, converting to float and storing 56 bytes.
+Native ARM11 code should want a few hundred. **The whole 4.7x deficit is the
+size of a plausible dynarec penalty**, and every figure in sections 16 to 19 is
+Azahar's. This is the cheapest experiment available and it has not been run:
+install `nsmbw3ds_full.cia` on the console and read `[prof]` off
+`sdmc:/3ds/nsmbw/log.txt`.
+
+Still true, and still the biggest gap in the evidence: every scene measured
+here is the world map. `autoplay` was given 360 s in this session and never
+left it -- the primitive count sat at 3,966 throughout -- so nothing in this
+report has been measured inside a level, which is the scene the frame-rate
+target is actually about.

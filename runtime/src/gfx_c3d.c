@@ -1804,6 +1804,21 @@ static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
     uint32_t rowof[3];
     for (int u = 0; u < nu; u++)
         rowof[u] = BITS(b->gen[u], 7, 5);
+    /* Matrix row bytes. Without a per-vertex matrix index every vertex of the
+     * primitive carries whatever the CP registers held when it began, so all
+     * four bytes are the same throughout and the work below -- four bounds
+     * checks and four indexings of texmtx[], for each of 25,788 vertices a
+     * frame -- produces one answer 25,788 times. rows_of() already skips past
+     * vertex 0 for the same reason. Computed once here; the per-vertex branch
+     * is kept for the draws that do carry an index. */
+    int const_mtx = !s_mtx_per_vertex && nverts > 0;
+    u8 cmtx[4];
+    if (const_mtx) {
+        cmtx[0] = tl_row(v[0].pnmtx);
+        for (int u = 0; u < nu; u++)
+            cmtx[1 + u] = b->mode[u] == 1 ? tl_row(v[0].texmtx[b->ds.unit_coord[u]])
+                                          : (u8)TL_IDENTITY;
+    }
     s_tl_verts[0] += nverts;
     if (b->mode[0] == 2 || b->mode[1] == 2 || b->mode[2] == 2)
         s_tl_verts[1] += nverts;
@@ -1824,10 +1839,12 @@ static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
             else { o->col[0] = b->mcol[0]; o->col[1] = b->mcol[1]; o->col[2] = b->mcol[2]; }
             o->col[3] = b->va ? vc[3] : b->mcol[3];
         }
-        o->mtx[0] = tl_row(in->pnmtx);
+        o->mtx[0] = const_mtx ? cmtx[0] : tl_row(in->pnmtx);
         for (int u = 0; u < nu; u++) {
             float *s = o->src[u];
-            o->mtx[1 + u] = b->mode[u] == 1 ? tl_row(in->texmtx[b->ds.unit_coord[u]]) : (u8)TL_IDENTITY;
+            o->mtx[1 + u] = const_mtx ? cmtx[1 + u]
+                          : (b->mode[u] == 1 ? tl_row(in->texmtx[b->ds.unit_coord[u]])
+                                             : (u8)TL_IDENTITY);
             if (b->mode[u] == 1) {
                 uint32_t g = b->gen[u], row = rowof[u];
                 s[2] = 1.0f;
