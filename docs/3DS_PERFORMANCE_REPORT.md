@@ -1471,3 +1471,63 @@ here is the world map. `autoplay` was given 360 s in this session and never
 left it -- the primitive count sat at 3,966 throughout -- so nothing in this
 report has been measured inside a level, which is the scene the frame-rate
 target is actually about.
+
+## 20. Drawing the world map flat, and the price of every sixteenth
+
+Section 19 priced the renderer by switching its stages off. This section
+prices the *scene* instead, by drawing less of it, which is the only lever
+that reaches the guest as well as core 2.
+
+`exp_drop` in `gx_vertex.c` already thins only perspective draws -- the HUD,
+the score and the world name are orthographic quads and dropping one in N of
+those deletes whole letters ("World" came back as "W r d"). So pinning the
+kept fraction to zero leaves exactly the two-dimensional part of the frame,
+which is what "make the map 2D" asks for. Two knobs were added for this:
+`gx_keep` (sixteenths, overriding the controller) and `map_2d` (the zero
+case, which `rt_debug_num` cannot express because it folds 0 into the
+default).
+
+World map, `intro_fixed`, 150 s each, steady state:
+
+| 3D geometry | primitives | vertices | core 2 ms | logical fps | frames drawn | visible fps | guest game code |
+|---|---|---|---|---|---|---|---|
+| 16/16 (all)   | 3,734 | 26,084 | 119 | 8.4  | 34%  | 2.9  | 51% |
+| 12/16         | 2,749 | 19,328 |  98 | 10.1 | 34%  | 3.4  | 62% |
+| 8/16          | 1,986 | 14,171 |  84 | 12.0 | 35%  | 4.2  | 73% |
+| 4/16          | 1,690 | 12,180 |  84 | 12.0 | 59%  | 7.1  | 73% |
+| 0/16 (map_2d) |   150 |    600 |  48 | 13.9 | 100% | 13.9 | 85% |
+
+Four things the table settles.
+
+**The guest is the wall, and it is at 14 fps.** Deleting every 3D primitive
+in the scene -- 26,084 vertices down to 600, core 2 from 119 ms to 48 and
+from 100% busy to 21% -- buys 8.4 to 13.9 logical fps and no more. This
+reproduces section 19's `gx_skip_all` figure of 13.9 by a completely
+different route, and the guest line says why: game code rises from 51% to
+85% of core 0 while time blocked on the GX thread falls from 40% to 0.
+Beyond 4/16 there is nothing left on core 2 to win.
+
+**`[dl]` does not move.** 530 display list calls and 503 KiB of commands a
+frame at 0/16, the same as at 16/16. The guest emits the whole scene
+whichever way this knob is set; only the consumer stops working. Any scheme
+that drops geometry in the renderer is bounded by that, and the bound is the
+13.9 above.
+
+**The visible rate is not the logical rate, and it moves further.** Under the
+default pacing the map draws one frame in three, so 8.4 logical fps is 2.9
+fps on the screen. Lighter frames are skipped less often as well as arriving
+sooner, so the two effects compound: 4/16 is only 1.4x the logical rate but
+2.4x the visible one, and 0/16 is 1.7x logical against 4.8x visible. This is
+the column a player would notice, and it is the one the controller does not
+optimise for.
+
+**Flat is not a map.** 150 primitives and 600 vertices remain, and they are
+the HUD, the score and the world name. The terrain, the paths, the castle,
+the player and the enemies are all perspective geometry and all of it goes.
+The switch is a measurement and a floor, not a presentable setting.
+
+What the floor does buy is headroom for a *drawn* 2D map: at 0/16 core 2 is
+79% idle and the GPU spends 0.4 ms a frame. A backdrop captured from one
+full-detail frame and blitted on the flat ones would cost almost nothing of
+that, and the camera on the map is static except when the player moves
+between nodes. That path is untried.

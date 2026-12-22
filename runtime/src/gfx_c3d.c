@@ -2336,6 +2336,11 @@ static uint32_t s_drawn, s_skipped;   /* frames drawn vs simulated only */
 int g_gfx_keep = 16;                  /* primitives kept per 16; 16 = all */
 static int s_thin_auto = 1;
 static uint32_t s_thin_min = 2000;
+/* "map_2d": draw no perspective geometry in a scene at or above s_flat_min
+ * primitives, leaving only the orthographic quads -- the HUD, the score and
+ * the world name. See the init below for why it is scoped by weight. */
+static int s_flat;
+static uint32_t s_flat_min = 3000;
 uint32_t g_gfx_prims_seen;            /* primitives offered this frame, dropped or not */
 static uint32_t s_prims_seen_last;
 
@@ -2385,6 +2390,35 @@ void gfx_present(void)
          * rate. Lower it (sdmc:/3ds/nsmbw/thin_min_prims) to let levels thin
          * towards 30 as well. */
         s_thin_min = (uint32_t)rt_debug_num("thin_min_prims", 2000);
+        /* "gx_keep" pins the sixteenths of 3D geometry drawn and switches the
+         * controller off (the whole of it sits under s_thin_auto, including
+         * the reset to 16 on a scene change, so nothing puts the value back).
+         * 16 is everything; 0 draws no perspective geometry at all, leaving
+         * only the orthographic quads -- the HUD, the score and the world
+         * name -- over an empty background. 0 is also the bound on what any
+         * "draw the map flat" scheme can buy, because exp_drop returns before
+         * a vertex is loaded or a draw submitted, so nothing downstream of it
+         * can be cheaper. */
+        int keep = rt_debug_num("gx_keep", -1);
+        if (keep >= 0) {
+            g_gfx_keep = keep > 16 ? 16 : keep;
+            s_thin_auto = 0;
+            rt_log("gfx: 3D geometry pinned at %d/16 (gx_keep)", g_gfx_keep);
+        }
+        /* rt_debug_num folds a value of 0 into its default -- every other
+         * caller reads 0 as "off" -- so keep = 0, the one setting worth
+         * naming, cannot be written as a number and gets a flag of its own.
+         *
+         * Scoped by primitive count rather than applied outright: pinned at
+         * 0 everywhere this deletes the perspective geometry of every scene,
+         * which on the world map is the map and in a level is the level. The
+         * threshold picks out scenes as heavy as the map (3,734 primitives a
+         * frame) and leaves menus and loading screens, which already hold
+         * their target, untouched. Autoplay has never reached a level, so
+         * what a level draws is unmeasured and the number below is set from
+         * the map alone; raise map_2d_min if a level turns out to cross it. */
+        s_flat = rt_debug_flag("map_2d");
+        s_flat_min = (uint32_t)rt_debug_num("map_2d_min", 3000);
         if (s_skip_n < 0)
             s_skip_n = 0;
     }
@@ -2438,6 +2472,12 @@ frame_done:
      * gx_vertex.c reads the flag for every primitive. */
     s_prims_seen_last = g_gfx_prims_seen;
     g_gfx_prims_seen = 0;
+    /* Decided on the count just finished, so a scene change costs one frame
+     * at the wrong setting and no more. */
+    if (s_flat) {
+        g_gfx_keep = s_prims_seen_last >= s_flat_min ? 0 : 16;
+        s_thin_auto = 0;
+    }
     if (!skipped) {
         /* Measure only drawn frames: a skipped one says nothing about how
          * long the picture takes to produce. */
