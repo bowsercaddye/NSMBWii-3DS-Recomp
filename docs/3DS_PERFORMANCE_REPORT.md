@@ -1290,3 +1290,104 @@ One unknown is worth settling before either: **every number in this report
 is Azahar's.** Its dynarec is not a New 3DS, and for a CPU-bound workload it
 may well be the faster of the two. The hardware rate is not known, and it is
 cheap to find out.
+
+## 18. Fixing the profiler, and the ceiling that fell out of it
+
+Sections 16 and 17 were built on two broken instruments, and both answers in
+section 17 were wrong because of it.
+
+**The sampler counted the idle spin as work.** `take_sample` credited the
+newest trace-ring entry whether or not a guest thread was runnable. Over half
+the wall clock had none, so the histogram was mostly the scheduler, and every
+real hotspot sat under it. Skipping samples taken with `OSCurrentThread == 0`,
+and adding a second histogram over the newest twelve distinct entries, changed
+the answer completely.
+
+**The flag directory was never fully cleared.** `run_exp.sh` cleared a
+hand-kept list that had not been updated, and `aud_per_frame` and `idle_sleep`
+were found left over from an earlier session. Any run before this one may have
+been contaminated; the "G_real, default flags" run of section 17 certainly
+cannot be trusted. The runner now clears everything that is not game data.
+
+With both fixed, the picture was not the one in section 17.
+
+### GXDrawDone serialises the whole pipeline
+
+The finish interrupt is raised by `hw_bp_event`, which the command processor
+calls -- and the command processor runs on the GX thread. So the guest could
+not be told the frame was done until the GX thread had drained all of it. The
+guest slept meanwhile, and because a sleeping thread leaves no runnable thread,
+that time was counted as idle rather than as a GX wait. `PROF_GXSYNC` read 0%
+throughout and was technically right, which is what made it so misleading.
+
+Raising the interrupt where the guest *emits* PE_DONE instead lets the two
+overlap. Idle went from 59% to 9%.
+
+This is a real correctness gamble, not a free win: the GX thread reads display
+lists and indexed vertex arrays straight out of guest RAM, and GXDrawDone is
+exactly the game's signal that it may reuse them. It is on by default because
+the map, its HUD and the menus are identical to the serialised build, but that
+is evidence rather than proof -- the harness cannot get past the world map, so
+it has never been seen inside a level. `no_early_done` turns it off.
+
+### Where the time actually went
+
+Steady state on the world map, from the `[prof]` line (the `[stats]` line is a
+cumulative average from boot and flatters the result by about 1.7x, because the
+early menus are cheap -- a trap worth avoiding):
+
+| build | logical fps | drawn | visible fps | idle |
+|---|---|---|---|---|
+| clean baseline | 6.2 | 34% | 2.1 | 59% |
+| one audio frame per video frame | 6.7 | 34% | 2.3 | 66% |
+| + overlap guest and renderer | 8.6 | 34% | 2.9 | 9% |
+| + bulk write-gather pipe | 8.6 | 34% | 2.9 | 8% |
+| drawing every frame | 3.5 | 100% | **3.5** | 5% |
+| **renderer removed entirely** | **13.9** | -- | -- | 12% |
+
+The last row is the number that matters. Even with a completely free renderer
+the guest alone caps at 13.9 fps. 25-30 fps is not reachable by making the
+renderer faster, because the renderer is not what is in the way.
+
+### Two approaches closed by measurement
+
+**The idle GPU cannot be used.** It draws for 0.7 ms a frame and is 99.5%
+idle, and a PICA200 would transform these vertex counts without noticing. But
+GX gives every attribute its own index and the PICA has one index per vertex,
+so the arrays can only be handed over when position, normal and texcoord agree.
+Measured in the heaviest scene: **7%**. The other 93% must be de-indexed on the
+CPU, which is exactly what is already done.
+
+**The per-vertex passes are not the cost.** With the renderer on the critical
+path, removing `tl_write_verts` entirely buys 7.8% and removing `rows_of` buys
+5.5%. Removing the whole renderer buys 26%. There is no single large item in
+it; the cost is spread across parse, decode, write and submit.
+
+### What is left, and how big it is
+
+The guest profile, with idle excluded, is about half GX SDK command emission:
+`GXLoadTexMtxImm` 10.7%, `GXLoadTexObjPreLoaded` 6.7%, `__GXSetMatrixIndex`
+4.8%, `__GXCalculateVLim` 4.6%, `GXInvalidateTexAll` 4.3%, `GXLoadPosMtxImm`
+3.9%, then a long tail of `GXSet*`. These are SDK functions whose whole job is
+to push bytes into the write-gather pipe. Making that path bulk was worth 1.12x;
+HLE'ing the functions themselves is worth perhaps another 1.2x and is the
+largest single item left on the guest side.
+
+The other imbalance is that the work is all on one core. In the heaviest scene
+the GX thread is 98% busy while the guest is blocked 74% on a full ring: core 2
+is pinned and core 0 is three-quarters idle. The per-vertex loops are pure and
+fixed-stride, so they can be split across both; that is worth perhaps 1.4x in
+GX-bound scenes. Neither of these, nor both together, closes a 7x gap.
+
+### The honest bound
+
+A drawn frame on the world map costs about 290 ms. 30 fps needs 33 ms. The
+guest half of that does not go away: with the renderer deleted outright the
+game still manages only 13.9 fps, and roughly half of what remains is nw4r
+scene-graph and animation work that belongs to the game itself. The realistic
+ceiling for this approach is in the low teens of logical frames per second, and
+visible frames are fewer still.
+
+One caveat on all of it: every number here is Azahar's, and every scene here is
+the world map. `autoplay` presses buttons blind and never got past it, so
+nothing in this section was measured inside a level.
