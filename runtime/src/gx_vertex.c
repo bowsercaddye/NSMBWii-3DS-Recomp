@@ -1173,6 +1173,83 @@ void gx_array_ranges(int vat, const uint8_t *data, uint32_t count, uint32_t *lo,
 }
 #endif
 
+#ifdef __3DS__
+/* Does a stage of this draw take its whole coordinate from an indirect lookup?
+ * Same terms as setup_indirect in gfx_c3d.c. */
+static int reads_indirect(void)
+{
+    uint32_t gen = g_gx.bp[BP_GENMODE], nind = BITS(gen, 16, 3);
+    if (!nind)
+        return 0;
+    for (uint32_t s = 0; s <= BITS(gen, 10, 4); s++) {
+        uint32_t ic = g_gx.bp[0x10 + s];
+        if (BITS(ic, 0, 2) < nind && !BITS(ic, 2, 2) && BITS(ic, 9, 4) >= 1 && BITS(ic, 9, 4) <= 3 &&
+            BITS(ic, 13, 3) >= 6 && BITS(ic, 16, 3) >= 6 && !BITS(ic, 20, 1))
+            return 1;
+    }
+    return 0;
+}
+
+/* The PICA has no lookup this general, so indirect coordinates are worked out
+ * per vertex. The game's light maps are one quad with a normal map as the
+ * indirect texture: four samples, all from the empty corners of the sphere, so
+ * no light ever reached them and every character came out black. A grid of
+ * TESS x TESS cells instead; the coordinate is interpolated across a cell and
+ * the falloff table is still read per pixel. */
+#define TESS 10
+static uint32_t tessellate(int prim, uint32_t *count)
+{
+    static GXRawVertex in[4];
+    memcpy(in, s_raw, sizeof in);
+    if (prim == 3) {                   /* strip order to going round */
+        in[2] = s_raw[3];
+        in[3] = s_raw[2];
+    }
+    uint32_t nv = (TESS + 1) * (TESS + 1), ni = TESS * TESS * 6;
+    if (nv > s_cap) {
+        s_cap = nv + 256;
+        s_verts = realloc(s_verts, s_cap * sizeof *s_verts);
+        s_raw = realloc(s_raw, s_cap * sizeof *s_raw);
+    }
+    if (ni > s_idx_cap) {
+        s_idx_cap = ni + 256;
+        s_idx = realloc(s_idx, s_idx_cap * sizeof *s_idx);
+    }
+    GXRawVertex *o = s_raw;
+    for (int y = 0; y <= TESS; y++) {
+        for (int x = 0; x <= TESS; x++, o++) {
+            float u = x / (float)TESS, v = y / (float)TESS;
+            float w[4] = {(1 - u) * (1 - v), u * (1 - v), u * v, (1 - u) * v};
+            *o = in[0];
+#define MIX(f) (in[0].f * w[0] + in[1].f * w[1] + in[2].f * w[2] + in[3].f * w[3])
+            for (int k = 0; k < 3; k++) {
+                o->pos[k] = MIX(pos[k]);
+                o->nrm[0][k] = MIX(nrm[0][k]);
+            }
+            for (int k = 0; k < 8; k++) {
+                o->tex[k][0] = MIX(tex[k][0]);
+                o->tex[k][1] = MIX(tex[k][1]);
+            }
+            for (int k = 0; k < 4; k++) {
+                o->col[0][k] = MIX(col[0][k]);
+                o->col8[0][k] = (uint8_t)(MIX(col8[0][k]) + 0.5f);
+            }
+#undef MIX
+        }
+    }
+    uint32_t *i = s_idx;
+    for (uint32_t y = 0; y < TESS; y++) {
+        for (uint32_t x = 0; x < TESS; x++) {
+            uint32_t a = y * (TESS + 1) + x, b = a + 1, c = b + TESS + 1, d = a + TESS + 1;
+            *i++ = a; *i++ = b; *i++ = c;
+            *i++ = a; *i++ = c; *i++ = d;
+        }
+    }
+    *count = nv;
+    return ni;
+}
+#endif
+
 void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
 {
     int vat = op & 7, prim = (op >> 3) & 7;    /* 0 quads,2 tris,3 strip,4 fan,5 lines,6 strip,7 points */
@@ -1197,6 +1274,8 @@ void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
         return;
     {
         PROF_SBEGIN(sub);
+        if (count == 4 && nidx == 6 && reads_indirect())
+            nidx = tessellate(prim, &count);
         int done = gfx_draw_raw(s_raw, count, s_idx, nidx,
                                 (pl->pnmtx_direct | pl->texmtx_direct) != 0);
         PROF_SEND(sub, PROF_SUBMIT);

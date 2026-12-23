@@ -758,11 +758,14 @@ typedef struct {
     int icoord, ss_s, ss_t, bias;
     int m[2][3], shift;          /* matrix rows and (17 - scale) */
     float inv_w, inv_h;          /* 1 / (stage texture size * 128) */
+    float k;                     /* scale of the matrix product */
     int gw, gh;                  /* indirect texture size */
     const uint32_t *tiled;       /* EFB copy: PICA tiled RGBA8, bottom-up */
     int tw, th;                  /* its power-of-two size */
     const uint32_t *rgba;        /* decoded texture: linear RGBA */
     int dw, dh;                  /* its (maybe halved) size */
+    int wrap_s, wrap_t;          /* 0 clamp, 1 repeat, 2 mirror */
+    uint64_t key;                /* decoded texture's key; 0: do not cache lookups */
 } IndUnit;
 
 typedef struct {
@@ -1295,6 +1298,7 @@ static void setup_indirect(IndUnit *iu, int stage, int map)
         iu->tiled = (const uint32_t *)g->tex.data;
         iu->tw = g->tex.width;
         iu->th = g->tex.height;
+        iu->key = 0;
     } else {
         const GXTexture *t = gx_get_texture(imap);
         if (!t)
@@ -1302,10 +1306,13 @@ static void setup_indirect(IndUnit *iu, int stage, int map)
         iu->rgba = t->rgba;
         iu->dw = t->width;
         iu->dh = t->height;
+        iu->key = t->key;
     }
     iu->gw = w;
     iu->gh = h;
     iu->icoord = icoord;
+    iu->wrap_s = (int)BITS(g_gx.bp[BP_TX_MODE0(imap)], 0, 2);
+    iu->wrap_t = (int)BITS(g_gx.bp[BP_TX_MODE0(imap)], 2, 2);
     uint32_t ss = g_gx.bp[0x25 + bt / 2] >> ((bt & 1) * 8);
     iu->ss_s = (int)BITS(ss, 0, 4);
     iu->ss_t = (int)BITS(ss, 4, 4);
@@ -1321,14 +1328,29 @@ static void setup_indirect(IndUnit *iu, int stage, int map)
     uint32_t simg = g_gx.bp[BP_TX_IMAGE0(map)];
     iu->inv_w = 1.0f / ((BITS(simg, 0, 10) + 1) * 128.0f);
     iu->inv_h = 1.0f / ((BITS(simg, 10, 10) + 1) * 128.0f);
+    iu->k = 1.0f / 8.0f * ldexpf(1.0f, -iu->shift);
     iu->on = 1;
 }
 
 /* indirect texel (x, y) in guest texels, as the (a, b, g) the TEV reads */
+static int ind_wrap(int x, int n, int mode)
+{
+    if (mode == 1 || mode == 2) {
+        int m = mode == 2 ? 2 * n : n;
+        x %= m;
+        if (x < 0)
+            x += m;
+        return x < n ? x : m - 1 - x;
+    }
+    return x < 0 ? 0 : x >= n ? n - 1 : x;
+}
+
 static void ind_texel(const IndUnit *iu, int x, int y, float out[3])
 {
-    x = x < 0 ? 0 : x >= iu->gw ? iu->gw - 1 : x;
-    y = y < 0 ? 0 : y >= iu->gh ? iu->gh - 1 : y;
+    /* The light maps' coordinates run from 0 to -1 in t and count on repeat:
+     * clamped, every lookup read the rim of the sphere, where no light falls. */
+    x = ind_wrap(x, iu->gw, iu->wrap_s);
+    y = ind_wrap(y, iu->gh, iu->wrap_t);
     if (iu->tiled) {
         int my = iu->th - 1 - y;
         uint32_t c = iu->tiled[((uint32_t)(my >> 3) * (iu->tw >> 3) + (x >> 3)) * 64 + morton8(x & 7, my & 7)];
@@ -1349,6 +1371,22 @@ static void ind_coord(const IndUnit *iu, const float *tc, float *s, float *t)
     float q = tc[2] != 0 ? tc[2] : 1.0f;
     float x = tc[0] / q / (float)(1 << iu->ss_s) * iu->gw - 0.5f;
     float y = tc[1] / q / (float)(1 << iu->ss_t) * iu->gh - 0.5f;
+    float k = iu->k;
+    /* The same grid of points reads the same normal map for every light of
+     * every light map, only through another matrix: keep what was read. */
+    static struct { uint64_t key; float x, y, ic[3]; } s_seen[512];
+    uint32_t slot = 0;
+    if (iu->key) {
+        union { float f; uint32_t u; } hx = {x}, hy = {y};
+        slot = ((hx.u * 2654435761u) ^ (hy.u * 2246822519u) ^ (uint32_t)iu->key) >> 7;
+        slot = (slot ^ (slot >> 9)) & 511;
+        if (s_seen[slot].key == iu->key && s_seen[slot].x == x && s_seen[slot].y == y) {
+            const float *v = s_seen[slot].ic;
+            *s = (iu->m[0][0] * v[0] + iu->m[0][1] * v[1] + iu->m[0][2] * v[2]) * k * iu->inv_w;
+            *t = (iu->m[1][0] * v[0] + iu->m[1][1] * v[1] + iu->m[1][2] * v[2]) * k * iu->inv_h;
+            return;
+        }
+    }
     int x0 = (int)floorf(x), y0 = (int)floorf(y);
     float fx = x - x0, fy = y - y0, a[3], b[3], c[3], d[3], ic[3];
     ind_texel(iu, x0, y0, a);
@@ -1360,7 +1398,12 @@ static void ind_coord(const IndUnit *iu, const float *tc, float *s, float *t)
         if (iu->bias & (1 << k))
             ic[k] -= 128.0f;
     }
-    float k = 1.0f / 8.0f * ldexpf(1.0f, -iu->shift);
+    if (iu->key) {
+        s_seen[slot].key = iu->key;
+        s_seen[slot].x = x;
+        s_seen[slot].y = y;
+        memcpy(s_seen[slot].ic, ic, sizeof ic);
+    }
     *s = (iu->m[0][0] * ic[0] + iu->m[0][1] * ic[1] + iu->m[0][2] * ic[2]) * k * iu->inv_w;
     *t = (iu->m[1][0] * ic[0] + iu->m[1][1] * ic[1] + iu->m[1][2] * ic[2]) * k * iu->inv_h;
 }
@@ -2916,6 +2959,40 @@ static uint32_t target_us(uint32_t prims)
 }
 static uint64_t s_step_due;
 
+/* "show_copies": the textures copied out of the EFB, over the picture. The
+ * characters are lit through two of these each, so what is in them decides
+ * whether Mario has any colour. */
+static void show_copies(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = rt_debug_flag("show_copies");
+    if (!on)
+        return;
+    int n = 0;
+    for (int i = 0; i < GPU_TEX_SLOTS && n < 40; i++) {
+        GpuTex *g = &s_gtex[i];
+        if (!g->used || !g->efb_copy || g->last_use + 4 < s_frame)
+            continue;
+        CVert *q = alloc_verts(6);
+        if (!q)
+            return;
+        static const float white[4] = {1, 1, 1, 1};
+        float x0 = -0.98f + (n % 10) * 0.19f, y0 = 0.75f - (n / 10) * 0.3f, x1 = x0 + 0.17f, y1 = y0 - 0.27f;
+        float s1 = (float)g->w / g->tex.width, t1 = (float)g->h / g->tex.height;
+        quad(q, y1, -x0, y0, -x1, -0.5f, 0, 0, s1, t1, white);
+        /* the screen is on its side: s runs along NDC y */
+        float ss[6] = {0, 0, s1, 0, s1, s1}, ts[6] = {0, t1, t1, 0, t1, 0};
+        for (int k = 0; k < 6; k++) {
+            q[k].tc[0][0] = ss[k];
+            q[k].tc[0][1] = ts[k];
+        }
+        C3D_TexBind(0, &g->tex);
+        draw_verts(q, 6);
+        n++;
+    }
+}
+
 void gfx_present(void)
 {
     g_gfx_prims_last = s_prims_cur;
@@ -3045,6 +3122,7 @@ void gfx_present(void)
         frag_forget();
         C3D_TexBind(0, &s_efb_tex);
         draw_verts(q, 6);
+        show_copies();
     }
     g_gfx_stage = 9;              /* present */
     if (s_in_frame) {
