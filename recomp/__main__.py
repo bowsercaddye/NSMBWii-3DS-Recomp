@@ -12,6 +12,7 @@ Produces in <out_dir>:
 import argparse
 import glob
 import os
+import re
 import struct
 import time
 
@@ -22,6 +23,9 @@ from .sigdb import load_dsy, match_functions
 from .symbols import build_symbols
 
 CHUNK = 800
+INLINE_INSNS = 12
+CALLS = re.compile(r"\b(?:f_[0-9A-F]{8}|hle_\w+|hook_\w+|skip_\w+|ppc_call_indirect|ppc_unimplemented\w*|setjmp|longjmp)\(")
+LEAF_CALL = re.compile(r"\bf_([0-9A-F]{8})\(c\)")
 
 
 def load_symbol_overrides(path):
@@ -118,9 +122,36 @@ def main():
     print(f"lifted in {time.time() - t0:.1f}s")
     print(lanes.run(bodies, opaque), f"in {time.time() - t0:.1f}s")
 
+    # Accessors, comparisons and other small leaves are called all over the
+    # game. A file that calls one gets its own copy to inline: the arguments
+    # then need no trip through the context.
+    leaves = {}
+    for fn in funcs:
+        body = bodies[fn.start]
+        if fn.start in opaque or fn.start in hle or fn.start in hooks or len(fn.insns) > INLINE_INSNS:
+            continue
+        text = "\n".join(body[1:])
+        if CALLS.search(text) or not body[0].startswith("void f_"):
+            continue
+        leaves[f"{fn.start:08X}"] = [body[0].replace("void f_", "RT_INLINE void i_", 1)] + \
+            [l for l in body[1:] if "RT_TRACE(" not in l and not l.startswith("\t/* ")]
+    print(f"{len(leaves)} leaves small enough to inline")
+
     unimpl = 0
     for k in range(0, len(funcs), CHUNK):
         lines = ['#include "ppc_funcs.h"', ""]
+        used = set()
+        for fn in funcs[k:k + CHUNK]:
+            for n, l in enumerate(bodies[fn.start]):
+                if n and "f_" in l:
+                    def direct(m):
+                        if m[1] not in leaves:
+                            return m[0]
+                        used.add(m[1])
+                        return f"i_{m[1]}(c)"
+                    bodies[fn.start][n] = LEAF_CALL.sub(direct, l)
+        for a in sorted(used):
+            lines += leaves[a]
         for fn in funcs[k:k + CHUNK]:
             if fn.start in names:
                 lines.append(f"/* {names[fn.start]} */")
