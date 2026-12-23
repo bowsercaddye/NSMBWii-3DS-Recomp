@@ -313,8 +313,8 @@ void snd_Delay(PPCContext *c, void (*orig)(PPCContext *))     { (void)orig; aux_
 /* The chip keeps real time, whatever has become of the game's own clock
  * (frame_clock in hle_os.c), so the sound library has to as well: a turn every
  * 30 ms, or as soon as the game lets it, for all the time since the last. A
- * turn costs an Old 3DS some 3 ms, however long the time it stands for; at
- * 15 ms a recording is no closer to the software mixer's than at 30. */
+ * turn costs about the same however long the time it stands for; at 15 ms a
+ * recording is no closer to the software mixer's than at 30. */
 #define DIRECT_US 30000u
 static void direct_turn(void)
 {

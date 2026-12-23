@@ -14,6 +14,7 @@
 #include <string.h>
 #include "runtime.h"
 #include "platform.h"
+#include "guest_ram.h"
 
 #include <sys/stat.h>
 #ifdef _MSC_VER
@@ -184,6 +185,74 @@ static int ios_seek(int fd, int32_t off, int whence)
 }
 
 /* ---------------------------------------------------------------- /dev/di */
+
+/* Short disc reads on an Old 3DS: the music, a block of 16 KB twice a second.
+ * The file service works on the core that the graphics thread keeps busy, so
+ * one takes long, and the game stood still meanwhile. A thread of its own waits
+ * for it here, and the game gets its answer when it comes, as on a Wii. */
+#define BG_READ 0x8000u
+static uint8_t *s_bg_buf;
+static plat_sem *s_bg_go;
+static volatile int s_bg;                  /* 0: nothing, 1: being read, 2: there */
+static struct { uint64_t off; uint32_t out, len, cb, usr; } s_bg_rd;
+
+static void bg_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        plat_sem_wait(s_bg_go);
+        iso_read_now(s_bg_rd.off, s_bg_buf, s_bg_rd.len);
+        s_bg = 2;
+        rt_raise();
+    }
+}
+
+int ios_reading(void) { return s_bg; }
+
+static void complete(uint32_t cb, uint32_t usr, int ret);
+
+void ios_poll(void)
+{
+    if (s_bg != 2)
+        return;
+    samples_skip(s_bg_rd.off, s_bg_rd.out, s_bg_buf, s_bg_rd.len);
+    guest_write(s_bg_rd.out, s_bg_buf, s_bg_rd.len);
+    s_bg = 0;
+    complete(s_bg_rd.cb, s_bg_rd.usr, 1);
+}
+
+/* 1: it is on its way */
+static int bg_read(uint32_t in, uint32_t out, uint32_t cb, uint32_t usr)
+{
+    static int on = -1;
+    uint32_t len = ld32(in + 4);
+    uint64_t off = (uint64_t)ld32(in + 8) << 2;
+    if (on < 0) {
+#ifdef __3DS__
+        on = g_old3ds && !rt_debug_flag("no_bg_read");
+#else
+        on = getenv("NSMBW_BG_READ") != NULL;
+#endif
+        if (on)
+            on = (s_bg_buf = malloc(BG_READ)) && (s_bg_go = plat_sem_create()) &&
+                 plat_service_thread_start(bg_thread, NULL, 16 * 1024) == 0;
+    }
+    while (s_bg) {                         /* in the order they were asked for */
+        if (s_bg == 1)
+            plat_sleep_us(100);
+        ios_poll();
+    }
+    if (!on || !len || len > BG_READ || samples_skip(off, out, NULL, len))
+        return 0;
+    s_bg_rd.off = off;
+    s_bg_rd.out = out;
+    s_bg_rd.len = len;
+    s_bg_rd.cb = cb;
+    s_bg_rd.usr = usr;
+    s_bg = 1;
+    plat_sem_post(s_bg_go);
+    return 1;
+}
 
 static int di_ioctl(uint32_t cmd, uint32_t in, uint32_t in_len, uint32_t out, uint32_t out_len)
 {
@@ -657,6 +726,11 @@ void hle_IOS_Ioctl(PPCContext *c)
 void hle_IOS_IoctlAsync(PPCContext *c)
 {
     int never = 0;
+    Fd *d = get_fd((int)c->r[3]);
+    if (d && d->type == DEV_DI && c->r[4] == 0x71 && bg_read(c->r[5], c->r[7], c->r[9], c->r[10])) {
+        c->r[3] = 0;
+        return;
+    }
     int ret = do_ioctl((int)c->r[3], c->r[4], c->r[5], c->r[6], c->r[7], c->r[8], &never);
     if (!never)
         complete(c->r[9], c->r[10], ret);

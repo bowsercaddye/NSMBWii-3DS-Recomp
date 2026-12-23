@@ -2870,7 +2870,19 @@ static int model_valid(Model *m)
 }
 
 /* 1: drawn. Only the first `have` bytes are at src, up to the end of the page. */
+static int draw_list(uint32_t addr, const uint8_t *src, uint32_t size, uint32_t have);
 int gfx_draw_list(uint32_t addr, const uint8_t *src, uint32_t size, uint32_t have)
+{
+    uint64_t w = g_prof_us[PROF_GPUWAIT];
+    PROF_PBEGIN(li);
+    int r = draw_list(addr, src, size, have);
+    PROF_PEND(li, PROF_LIST);
+    if (prof_t0_li)
+        g_prof_us[PROF_LIST] -= (g_prof_us[PROF_GPUWAIT] - w) * 8;
+    return r;
+}
+
+static int draw_list(uint32_t addr, const uint8_t *src, uint32_t size, uint32_t have)
 {
     static int allowed = -1;
     if (allowed < 0)
@@ -2902,10 +2914,15 @@ int gfx_draw_list(uint32_t addr, const uint8_t *src, uint32_t size, uint32_t hav
     Batch *b = &s_batch;
     int keep = s_state_ok && sig_matches(1);
     if (!keep) {
-        if (!tl_setup(b))
+        PROF_PBEGIN(st);
+        int ok = tl_setup(b);
+        if (ok) {
+            b->sp.on = 0;
+            tl_spec(b);
+        }
+        PROF_PEND(st, PROF_STATE);
+        if (!ok)
             return 0;
-        b->sp.on = 0;
-        tl_spec(b);
     }
     if (!b->sp.on || !gx_tl_can(pl, &b->sp))
         return 0;
@@ -2940,7 +2957,10 @@ int gfx_draw_list(uint32_t addr, const uint8_t *src, uint32_t size, uint32_t hav
         s_mstat[3]++;
         return 0;
     }
-    if (m->data && !model_valid(m)) {
+    PROF_PBEGIN(ck);
+    int same = !m->data || model_valid(m);
+    PROF_PEND(ck, PROF_CHECK);
+    if (!same) {
         /* what changes all the time is better read from its arrays */
         model_drop(m, 0);
         if (++m->changes > 1)
@@ -2959,12 +2979,14 @@ int gfx_draw_list(uint32_t addr, const uint8_t *src, uint32_t size, uint32_t hav
     m->last_use = s_frame;
 
     if (!keep) {
+        PROF_PBEGIN(st);
         tl_uniforms(b);
         apply_program(cached_program(&b->ds));
         apply_fragment_ops();
         set_scissor();
         sig_save();
         s_state_ok = 1;
+        PROF_PEND(st, PROF_STATE);
     }
     float cs[4];
     for (int k = 0; k < 4; k++)
@@ -3293,7 +3315,18 @@ static void clear_rect(int x0, int y0, int w, int h)
     draw_verts(q, 6);
 }
 
+static void efb_copy(uint32_t trigger);
 void gfx_efb_copy(uint32_t trigger)
+{
+    uint64_t w = g_prof_us[PROF_GPUWAIT];
+    PROF_PBEGIN(cp);
+    efb_copy(trigger);
+    PROF_PEND(cp, PROF_COPY);
+    if (prof_t0_cp && g_prof_us[PROF_GPUWAIT] >= w)        /* else a new window has begun */
+        g_prof_us[PROF_COPY] -= (g_prof_us[PROF_GPUWAIT] - w) * 8;
+}
+
+static void efb_copy(uint32_t trigger)
 {
     batch_flush();
     s_state_ok = 0;
@@ -3302,9 +3335,11 @@ void gfx_efb_copy(uint32_t trigger)
     int x0 = (int)BITS(tl, 0, 10), y0 = (int)BITS(tl, 10, 10);
     int w = (int)BITS(sz, 0, 10) + 1, h = (int)BITS(sz, 10, 10) + 1;
     begin_frame();
-    if (BITS(trigger, 14, 1))
+    if (BITS(trigger, 14, 1)) {
+        void gx_presented(void);         /* hw.c */
         gfx_present();
-    else
+        gx_presented();
+    } else
         copy_to_texture(x0, y0, w, h, (int)BITS(trigger, 9, 1), BITS(trigger, 3, 4) / 2 + (BITS(trigger, 3, 4) & 1) * 8);
     if (BITS(trigger, 11, 1)) {
         begin_frame();
@@ -3540,6 +3575,7 @@ frame_done:
         g_gfx_skip_frame = s_skip_n > 1 && (s_skip_ctr % (uint32_t)s_skip_n) != 0;
     }
     s_frame++;
+    g_prof_pic = !(s_frame & 7);
     g_progress++;
     g_gfx_stage = 0;
     /* the same window as the [prof] line, so the counters and the frame rate

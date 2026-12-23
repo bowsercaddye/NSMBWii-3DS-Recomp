@@ -2,12 +2,17 @@
  * accepts). All disc access in the game goes through /dev/di, which ends here. */
 #include <stdio.h>
 #include "runtime.h"
+#include "platform.h"
+#ifdef __3DS__
+#include <unistd.h>
+#endif
 
 static FILE *s_iso;
 static uint64_t s_part_data;   /* absolute offset of the game partition's data */
 
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 
+#ifndef __3DS__
 static int seek64(FILE *f, uint64_t off)
 {
 #ifdef _MSC_VER
@@ -16,12 +21,28 @@ static int seek64(FILE *f, uint64_t off)
     return fseeko(f, (off_t)off, SEEK_SET);
 #endif
 }
+#endif
 
 int iso_read_raw(uint64_t off, void *dst, uint32_t len)
 {
+#ifdef __3DS__
+    /* In one request. fread makes three of a block of music, and each waits
+     * for the system's services to have their turn: on an Old 3DS they share
+     * a core with the graphics thread. */
+    if (!s_iso || lseek(fileno(s_iso), (off_t)off, SEEK_SET) < 0)
+        return -1;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fileno(s_iso), (uint8_t *)dst + got, len - got);
+        if (n <= 0)
+            break;
+        got += (size_t)n;
+    }
+#else
     if (!s_iso || seek64(s_iso, off))
         return -1;
     size_t got = fread(dst, 1, len, s_iso);
+#endif
     if (got < len)   /* trimmed image: unused tail reads as zeros */
         memset((uint8_t *)dst + got, 0, len - got);
     return 0;
@@ -53,6 +74,13 @@ uint32_t iso_open_course(const char *path)
 }
 
 int iso_read(uint64_t off, void *dst, uint32_t len)
+{
+    while (ios_reading() == 1)             /* one file, one place in it */
+        plat_sleep_us(100);
+    return iso_read_now(off, dst, len);
+}
+
+int iso_read_now(uint64_t off, void *dst, uint32_t len)
 {
     for (int i = 0; i < s_nwatch; i++)
         if (off < s_watch[i].off + s_watch[i].len && s_watch[i].off < off + len && s_watch[i].part != ISO_PICTURE_FONT &&

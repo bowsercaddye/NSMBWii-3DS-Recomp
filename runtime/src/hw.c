@@ -252,8 +252,10 @@ static void gx_thread(void *arg)
         if (n > 65536)
             n = 65536;
         uint64_t t0 = plat_time_us();
+        PROF_BEGIN(gx);
         gx_feed(s_ring + off, n);
         s_gx_busy_us += plat_time_us() - t0;
+        PROF_END(gx, PROF_GX);
         full_fence();
         s_ring_r = r + n;
     }
@@ -309,6 +311,14 @@ void gx_sync(void)
         PROF_END(gs, PROF_GXSYNC);
     }
 }
+
+/* The renderer has handed a picture over: nothing of it is read from the
+ * game's memory any more. What it does next, clearing for the one after,
+ * begins with a wait for the GPU to draw this one: 20 ms on an Old 3DS, which
+ * the main loop used to wait as well. */
+static volatile uint32_t s_presents;
+void gx_presented(void) { full_fence(); s_presents++; }
+uint32_t gx_presents(void) { return s_presents; }
 
 /* has it still something to do? For a caller with better things to do than wait */
 int gx_busy(void)

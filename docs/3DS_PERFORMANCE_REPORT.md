@@ -149,13 +149,12 @@ during the first loading, 8 times in some runs. Compared with the mixer on Windo
 windows of the two recordings correlate at 0.94 (median, spectrum over time).
 
 The first version of this ran on a real Old 3DS on 23 December: 4 - 7 fps against 10 without
-sound, then a crash. Its log shows what Azahar cannot, the cache (16 KB, nothing behind it):
+sound, then a crash. What was done about it first:
 
-- 66 turns a second at 2.7 ms each for the voices alone, 15 - 20% of the time. All 96 voices
-  of the library, silent or not, were looked up in a list of 96 large records. They are now
-  found with one read (`s_at` in `voices.c`).
-- The game's own sound library comes on top, an estimated 3 ms a turn. It now runs every 30 ms
-  instead of 15: against the software mixer both recordings correlate the same (0.90).
+- All 96 voices of the library, silent or not, were looked up in a list of 96 large records.
+  They are now found with one read (`s_at` in `voices.c`).
+- The sound library runs every 30 ms instead of 15: against the software mixer both recordings
+  correlate the same (0.90).
 - The crash: at the end of a song the game moves the end of the voice, which could then be
   behind what had already been handed over. The copy went on until there was no memory. It now
   stops at each block the game loads, and a song whose end has been passed is over.
@@ -167,8 +166,25 @@ sound, then a crash. Its log shows what Azahar cannot, the cache (16 KB, nothing
 
 The frame rate in Azahar stays the same: there the game waits for the graphics anyway.
 
-**The new version has not been measured on a console yet**; an estimate from the log above is
-1 - 1.5 fps less than without sound.
+On the console this did not help: 6 - 6.5 fps, no crash, and in a course 25 turns a second of
+**15 - 25 ms each** (1.4 in Azahar), half of the time; 4 - 6 ms of them for the voices (0.12 in
+Azahar). In the menus, where the graphics thread has little to do, a turn took 0.9 ms. So the
+time most likely goes into waiting for the system's services: they run on core 1, 80% of which
+belongs to the graphics thread, and in Azahar they answer at once. In a course the sound asked
+for something 43 times a second, with the game waiting each time. Now:
+
+- `DSP_FlushDataCache` (36 a second) is a request to a service; the kernel does the same
+  directly (`to_memory` in `voices.c`).
+- `fread` made three requests of each block of music; it is one (`iso_read_raw`).
+- That one is waited for by a thread of its own while the game goes on (`bg_read` in
+  `hle_ios.c`; a file `no_bg_read` turns that off).
+
+The same log shows the game waiting 30 - 50 ms a picture for the graphics thread, which is
+busy for only 82 - 90 ms of 160. Part of that is the wait for the GPU before the next picture
+(about 20 ms): the game now goes on as soon as the last one is handed over (`gx_presented` in
+`hw.c`). Tested in Azahar with that wait put in by hand: no flashes, no trembling.
+
+**None of this has been measured on a console yet.**
 
 The sound library's step has to be as long as the real time. Counted as 3 ms, every sound
 lasted several times too long, and the game seemed frozen after "Select Players", where it
@@ -240,6 +256,7 @@ speed.
 | `[prof] N fps: ...` | frame rate and the share of each kind of work. The threads run at the same time, so shares overlap |
 | `[prof] guest thread blocked on the GX thread` | over 25%: graphics is the limit. Under 5%: the game is |
 | `[gx] N ms per VI frame on the GX thread` | how busy the graphics thread is |
+| `[gfx]` | what the graphics thread's time goes into, per picture. Models and copies are timed in one picture of eight |
 | `[sound]` | turns of the sound library, what each costs the game's core, and how much of it is `voices.c` |
 | `[tl]` | draws, primitives, and what fell back to the CPU |
 | `[models]` | models drawn from the cache, refused, rebuilt, checked again |

@@ -38,6 +38,9 @@ void guest_read(void *dst, uint32_t addr, uint32_t len);
 /* iso.c: unencrypted Wii disc image, game partition */
 int iso_open(const char *path);
 int iso_read(uint64_t part_offset, void *dst, uint32_t len);   /* partition-relative */
+int iso_read_now(uint64_t part_offset, void *dst, uint32_t len); /* for ios_poll's thread: iso_read lets that finish */
+void ios_poll(void);                                           /* answer a read that has come in */
+int ios_reading(void);                                         /* 1: one is under way */
 /* Which part of the opening the game last loaded files for. */
 enum { OPENING_BOOT, OPENING_TITLE, OPENING_MOVIE, OPENING_MAP };
 extern volatile int g_opening;
@@ -89,7 +92,10 @@ void rt_time_adapt(void);
  * clock:
  *   core 0, the guest:    PROF_AUDIO, PROF_IDLE, PROF_RINGFULL, PROF_GXSYNC
  *   core 2, the renderer: PROF_TL, PROF_SUBMIT, PROF_TEX, PROF_GPUWAIT
- * PROF_TEX is a part of PROF_SUBMIT, not a bucket beside it.
+ * PROF_TEX is a part of PROF_SUBMIT, not a bucket beside it. The renderer's
+ * whole time is PROF_GX; of it, PROF_LIST is spent on the models' lists, with
+ * PROF_STATE (setting up for them) and PROF_CHECK (have they changed?) inside,
+ * and PROF_COPY on copies out of the frame buffer and handing over a picture.
  *
  * There is deliberately no bucket for the write-gather pipe. One was tried:
  * plat_time_us is an SVC and costs more than the few dozen instructions of
@@ -101,7 +107,8 @@ void rt_time_adapt(void);
  * used to print subtracted core 2's time from core 0's wall clock and
  * reported a "game+rest" of -31%. */
 enum { PROF_TL, PROF_SUBMIT, PROF_TEX, PROF_AUDIO, PROF_GPUWAIT, PROF_IDLE,
-       PROF_RINGFULL, PROF_GXSYNC, PROF_SLOTS };
+       PROF_RINGFULL, PROF_GXSYNC,
+       PROF_GX, PROF_LIST, PROF_STATE, PROF_CHECK, PROF_COPY, PROF_SLOTS };
 #ifdef __3DS__
 uint64_t plat_time_us(void);
 extern uint64_t g_prof_us[PROF_SLOTS];
@@ -116,6 +123,11 @@ extern uint64_t g_prof_us[PROF_SLOTS];
 #define RT_PROF_EVERY 64
 #endif
 extern uint32_t g_prof_tick;
+/* Sections entered hundreds of times a picture: timed in one picture of eight */
+extern int g_prof_pic;
+#define PROF_PBEGIN(name) uint64_t prof_t0_##name = g_prof_pic ? plat_time_us() : 0
+#define PROF_PEND(name, slot) \
+    (prof_t0_##name ? (void)(g_prof_us[slot] += (plat_time_us() - prof_t0_##name) * 8) : (void)0)
 #if RT_PROF_EVERY
 #define PROF_SBEGIN(name) uint64_t prof_t0_##name = (g_prof_tick & (RT_PROF_EVERY - 1)) ? 0 : plat_time_us()
 #define PROF_SEND(name, slot) \

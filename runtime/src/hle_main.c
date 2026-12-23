@@ -65,6 +65,7 @@ extern uint32_t g_step_no, g_paint_no;
 
 void gx_picture_mark(void);
 int gx_busy(void);
+uint32_t gx_presents(void);
 int skip_picture(void);       /* frame_skip.c */
 int gx_pictures_behind(void);
 
@@ -122,13 +123,14 @@ void hle_main_step(PPCContext *c)
         g_vi_hurry = g_step_pacing && bank >= STEP_US;
         if (limit && bank < STEP_US)
             g_vi_due_us = t0 + (uint64_t)(STEP_US - bank);
+        uint32_t presents = gx_presents();
         CALL(800E46E0, 800E4E78);                     /* wait for the display, begin the picture */
         g_vi_hurry = 0;
         g_vi_due_us = 0;
         t1 = plat_time_us();
         t_wait += t1 - t0;
         t0 = t1;
-        while (gx_busy()) {                           /* until the last picture is over: see above */
+        while (gx_busy() && gx_presents() == presents) {   /* until the last picture is over: see above */
             rt_poll(c);                               /* time for the sound and the rest */
             plat_sleep_us(50);
         }

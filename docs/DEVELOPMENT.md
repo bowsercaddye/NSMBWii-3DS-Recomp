@@ -177,6 +177,7 @@ have to exist, empty. Those marked *N* hold a number.
 | `no_sig_split`, `no_need_mask`, `no_narrow_load`, `no_rev_read`, `no_gpu_color_texgen` | the same for smaller ones |
 | `cpu_tl` | all vertices transformed by the CPU |
 | `calc_always`, `light_always` | models and light maps worked out at every step, drawn or not |
+| `no_bg_read` | Old 3DS: the game waits for short disc reads again |
 | `one_step`, `max_steps` *N* | one step of the game per picture / at most N (New 3DS) |
 | `audio_sync` | mix the sound on the game's thread |
 | `no_early_done` | the game waits for the graphics of its own frame |

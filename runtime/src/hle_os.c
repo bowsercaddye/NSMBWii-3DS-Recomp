@@ -281,6 +281,7 @@ static uint64_t g_snd_us;
 #ifdef __3DS__
 uint64_t g_prof_us[PROF_SLOTS];
 uint32_t g_prof_tick;
+int g_prof_pic;
 #endif
 
 /* Called once per presented frame by the 3DS backend. Returns the number of
@@ -338,6 +339,12 @@ uint32_t rt_prof_frame(void)
            (unsigned long)s_bucket[0], (unsigned long)s_bucket[1], (unsigned long)s_bucket[2],
            (unsigned long)s_bucket[3], (unsigned long)s_bucket[4], (unsigned long)s_bucket[5],
            (unsigned long)s_bucket[6], (unsigned long)s_bucket[7]);
+    double pic = 1000.0 * n;
+    double own = (double)g_prof_us[PROF_GX] - g_prof_us[PROF_GPUWAIT];
+    rt_log("[gfx] graphics thread, ms a picture: %.1f working + %.1f waiting for the GPU; models %.1f (setup %.1f, checks %.1f), "
+           "copies %.1f, textures %.1f, all else %.1f",
+           own / pic, g_prof_us[PROF_GPUWAIT] / pic, g_prof_us[PROF_LIST] / pic, g_prof_us[PROF_STATE] / pic, g_prof_us[PROF_CHECK] / pic,
+           g_prof_us[PROF_COPY] / pic, g_prof_us[PROF_TEX] / pic, (own - g_prof_us[PROF_LIST] - g_prof_us[PROF_COPY]) / pic);
     if (g_snd_turns)
         rt_log("[sound] %.0f turns of the sound library a second, %.2f ms each, %.2f of them for the voices: %.0f%% of the time",
                g_snd_turns * 1e6 / total, g_snd_us / 1000.0 / g_snd_turns, g_prof_us[PROF_AUDIO] / 1000.0 / g_snd_turns,
@@ -463,7 +470,7 @@ static int idle_skip(void)
     last_g = g;
     if (credit > CREDIT_MAX_US)
         credit = CREDIT_MAX_US;
-    if (credit <= 0 || !hw_idle_skip_ok())
+    if (credit <= 0 || !hw_idle_skip_ok() || ios_reading())
         return 0;
     int64_t step = (int64_t)(hw_next_retrace_us() - g) + 1;
     if (step > IDLE_STEP_US)
@@ -1030,10 +1037,11 @@ static void check_interrupts(PPCContext *c)
     int snd = !snd_since && dsp_interrupt_pending();
     if (snd)
         snd_since = plat_time_us();
-    /* IOS replies first: requests complete when they are made (disc reads
-     * are synchronous), before any timer that ran out during a slow read.
+    /* IOS replies first: requests complete when they are made (all but short
+     * disc reads on an Old 3DS: ios_poll), before any timer that ran out during a slow read.
      * Otherwise the DVD library's timeout alarm can fire ahead of the reply
      * and it shows its fatal "An error has occurred" screen. */
+    ios_poll();
     if (s_cbq_head != s_cbq_tail) {
         run_callbacks(c);
         delivered = 1;

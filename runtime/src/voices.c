@@ -100,6 +100,22 @@ static uint32_t s_n_started, s_n_full, s_n_room, s_n_made, s_n_dry;
 static inline uint32_t index_of(uint32_t a) { return (a >> 4) * 14 + ((a & 15) > 2 ? (a & 15) - 2 : 0); }
 static inline uint32_t vaddr(uint32_t a) { return (a & 0x1FFFFFFFu) | 0x80000000u; }
 
+/* What the chip is to read has to be in memory. DSP_FlushDataCache asks a
+ * service to see to that, on the core that an Old 3DS shares with the graphics
+ * thread: 36 times a second, with the game waiting 3 ms for each. The kernel
+ * does it here and now. */
+static void to_memory(const void *p, uint32_t n)
+{
+#ifdef __3DS__
+    static int no;
+    if (!no && R_SUCCEEDED(svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)p, n)))
+        return;
+    if (!no++)
+        rt_log("[voices] the kernel does not flush the cache");
+#endif
+    DSP_FlushDataCache(p, n);
+}
+
 /* ---------------------------------------------------------- the sounds kept */
 
 static void sound_free(Sound *s)
@@ -217,7 +233,7 @@ static Sound *sound_get(const VoiceDesc *d, uint32_t rate)
         m.loop_at = head;
         m.loop_n = loop ? len : 0;
     }
-    DSP_FlushDataCache(m.data, m.bytes);
+    to_memory(m.data, m.bytes);
     s_bytes += m.bytes;
     s_n_made++;
     m.used = ++s_clock;
@@ -437,7 +453,7 @@ int voice_stream(VoiceDesc *d)
             return 1;
         }
         memcpy(to, host_ptr(vaddr(from >> 1)), bytes);
-        DSP_FlushDataCache(to, bytes);
+        to_memory(to, bytes);
         memset(w, 0, sizeof *w);
         w->data_vaddr = to;
         w->nsamples = n;
