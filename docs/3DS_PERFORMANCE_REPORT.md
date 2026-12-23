@@ -1860,9 +1860,12 @@ nothing is now put in front when the first one needs the buffer.
 **Light maps** needed a grid for their indirect quads and the wrap mode of the
 normal map; see the commit.
 
-**The menu and star coin list of the map** stand on black. The game submits none
-of the map's models while they are open; whether the original shows a still
-picture behind them has not been checked.
+**The map's menu sometimes stood on black.** The game copies the screen once when
+the menu opens and shows that still behind it. When textures went over their
+budget the least recently used entry was dropped, and a copy that had not been
+shown for three pictures could be it. A texture can be decoded again, a copy
+cannot. Copies now count as used for 600 frames longer, and the oldest one goes
+only when VRAM has no room for a new one.
 
 **Fog is not implemented.** The map sets linear fog (color DCFFFF) that by the
 registers starts at 16,700 units of a 20,000 unit view, so it can only touch the

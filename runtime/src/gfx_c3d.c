@@ -262,13 +262,24 @@ static void gtex_free(GpuTex *g)
     memset(g, 0, sizeof *g);
 }
 
+/* A texture can be decoded again; a copy of the screen exists nowhere else.
+ * The still picture behind the map's menu is copied once, and the menu may
+ * take several pictures to load its own textures before it first shows it. So
+ * copies count as used for this many frames longer than they were. */
+#define COPY_KEEP_FRAMES 600
+
+static uint32_t evict_age(const GpuTex *g)
+{
+    return g->last_use + (g->efb_copy ? COPY_KEEP_FRAMES : 0);
+}
+
 static GpuTex *gtex_alloc(void)
 {
     GpuTex *best = NULL;
     for (int i = 0; i < GPU_TEX_SLOTS; i++) {
         if (!s_gtex[i].used)
             return &s_gtex[i];
-        if (!best || s_gtex[i].last_use < best->last_use)
+        if (!best || evict_age(&s_gtex[i]) < evict_age(best))
             best = &s_gtex[i];
     }
     gtex_free(best);
@@ -279,13 +290,27 @@ static void evict_to_budget(void)
 {
     while (s_gtex_bytes > GPU_TEX_BUDGET) {
         GpuTex *old = NULL;
-        for (int i = 0; i < GPU_TEX_SLOTS; i++)
-            if (s_gtex[i].used && s_gtex[i].last_use + 2 < s_frame && (!old || s_gtex[i].last_use < old->last_use))
-                old = &s_gtex[i];
+        for (int i = 0; i < GPU_TEX_SLOTS; i++) {
+            GpuTex *g = &s_gtex[i];
+            if (g->used && evict_age(g) + 2 < s_frame && (!old || evict_age(g) < evict_age(old)))
+                old = g;
+        }
         if (!old)
             break;
         gtex_free(old);
     }
+}
+
+/* Makes room in VRAM for a new copy: the copy unused for longest goes. */
+static int evict_copy(void)
+{
+    GpuTex *old = NULL;
+    for (int i = 0; i < GPU_TEX_SLOTS; i++)
+        if (s_gtex[i].used && s_gtex[i].efb_copy && s_gtex[i].last_use + 2 < s_frame && (!old || s_gtex[i].last_use < old->last_use))
+            old = &s_gtex[i];
+    if (old)
+        gtex_free(old);
+    return old != NULL;
 }
 
 static inline uint32_t morton8(uint32_t x, uint32_t y)
@@ -2866,6 +2891,8 @@ static void copy_to_texture(int x0, int y0, int w, int h, int half, uint32_t cop
         int sk = tw > 256 || th > 256 ? 2 : 1;
         g = gtex_alloc();
         while (!C3D_TexInitVRAM(&g->tex, (u16)(pow2(tw) / sk), (u16)(pow2(th) / sk), GPU_RGBA8)) {
+            if (evict_copy())
+                continue;
             sk *= 2;
             if (pow2(tw) / sk < 8 || pow2(th) / sk < 8 || sk > 8) {
                 static int warned;
