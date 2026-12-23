@@ -246,9 +246,411 @@ static Parser s_dl_parser[6];
 static uint8_t *s_dl_buf[6];
 static uint32_t s_dl_cap[6];
 
+#ifdef __3DS__
+/* ------------------------------------------------- retained display lists
+ * The game's models are display lists that never change: on the world map 122
+ * lists hold all 10,800 primitives, and list bytes and vertex arrays alike are
+ * identical from frame to frame. (An earlier measurement put it at 54% of
+ * primitives and closed this idea; it was wrong.) Decoding them again every
+ * frame was most of the renderer's time, and thinning the map to a fraction
+ * of its triangles was how the frame rate survived it.
+ *
+ * So a list of draws seen twice with the same bytes is decoded once into GPU
+ * vertices and kept. The vertices are in model space and the matrices are
+ * uniforms, so a moving object or camera changes nothing in them. After that
+ * the list costs one state setup and one draw call, whatever its size.
+ *
+ * Kept lists may hold draws and indexed XF loads (skinned models load their
+ * matrices between draws); anything else sends a list down the parser. What a
+ * vertex was made from is the list, the arrays it indexes and the state in
+ * RLFormat. State is compared exactly. Memory is checked by sample once a
+ * frame and in full every sixteenth, staggered, as textures are: the CPU
+ * animating a mesh rewrites all of it, which no sample misses. A list that
+ * fails is dropped and left to the parser for a while, longer each time.
+ *
+ * "no_rlist" turns the whole thing off; "no_rl_cull" draws kept lists that lie
+ * outside the view too. */
+#define RL_SETS 256
+#define RL_WAYS 4
+#define RL_ARRAYS 13
+enum { RL_FREE, RL_SEEN, RL_READY, RL_BAD };
+
+typedef struct {
+    uint8_t state, strikes;
+    uint32_t addr, size, cpkey;
+    uint32_t hash, sample;       /* of the bytes behind it, in full and sampled */
+    uint32_t used, checked;      /* frames */
+    uint32_t retry;              /* BAD: frame to try again */
+    struct { uint32_t addr, len; } mem[RL_ARRAYS];
+    uint32_t nmem;
+    RLMesh mesh;
+} RList;
+
+static RList *s_rl;
+static int s_rl_on = -1, s_rl_cull = 1;
+static uint32_t s_rl_built_frame, s_rl_built_prims;
+/* drawn, prims drawn, culled, prims culled, built, changed, refused, no room */
+static uint32_t s_rl_stat[8];
+
+static int rl_mem_ok(uint32_t addr, uint32_t len)
+{
+    addr &= 0x3FFFFFFF;
+    return len <= 0x800000 && ((addr < 0x01800000 && addr + len <= 0x01800000) ||
+                               (addr >= 0x10000000 && addr + len <= 0x14000000));
+}
+
+static uint32_t rl_hash(uint32_t h, const uint8_t *p, uint32_t n)
+{
+    uint32_t w;
+    for (; n >= 4; n -= 4, p += 4) {
+        memcpy(&w, p, 4);
+        h = (h ^ w) * 16777619u;
+        h ^= h >> 17;
+    }
+    while (n--)
+        h = (h ^ *p++) * 16777619u;
+    return h;
+}
+
+/* eight 32-byte slices, first and last bytes included */
+static uint32_t rl_sample(uint32_t h, const uint8_t *p, uint32_t n)
+{
+    if (n <= 512)
+        return rl_hash(h, p, n);
+    uint32_t step = ((n - 32) / 7) & ~3u;
+    for (int i = 0; i < 7; i++)
+        h = rl_hash(h, p + step * (uint32_t)i, 32);
+    return rl_hash(h, p + n - 32, 32);
+}
+
+static uint32_t rl_mem_hash(const RList *e, int full)
+{
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < e->nmem; i++) {
+        const uint8_t *p = (const uint8_t *)host_ptr(e->mem[i].addr | 0x80000000u);
+        h = full ? rl_hash(h, p, e->mem[i].len) : rl_sample(h, p, e->mem[i].len);
+    }
+    return h;
+}
+
+/* the vertex format, and the base and stride of each array it indexes */
+static uint32_t rl_cpkey(void)
+{
+    static uint32_t gen, fmt;
+    if (gen != g_gx_vfmt_gen) {
+        gen = g_gx_vfmt_gen;
+        fmt = rl_hash(2166136261u, (const uint8_t *)g_gx.cp_vat, sizeof g_gx.cp_vat);
+        fmt = (fmt ^ g_gx.cp_vcd_lo) * 16777619u;
+        fmt = (fmt ^ g_gx.cp_vcd_hi) * 16777619u;
+    }
+    uint32_t h = fmt;
+    for (int a = 0; a < 12; a++) {
+        uint32_t t = a < 4 ? BITS(g_gx.cp_vcd_lo, 9 + 2 * a, 2) : BITS(g_gx.cp_vcd_hi, 2 * (a - 4), 2);
+        if (t >= 2) {
+            h = (h ^ g_gx.cp_array_base[a]) * 16777619u;
+            h = (h ^ g_gx.cp_array_stride[a] ^ (uint32_t)a << 8) * 16777619u;
+        }
+    }
+    return h;
+}
+
+static void rl_fail(RList *e)
+{
+    gfx_rl_free(&e->mesh);
+    if (e->strikes < 6)
+        e->strikes++;
+    e->state = RL_BAD;
+    e->retry = g_progress + (16u << e->strikes);
+}
+
+/* Decode a list into e->mesh. The state gfx_rl_setup read is current.
+ * 1 built, 0 cannot be kept, -1 no memory now. */
+static int rl_build(RList *e, const uint8_t *src, const RLFormat *f)
+{
+    uint32_t lo[16], hi[16], pos = 0, run = 0;
+    int in_run = 1;
+    for (int a = 0; a < 16; a++) { lo[a] = ~0u; hi[a] = 0; }
+    gfx_rl_build_begin();
+    while (pos < e->size) {
+        uint8_t op = src[pos];
+        if (op == 0) { pos++; continue; }
+        if (op >= 0x20 && op < 0x40 && !(op & 7)) {
+            if (pos + 5 > e->size)
+                return 0;
+            if (!in_run) { run = pos; in_run = 1; }
+            pos += 5;
+            continue;
+        }
+        if (op < 0x80 || op >= 0xC0 || pos + 3 > e->size)
+            return 0;
+        uint32_t count = (uint32_t)src[pos + 1] << 8 | src[pos + 2];
+        uint32_t n = count * gx_vertex_size(op & 7);
+        if (pos + 3 + n > e->size)
+            return 0;
+        if (in_run) {
+            gfx_rl_build_part(run, pos - run);
+            in_run = 0;
+        }
+        const GXRawVertex *v;
+        const uint32_t *idx;
+        uint32_t nidx;
+        int per;
+        if (n && gx_decode_primitive(op, src + pos + 3, count, &v, &idx, &nidx, &per)) {
+            if (!gfx_rl_build_prim(v, count, idx, nidx, per))
+                return 0;
+            gx_array_ranges(op & 7, src + pos + 3, count, lo, hi);
+        }
+        pos += 3 + n;
+    }
+    if (in_run && run)                       /* loads after the last draw */
+        gfx_rl_build_part(run, pos - run);
+    e->mem[0].addr = e->addr;
+    e->mem[0].len = e->size;
+    e->nmem = 1;
+    for (int a = 0; a < 12; a++) {
+        if (hi[a] <= lo[a])
+            continue;
+        uint32_t base = g_gx.cp_array_base[a] + lo[a];
+        if (!rl_mem_ok(base, hi[a] - lo[a]))
+            return 0;
+        e->mem[e->nmem].addr = base;
+        e->mem[e->nmem++].len = hi[a] - lo[a];
+    }
+    int r = gfx_rl_build_end(&e->mesh, f);
+    if (r <= 0)
+        return r;
+    e->hash = rl_mem_hash(e, 1);
+    e->sample = rl_mem_hash(e, 0);
+    e->checked = g_progress;
+    e->state = RL_READY;
+    s_rl_built_prims += e->mesh.nprims;
+    s_rl_stat[4]++;
+    return 1;
+}
+
+/* the indexed XF loads in a stretch of a list; 1 if a post matrix was loaded */
+static int rl_run_loads(const uint8_t *p, uint32_t n)
+{
+    int post = 0;
+    while (n) {
+        if (n < 5 || p[0] == 0) { p++; n--; continue; }
+        uint32_t v = be32(p + 1);
+        xf_indexed_load(p[0] & 0xF8, v);
+        post |= (v & 0xFFF) + ((v >> 12) & 15) >= 0x500;
+        p += 5;
+        n -= 5;
+    }
+    return post;
+}
+
+/* the mesh nothing has drawn for longest, if that is half a second or so */
+static void rl_evict_one(void)
+{
+    RList *old = NULL;
+    for (int i = 0; i < RL_SETS * RL_WAYS; i++)
+        if (s_rl[i].state == RL_READY && g_progress - s_rl[i].used > 10 && (!old || s_rl[i].used < old->used))
+            old = &s_rl[i];
+    if (old) {
+        gfx_rl_free(&old->mesh);
+        old->state = RL_FREE;
+    }
+}
+
+static int rlist_try(uint32_t addr, uint32_t size);
+
+/* Draws a READY entry's mesh, or its twin for the material now set. */
+static int rl_draw(RList *set, RList *e, const uint8_t *src)
+{
+    RLFormat f;
+    if (!gfx_rl_setup(&f)) {
+        s_rl_stat[6]++;
+        rl_fail(e);
+        return 0;
+    }
+    if (memcmp(&f, &e->mesh.fmt, sizeof f)) {
+        /* the same shape under another material: keep one mesh for each */
+        RList *m = NULL, *w = NULL;
+        for (int i = 0; i < RL_WAYS; i++) {
+            RList *c = &set[i];
+            if (c->state == RL_READY && c->addr == e->addr && c->size == e->size && c->cpkey == e->cpkey &&
+                !memcmp(&f, &c->mesh.fmt, sizeof f)) { m = c; break; }
+            if (c->state == RL_FREE || g_progress - c->used > 30)
+                w = c;
+        }
+        if (!m) {
+            if (!w) {
+                s_rl_stat[6]++;
+                return 0;
+            }
+            gfx_rl_free(&w->mesh);
+            memset(w, 0, sizeof *w);
+            w->addr = e->addr;
+            w->size = e->size;
+            w->cpkey = e->cpkey;
+            if (rl_build(w, src, &f) <= 0) {
+                memset(w, 0, sizeof *w);
+                s_rl_stat[6]++;
+                return 0;
+            }
+            m = w;
+        } else if (m->checked != g_progress) {
+            m->checked = g_progress;
+            if (rl_mem_hash(m, 0) != m->sample) {
+                s_rl_stat[5]++;
+                rl_fail(m);
+                return 0;
+            }
+        }
+        e = m;
+        e->used = g_progress;
+    }
+    gfx_rl_uniforms();
+    for (uint32_t i = 0; i < e->mesh.nparts; i++) {
+        const RLPart *p = &e->mesh.parts[i];
+        if (p->cmd_len && rl_run_loads(src + p->cmd_off, p->cmd_len))
+            gfx_rl_uniforms();
+        gfx_rl_draw_part(&e->mesh, p);
+    }
+    gfx_rl_done(&e->mesh);
+    g_gfx_prims_seen += e->mesh.nprims;
+    s_rl_stat[0]++;
+    s_rl_stat[1] += e->mesh.nprims;
+    return 1;
+}
+
+/* 1: the list has been dealt with, 0: parse it */
+static int rlist_try(uint32_t addr, uint32_t size)
+{
+    if (s_rl_on < 0) {
+        s_rl_on = !rt_debug_flag("no_rlist") && !rt_debug_flag("gx_skip_all") && !rt_debug_flag("gx_no_submit");
+        s_rl_cull = !rt_debug_flag("no_rl_cull");
+        s_rl = calloc(RL_SETS * RL_WAYS, sizeof *s_rl);
+        if (!s_rl)
+            s_rl_on = 0;
+        rt_log("GX: retained display lists %s", s_rl_on ? "on" : "off");
+    }
+    if (!s_rl_on || size < 8 || !rl_mem_ok(addr, size))
+        return 0;
+    const uint8_t *src = (const uint8_t *)host_ptr(addr | 0x80000000u);
+    if (!((src[0] >= 0x80 && src[0] < 0xC0) || (src[0] >= 0x20 && src[0] < 0x40)))
+        return 0;                            /* material lists set registers */
+    if (g_gfx_keep == 0 && g_gx.xf_regs[XF_PROJECTION + 6] == 0)
+        return 0;                            /* map_2d: dropped by the parser */
+    uint32_t key = rl_cpkey();
+    uint32_t h = (addr >> 5) * 2654435761u ^ key;
+    RList *set = &s_rl[((h ^ h >> 15) % RL_SETS) * RL_WAYS], *e = NULL, *seen = NULL;
+    for (int i = 0; i < RL_WAYS; i++) {
+        RList *c = &set[i];
+        if (c->state == RL_FREE || c->addr != addr || c->size != size || c->cpkey != key)
+            continue;
+        if (c->state == RL_READY) { e = c; break; }
+        seen = c;
+    }
+    if (!e && !seen) {
+        /* new here: takes the oldest way nothing drew lately, or is not kept */
+        RList *w = NULL;
+        for (int i = 0; i < RL_WAYS; i++) {
+            if (set[i].state == RL_FREE) { w = &set[i]; break; }
+            if (g_progress - set[i].used > 30 && (!w || set[i].used < w->used))
+                w = &set[i];
+        }
+        if (!w)
+            return 0;
+        gfx_rl_free(&w->mesh);
+        memset(w, 0, sizeof *w);
+        w->state = RL_SEEN;
+        w->addr = addr;
+        w->size = size;
+        w->cpkey = key;
+        w->used = g_progress;
+        w->hash = rl_hash(2166136261u, src, size);
+        return 0;
+    }
+    if (!e) {
+        e = seen;
+        if (e->used == g_progress || g_gfx_skip_frame)
+            return 0;
+        e->used = g_progress;
+        if (e->state == RL_BAD) {
+            if ((int32_t)(g_progress - e->retry) < 0)
+                return 0;
+            e->state = RL_SEEN;
+            e->hash = rl_hash(2166136261u, src, size);
+            return 0;
+        }
+        /* a scene's lists are spread over a few frames, not built in one */
+        if (s_rl_built_frame != g_progress) {
+            s_rl_built_frame = g_progress;
+            s_rl_built_prims = 0;
+        }
+        if (s_rl_built_prims >= 800)
+            return 0;
+        uint32_t now = rl_hash(2166136261u, src, size);
+        if (now != e->hash) {
+            e->hash = now;
+            return 0;
+        }
+        RLFormat f;
+        int r = gfx_rl_setup(&f) ? rl_build(e, src, &f) : 0;
+        if (r < 0) {
+            s_rl_stat[7]++;
+            rl_evict_one();
+            return 0;
+        }
+        if (!r) {
+            s_rl_stat[6]++;
+            rl_fail(e);
+            return 0;
+        }
+    }
+    /* still what the guest has in memory? */
+    if (e->checked != g_progress) {
+        e->checked = g_progress;
+        int full = ((g_progress + (uint32_t)(e - s_rl)) & 15) == 0;
+        if (full ? rl_mem_hash(e, 1) != e->hash : rl_mem_hash(e, 0) != e->sample) {
+            s_rl_stat[5]++;
+            rl_fail(e);
+            return 0;
+        }
+    }
+    e->used = g_progress;
+    if (g_gfx_skip_frame) {                  /* not drawn, but its matrices are loaded */
+        g_gfx_prims_seen += e->mesh.nprims;
+        for (uint32_t i = 0; i < e->mesh.nparts; i++)
+            rl_run_loads(src + e->mesh.parts[i].cmd_off, e->mesh.parts[i].cmd_len);
+        return 1;
+    }
+    if (s_rl_cull && gfx_rl_outside(&e->mesh)) {
+        g_gfx_prims_seen += e->mesh.nprims;
+        s_rl_stat[2]++;
+        s_rl_stat[3] += e->mesh.nprims;
+        return 1;
+    }
+    return rl_draw(set, e, src);
+}
+
+void gx_rlist_report(uint32_t nf)
+{
+    extern uint32_t g_rl_bytes;
+    if (s_rl_on <= 0)
+        return;
+    rt_log("[rl] per frame: %lu lists retained (%lu primitives), %lu outside the view (%lu primitives); "
+           "in all %lu built, %lu changed, %lu refused, %lu without room; %lu KiB",
+           (unsigned long)(s_rl_stat[0] / nf), (unsigned long)(s_rl_stat[1] / nf),
+           (unsigned long)(s_rl_stat[2] / nf), (unsigned long)(s_rl_stat[3] / nf),
+           (unsigned long)s_rl_stat[4], (unsigned long)s_rl_stat[5], (unsigned long)s_rl_stat[6],
+           (unsigned long)s_rl_stat[7], (unsigned long)(g_rl_bytes >> 10));
+    memset(s_rl_stat, 0, sizeof s_rl_stat);
+}
+#endif
+
 static void call_display_list(uint32_t addr, uint32_t size)
 {
     dlp_note(addr, size);
+#ifdef __3DS__
+    if (rlist_try(addr, size))
+        return;
+#endif
     /* Measurement only: how much of a frame is spent walking display-list
      * commands at all? Skipping the parse loses the draws inside the list but
      * cannot desynchronise the FIFO, because the list is a self-contained

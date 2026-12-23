@@ -1011,6 +1011,7 @@ static int exp_drop(uint32_t count)
     }
     if (s_exp.skip_all)
         return 1;
+    g_gfx_prims_slow++;
     g_gfx_prims_seen++;          /* counted before any dropping, for the controller */
     if (g_gfx_skip_frame)        /* this frame is not being drawn at all */
         return 1;
@@ -1061,31 +1062,27 @@ static int exp_drop(uint32_t count)
  * could remove about 33 ms of a 119 ms frame, short of the 69 ms that 20 fps
  * in this scene needs. See the decomposition in the session notes. */
 
-void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
+/* triangles in a draw command; -1: lines and points, not drawn yet */
+static int prim_triangles(int prim, uint32_t count)
 {
-    int vat = op & 7, prim = (op >> 3) & 7;    /* 0 quads,2 tris,3 strip,4 fan,5 lines,6 strip,7 points */
-    if (!count)
-        return;
-    uint32_t ntri;
     switch (prim) {
-    case 0: case 1: ntri = count / 4 * 2; break;
-    case 2: ntri = count / 3; break;
-    case 3: case 4: ntri = count >= 3 ? count - 2 : 0; break;
-    default: return;                               /* lines and points: not drawn yet */
+    case 0: case 1: return (int)(count / 4 * 2);
+    case 2: return (int)(count / 3);
+    case 3: case 4: return count >= 3 ? (int)count - 2 : 0;
+    default: return -1;
     }
-#ifdef __3DS__
-    if (exp_drop(count))
-        return;
-#endif
+}
+
+/* Vertices of one draw command into s_raw and its triangle list into s_idx;
+ * returns the plan and, in *nidx, the number of indices. */
+static const VtxPlan *decode_prim(int vat, int prim, const uint8_t *data, uint32_t count,
+                                  uint32_t ntri, uint32_t *nidx)
+{
     if (count > s_cap) {
         s_cap = count + 256;
         s_verts = realloc(s_verts, s_cap * sizeof *s_verts);
         s_raw = realloc(s_raw, s_cap * sizeof *s_raw);
     }
-#ifdef __3DS__
-    g_prof_tick++;
-#endif
-    PROF_SBEGIN(tl);
     const VtxPlan *pl = draw_setup(vat);
     for (uint32_t i = 0; i < count; i++)
         data = load_vertex(pl, data, &s_raw[i]);
@@ -1118,8 +1115,83 @@ void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
         }
         break;
     }
+    *nidx = (uint32_t)(o - s_idx);
+    return pl;
+}
+
+#ifdef __3DS__
+int gx_decode_primitive(uint8_t op, const uint8_t *data, uint32_t count, const GXRawVertex **v,
+                        const uint32_t **idx, uint32_t *nidx, int *mtx_per_vertex)
+{
+    int prim = (op >> 3) & 7, ntri = prim_triangles(prim, count);
+    if (ntri <= 0)
+        return 0;
+    const VtxPlan *pl = decode_prim(op & 7, prim, data, count, (uint32_t)ntri, nidx);
+    *v = s_raw;
+    *idx = s_idx;
+    *mtx_per_vertex = (pl->pnmtx_direct | pl->texmtx_direct) != 0;
+    return 1;
+}
+
+void gx_array_ranges(int vat, const uint8_t *data, uint32_t count, uint32_t *lo, uint32_t *hi)
+{
+    const VtxPlan *pl = draw_setup(vat);
+    struct { uint32_t off, wide, array, size; } at[16];
+    uint32_t n = 0, off = pl->pnmtx_direct + (uint32_t)__builtin_popcount(pl->texmtx_direct);
+    const Attr *all[12] = {&pl->pos, &pl->nrm, &pl->col[0], &pl->col[1]};
+    for (int i = 0; i < 8; i++)
+        all[4 + i] = &pl->tex[i];
+    for (int i = 0; i < 12; i++) {
+        const Attr *a = all[i];
+        if (a->type == 1)
+            off += a->size;
+        if (a->type < 2)
+            continue;
+        int nbt = i == 1 && pl->nrm_idx3;
+        for (int k = 0; k < (nbt ? 3 : 1); k++) {
+            at[n].off = off;
+            at[n].wide = a->type == 3;
+            at[n].array = a->array;
+            at[n].size = nbt ? a->size * 3 : a->size;
+            off += a->type - 1u;
+            n++;
+        }
+    }
+    for (uint32_t k = 0; k < n; k++) {
+        const uint8_t *p = data + at[k].off;
+        uint32_t mn = 0xFFFF, mx = 0;
+        for (uint32_t i = 0; i < count; i++, p += pl->vsize) {
+            uint32_t x = at[k].wide ? (uint32_t)p[0] << 8 | p[1] : p[0];
+            if (x < mn) mn = x;
+            if (x > mx) mx = x;
+        }
+        uint32_t st = pl->astride[at[k].array];
+        uint32_t a = mn * st, b = mx * st + at[k].size;
+        if (a < lo[at[k].array]) lo[at[k].array] = a;
+        if (b > hi[at[k].array]) hi[at[k].array] = b;
+    }
+}
+#endif
+
+void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
+{
+    int vat = op & 7, prim = (op >> 3) & 7;    /* 0 quads,2 tris,3 strip,4 fan,5 lines,6 strip,7 points */
+    if (!count)
+        return;
+    int ntri = prim_triangles(prim, count);
+    if (ntri < 0)
+        return;
+#ifdef __3DS__
+    if (exp_drop(count))
+        return;
+#endif
+#ifdef __3DS__
+    g_prof_tick++;
+#endif
+    PROF_SBEGIN(tl);
+    uint32_t nidx;
+    const VtxPlan *pl = decode_prim(vat, prim, data, count, (uint32_t)ntri, &nidx);
     PROF_SEND(tl, PROF_TL);
-    uint32_t nidx = (uint32_t)(o - s_idx);
 #ifdef __3DS__
     if (s_exp.no_submit)
         return;

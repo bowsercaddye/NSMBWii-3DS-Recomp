@@ -158,6 +158,52 @@ void gfx_cpu_need(GXCpuNeed *need);
  * worth anything on this game's draws, which decides where to optimize next. */
 extern uint32_t g_gx_tl_stats[3];
 int gfx_cpu_tl(void);
+
+/* --- retained display lists: gx.c finds and checks them, gfx_c3d.c holds and
+ * draws them. See the comment on them in gx.c. */
+typedef struct {
+    uint32_t cmd_off, cmd_len;   /* indexed XF loads to run before this part */
+    uint32_t ioff, nidx;         /* its indices */
+    uint64_t rows[2];            /* matrix rows its vertices use */
+} RLPart;
+
+/* everything besides the guest's bytes that a retained vertex is made from */
+typedef struct {
+    uint32_t nunits, crgb, vrgb, va, mcol, chan;
+    uint32_t mode[3], gen[3], coord[3];
+    uint32_t matidx_a, matidx_b;
+} RLFormat;
+
+typedef struct {
+    void *verts;                 /* linear memory: vertices, then the indices */
+    uint16_t *idx;
+    uint32_t nverts, bytes;
+    RLPart *parts;
+    uint32_t nparts;
+    uint32_t nprims;
+    RLFormat fmt;
+    float mid[3], half[3];       /* model space bounds */
+    int one_matrix;              /* every vertex uses the current matrix */
+} RLMesh;
+
+int gfx_rl_setup(RLFormat *f);   /* 0: this state needs the ordinary path */
+void gfx_rl_build_begin(void);
+void gfx_rl_build_part(uint32_t cmd_off, uint32_t cmd_len);
+int gfx_rl_build_prim(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uint32_t nidx,
+                      int mtx_per_vertex);
+int gfx_rl_build_end(RLMesh *m, const RLFormat *f);
+void gfx_rl_uniforms(void);
+void gfx_rl_draw_part(const RLMesh *m, const RLPart *p);
+void gfx_rl_done(const RLMesh *m);
+void gfx_rl_free(RLMesh *m);
+int gfx_rl_outside(const RLMesh *m);
+/* decodes one draw command without drawing it */
+int gx_decode_primitive(uint8_t op, const uint8_t *data, uint32_t count, const GXRawVertex **v,
+                        const uint32_t **idx, uint32_t *nidx, int *mtx_per_vertex);
+/* widens [lo, hi) per CP array to the bytes a draw command's vertices read */
+void gx_array_ranges(int vat, const uint8_t *data, uint32_t count, uint32_t *lo, uint32_t *hi);
+void gx_rlist_report(uint32_t frames);
+extern uint32_t g_gfx_prims_slow;    /* primitives that went the ordinary way this frame */
 #endif
 void gfx_efb_copy(uint32_t trigger);                         /* BP 0x52 */
 void gfx_present(void);

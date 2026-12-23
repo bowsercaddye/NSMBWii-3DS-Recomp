@@ -2088,6 +2088,9 @@ static int gpu_color_texgen(void)
     return v;
 }
 
+static int tl_modes(void);
+static void tl_uniforms(void);
+
 int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uint32_t nidx,
                  int mtx_per_vertex)
 {
@@ -2126,14 +2129,52 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
     }
     batch_flush();
 
+    SUB_T0(tnew);
+    Batch *b = &s_batch;
+    if (!tl_modes())
+        return 0;
+
+    uint32_t slots = tl_slots(nverts);
+    ensure_space(slots, nidx);
+    if (s_vpos + slots > VBUF_VERTS || s_ipos + nidx > IBUF_INDICES)
+        return 1;
+    TLVert *out = (TLVert *)&s_vbuf[s_vpos];
+    u16 *ind = &s_ibuf[s_ipos];
+    s_vpos += slots;
+    s_ipos += nidx;
+
+    SUB_T0(tuni);
+    tl_uniforms();
+    SUB_ADD(2, tuni);
+
+    SUB_T0(tvw);
+    tl_write_verts(out, v, nverts);
+    rows_of(v, nverts, b->rows);
+    rows_upload(b->rows);
+    batch_indices(ind, idx, nidx, 0);
+    SUB_ADD(3, tvw);
+    SUB_T0(tprog);
+    apply_program(cached_program(&b->ds));
+    apply_fragment_ops();
+    set_scissor();
+    batch_open(1, (uint8_t *)out, nverts, slots, ind, nidx);
+    SUB_ADD(4, tprog);
+    s_tl_count[0]++;
+    gfx_prim_counted();
+    SUB_ADD(5, tnew);
+    return 1;
+}
+
+/* Textures, texgen modes and colour source of the current state, into
+ * s_batch. 0: some texgen needs the CPU transform. */
+static int tl_modes(void)
+{
     if (s_subprof < 0)
         s_subprof = rt_debug_flag("sub_prof");
     if (s_unif_always < 0)
         s_unif_always = rt_debug_flag("gx_unif_always");
-    SUB_T0(tnew);
     Batch *b = &s_batch;
     uint32_t nchan = g_gx.xf_regs[XF_NUM_COLORS] & 3, ngen = g_gx.xf_regs[XF_NUM_TEXGENS] & 15;
-    int dual = g_gx.xf_regs[XF_DUALTEX] & 1;
     SUB_T0(ttex);
     setup_textures(&b->ds, b->scale);
     SUB_ADD(1, ttex);
@@ -2190,17 +2231,22 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
         }
     }
 
-    uint32_t slots = tl_slots(nverts);
-    ensure_space(slots, nidx);
-    if (s_vpos + slots > VBUF_VERTS || s_ipos + nidx > IBUF_INDICES)
-        return 1;
-    TLVert *out = (TLVert *)&s_vbuf[s_vpos];
-    u16 *ind = &s_ibuf[s_ipos];
-    s_vpos += slots;
-    s_ipos += nidx;
+    /* colors: material register or vertex color (unlit) */
+    float mat[4];
+    unpack_color(g_gx.xf_regs[XF_MATERIAL0 + chan], mat);
+    b->chan = chan;
+    b->crgb = (uint32_t)chan < nchan;
+    b->vrgb = ccr & 1;
+    b->va = cca & 1;
+    for (int k = 0; k < 4; k++)
+        b->mcol[k] = to_u8(mat[k]);
+    return 1;
+}
 
-    /* uniforms */
-    SUB_T0(tuni);
+static void tl_uniforms(void)
+{
+    Batch *b = &s_batch;
+    int dual = g_gx.xf_regs[XF_DUALTEX] & 1;
     tl_projection();
     for (int u = 0; u < 3; u++) {
         int proj = 0, dl = 0, nrm = 0;
@@ -2221,34 +2267,297 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
         float t[4] = {b->scale[u][0], flip ? -b->scale[u][1] : b->scale[u][1], flip ? 1.0f : 0.0f, 0};
         unif4(s_tl.tcs + u, t);
     }
+}
 
-    /* colors: material register or vertex color (unlit) */
-    float mat[4];
-    unpack_color(g_gx.xf_regs[XF_MATERIAL0 + chan], mat);
-    b->chan = chan;
-    b->crgb = (uint32_t)chan < nchan;
-    b->vrgb = ccr & 1;
-    b->va = cca & 1;
-    for (int k = 0; k < 4; k++)
-        b->mcol[k] = to_u8(mat[k]);
-    SUB_ADD(2, tuni);
+/* --------------------------------------------------- retained meshes
+ * The GPU half of the retained display lists: gx.c decides which lists to
+ * keep and whether a kept one is still what the guest has in memory. Here a
+ * list's primitives become one vertex buffer, with the vertices strips share
+ * stored once, and one index list per run between matrix loads. */
 
-    SUB_T0(tvw);
-    tl_write_verts(out, v, nverts);
-    rows_of(v, nverts, b->rows);
-    rows_upload(b->rows);
-    batch_indices(ind, idx, nidx, 0);
-    SUB_ADD(3, tvw);
-    SUB_T0(tprog);
-    apply_program(cached_program(&b->ds));
-    apply_fragment_ops();
-    set_scissor();
-    batch_open(1, (uint8_t *)out, nverts, slots, ind, nidx);
-    SUB_ADD(4, tprog);
-    s_tl_count[0]++;
-    gfx_prim_counted();
-    SUB_ADD(5, tnew);
+static TLVert *s_bv;              /* the mesh being built */
+static uint32_t s_bnv, s_bvcap;
+static u16 *s_bi;
+static uint32_t s_bni, s_bicap;
+static RLPart *s_bp;
+static uint32_t s_bnp, s_bpcap, s_bprims;
+static int s_bfail, s_bonemtx;
+#define BHASH 0x20000
+static uint16_t *s_bhash;         /* vertex number + 1; 0 empty */
+uint32_t g_rl_bytes;              /* linear memory held by meshes */
+
+static struct { void *p; uint32_t frame; } s_rl_retired[512];
+static int s_rl_nretired;
+
+static void rl_free_retired(void)
+{
+    int keep = 0;
+    for (int i = 0; i < s_rl_nretired; i++) {
+        if (s_rl_retired[i].frame + 3 <= s_frame)
+            linearFree(s_rl_retired[i].p);
+        else
+            s_rl_retired[keep++] = s_rl_retired[i];
+    }
+    s_rl_nretired = keep;
+}
+
+/* The GPU may still be reading a mesh drawn this frame or the last. */
+void gfx_rl_free(RLMesh *m)
+{
+    if (m->verts) {
+        g_rl_bytes -= m->bytes;
+        if (s_rl_nretired < (int)(sizeof s_rl_retired / sizeof s_rl_retired[0])) {
+            s_rl_retired[s_rl_nretired].p = m->verts;
+            s_rl_retired[s_rl_nretired++].frame = s_frame;
+        }                          /* else leaked: 512 in three frames does not happen */
+    }
+    free(m->parts);
+    memset(m, 0, sizeof *m);
+}
+
+int gfx_rl_setup(RLFormat *f)
+{
+    if (gfx_cpu_tl())
+        return 0;
+    begin_frame();
+    if (!s_in_frame)
+        return 0;
+    batch_flush();
+    ensure_space(0, 0);           /* room in the command buffer */
+    if (!s_in_frame || !tl_modes())
+        return 0;
+    const Batch *b = &s_batch;
+    if (b->crgb && b->lit)        /* lit on the CPU, with lights that move */
+        return 0;
+    memset(f, 0, sizeof *f);
+    f->nunits = (uint32_t)b->ds.nunits;
+    for (int u = 0; u < 3; u++) {
+        if (b->mode[u] > 1)
+            return 0;
+        f->mode[u] = (uint32_t)b->mode[u];
+        if (b->mode[u]) {
+            f->gen[u] = b->gen[u];
+            f->coord[u] = (uint32_t)b->ds.unit_coord[u];
+        }
+    }
+    f->crgb = (uint32_t)b->crgb;
+    if (b->crgb) {
+        f->chan = (uint32_t)b->chan;
+        f->vrgb = (uint32_t)b->vrgb;
+        f->va = (uint32_t)b->va;
+        if (!b->vrgb)
+            f->mcol = b->mcol[0] | (uint32_t)b->mcol[1] << 8 | (uint32_t)b->mcol[2] << 16;
+        if (!b->va)
+            f->mcol |= (uint32_t)b->mcol[3] << 24;
+    }
+    f->matidx_a = g_gx.cp_matidx_a;
+    f->matidx_b = g_gx.cp_matidx_b;
     return 1;
+}
+
+void gfx_rl_build_begin(void)
+{
+    if (!s_bhash)
+        s_bhash = malloc(BHASH * sizeof *s_bhash);
+    if (s_bhash)
+        memset(s_bhash, 0, BHASH * sizeof *s_bhash);
+    s_bnv = s_bni = s_bnp = s_bprims = 0;
+    s_bfail = !s_bhash;
+    s_bonemtx = 1;
+}
+
+void gfx_rl_build_part(uint32_t cmd_off, uint32_t cmd_len)
+{
+    if (s_bnp == s_bpcap) {
+        RLPart *n = realloc(s_bp, (s_bpcap + 64) * sizeof *s_bp);
+        if (!n) { s_bfail = 1; return; }
+        s_bp = n;
+        s_bpcap += 64;
+    }
+    RLPart *p = &s_bp[s_bnp++];
+    memset(p, 0, sizeof *p);
+    p->cmd_off = cmd_off;
+    p->cmd_len = cmd_len;
+    p->ioff = s_bni;
+}
+
+int gfx_rl_build_prim(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uint32_t nidx,
+                      int mtx_per_vertex)
+{
+    static TLVert *tmp;
+    static u16 *remap;
+    static uint32_t cap;
+    if (nverts > cap) {
+        free(tmp);
+        free(remap);
+        cap = nverts + 256;
+        tmp = malloc(cap * sizeof *tmp);
+        remap = malloc(cap * sizeof *remap);
+        if (!tmp || !remap) { cap = 0; s_bfail = 1; }
+    }
+    if (s_bfail || !s_bnp)
+        return 0;
+    if (s_bnv + nverts > s_bvcap) {
+        uint32_t c = s_bnv + nverts + 4096;
+        TLVert *n = realloc(s_bv, c * sizeof *s_bv);
+        if (!n) { s_bfail = 1; return 0; }
+        s_bv = n;
+        s_bvcap = c;
+    }
+    if (s_bni + nidx > s_bicap) {
+        uint32_t c = s_bni + nidx + 8192;
+        u16 *n = realloc(s_bi, c * sizeof *s_bi);
+        if (!n) { s_bfail = 1; return 0; }
+        s_bi = n;
+        s_bicap = c;
+    }
+    s_mtx_per_vertex = mtx_per_vertex;
+    if (mtx_per_vertex)
+        s_bonemtx = 0;
+    tl_write_verts(tmp, v, nverts);
+    for (uint32_t i = 0; i < nverts; i++) {
+        const uint32_t *w = (const uint32_t *)&tmp[i];
+        uint32_t h = 2166136261u;
+        for (uint32_t k = 0; k < sizeof(TLVert) / 4; k++)
+            h = (h ^ w[k]) * 16777619u;
+        h ^= h >> 15;
+        for (;; h++) {
+            uint16_t *slot = &s_bhash[h & (BHASH - 1)];
+            if (!*slot) {
+                if (s_bnv >= 0xFFFE) { s_bfail = 1; return 0; }
+                s_bv[s_bnv] = tmp[i];
+                remap[i] = (u16)s_bnv++;
+                *slot = (uint16_t)s_bnv;
+                break;
+            }
+            if (!memcmp(&s_bv[*slot - 1], w, sizeof(TLVert))) {
+                remap[i] = (u16)(*slot - 1);
+                break;
+            }
+        }
+    }
+    RLPart *p = &s_bp[s_bnp - 1];
+    for (uint32_t i = 0; i + 2 < nidx; i += 3) {
+        u16 a = remap[idx[i]], b = remap[idx[i + 1]], c = remap[idx[i + 2]];
+        if (a == b || b == c || a == c)
+            continue;             /* a strip's stitching: no area, no pixels */
+        s_bi[s_bni++] = a;
+        s_bi[s_bni++] = b;
+        s_bi[s_bni++] = c;
+        p->nidx += 3;
+    }
+    uint64_t rows[2];
+    rows_of(v, nverts, rows);
+    p->rows[0] |= rows[0];
+    p->rows[1] |= rows[1];
+    s_bprims++;
+    return 1;
+}
+
+#define RL_BUDGET  (6u << 20)
+#define RL_RESERVE (1536u << 10)   /* linear memory left alone, for textures */
+
+/* 0: failed; -1: no memory, worth trying again once something is freed */
+int gfx_rl_build_end(RLMesh *m, const RLFormat *f)
+{
+    if (s_bfail || !s_bprims)
+        return 0;
+    uint32_t vb = s_bnv * sizeof(TLVert), bytes = vb + s_bni * sizeof(u16);
+    if (!bytes)
+        bytes = 4;
+    if (g_rl_bytes + bytes > RL_BUDGET || linearSpaceFree() < bytes + RL_RESERVE)
+        return -1;
+    memset(m, 0, sizeof *m);
+    m->verts = linearAlloc(bytes);
+    m->parts = malloc(s_bnp * sizeof *m->parts);
+    if (!m->verts || !m->parts) {
+        if (m->verts) linearFree(m->verts);
+        free(m->parts);
+        memset(m, 0, sizeof *m);
+        return -1;
+    }
+    memcpy(m->verts, s_bv, vb);
+    m->idx = (uint16_t *)((uint8_t *)m->verts + vb);
+    memcpy(m->idx, s_bi, s_bni * sizeof(u16));
+    memcpy(m->parts, s_bp, s_bnp * sizeof *m->parts);
+    GSPGPU_FlushDataCache(m->verts, bytes);
+    m->nverts = s_bnv;
+    m->bytes = bytes;
+    m->nparts = s_bnp;
+    m->nprims = s_bprims;
+    m->fmt = *f;
+    m->one_matrix = s_bonemtx && s_bnp == 1 && !s_bp[0].cmd_len;
+    for (int k = 0; k < 3; k++) {
+        float lo = s_bnv ? s_bv[0].pos[k] : 0, hi = lo;
+        for (uint32_t i = 1; i < s_bnv; i++) {
+            float x = s_bv[i].pos[k];
+            if (x < lo) lo = x;
+            if (x > hi) hi = x;
+        }
+        m->mid[k] = (lo + hi) * 0.5f;
+        m->half[k] = (hi - lo) * 0.5f;
+    }
+    g_rl_bytes += bytes;
+    return 1;
+}
+
+/* Is the mesh's bounding box wholly outside the view? Only for a perspective
+ * view and a mesh under one matrix. Nothing it holds could reach the screen,
+ * so skipping it changes no pixel. */
+int gfx_rl_outside(const RLMesh *m)
+{
+    if (!m->one_matrix || g_gx.xf_regs[XF_PROJECTION + 6] != 0)
+        return 0;
+    const float *M = &g_gx.xf_memf[BITS(g_gx.cp_matidx_a, 0, 6) * 4];
+    float P[4];
+    for (int i = 0; i < 4; i++)
+        P[i] = gx_xf_float(g_gx.xf_regs[XF_PROJECTION + i]);
+    /* inside is >= 0; clip x = P0 x + P1 z, y = P2 y + P3 z, w = -z */
+    const float pl[5][3] = {{-P[0], 0, -1 - P[1]}, {P[0], 0, -1 + P[1]},
+                            {0, -P[2], -1 - P[3]}, {0, P[2], -1 + P[3]}, {0, 0, -1}};
+    for (int i = 0; i < 5; i++) {
+        const float *n = pl[i];
+        float d = n[0] * M[3] + n[1] * M[7] + n[2] * M[11];
+        for (int k = 0; k < 3; k++) {
+            float a = n[0] * M[k] + n[1] * M[4 + k] + n[2] * M[8 + k];
+            d += a * m->mid[k] + fabsf(a) * m->half[k];
+        }
+        if (d < 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* after gfx_rl_setup, and again if the list loads a matrix a uniform copies */
+void gfx_rl_uniforms(void)
+{
+    tl_uniforms();
+}
+
+void gfx_rl_draw_part(const RLMesh *m, const RLPart *p)
+{
+    if (!p->nidx)
+        return;
+    ensure_space(0, 0);
+    if (!s_in_frame)
+        return;
+    rows_upload(p->rows);
+    use_program(1);
+    if (p == m->parts) {
+        apply_program(cached_program(&s_batch.ds));
+        apply_fragment_ops();
+        set_scissor();
+    }
+    C3D_BufInfo *bi = C3D_GetBufInfo();
+    BufInfo_Init(bi);
+    BufInfo_Add(bi, m->verts, sizeof(TLVert), 6, 0x543210);
+    C3D_DrawElements(GPU_TRIANGLES, (int)p->nidx, C3D_UNSIGNED_SHORT, m->idx + p->ioff);
+    s_tl_count[6]++;
+}
+
+void gfx_rl_done(const RLMesh *m)
+{
+    s_prims_cur += m->nprims;
 }
 
 
@@ -2525,7 +2834,8 @@ static uint32_t s_flat_min = 3000;
  * thin_floor moves it. */
 static int s_thin_floor = 2;
 uint32_t g_gfx_prims_seen;            /* primitives offered this frame, dropped or not */
-static uint32_t s_prims_seen_last;
+uint32_t g_gfx_prims_slow;            /* those not drawn from a retained list */
+static uint32_t s_prims_seen_last, s_prims_slow_last;
 
 /* Only rates of 60/n exist on a retrace-locked game, so these are the real
  * rungs: 30 is 2 retraces, 20 is 3, 12 is 5.
@@ -2692,6 +3002,8 @@ frame_done:
      * gx_vertex.c reads the flag for every primitive. */
     s_prims_seen_last = g_gfx_prims_seen;
     g_gfx_prims_seen = 0;
+    s_prims_slow_last = g_gfx_prims_slow;
+    g_gfx_prims_slow = 0;
     /* Decided on the count just finished, so a scene change costs one frame
      * at the wrong setting and no more. */
     if (s_flat) {
@@ -2717,7 +3029,15 @@ frame_done:
                 g_gfx_keep = 16;
                 grace = 0;
             }
-            if (took > want && g_gfx_keep > s_thin_floor && s_prims_seen_last >= s_thin_min) {
+            /* Only primitives that take the ordinary path can be thinned, or
+             * are worth it. Where retained lists carry the scene there is
+             * nothing left to cut, however late the frame is. */
+            if (s_prims_slow_last < s_thin_min && g_gfx_keep < 16) {
+                g_gfx_keep = 16;
+                grace = 0;
+                rt_log("[q] retained lists carry the scene: keeping 16/16");
+            }
+            if (took > want && g_gfx_keep > s_thin_floor && s_prims_slow_last >= s_thin_min) {
                 if (++grace >= 8) { g_gfx_keep--; grace = 0;
                     rt_log("[q] %lu primitives at %lu ms, target %lu ms: keeping %d/16",
                            (unsigned long)s_prims_seen_last, (unsigned long)(took / 1000),
@@ -2821,6 +3141,7 @@ frame_done:
                    (unsigned long)(s_drawn * 100 / (s_drawn + s_skipped)), g_gfx_keep);
             s_drawn = s_skipped = 0;
         }
+        gx_rlist_report(nf);
         rt_log("[dl] per frame: %lu display list calls, %lu KiB of commands",
                (unsigned long)(g_dl_stats[0] / nf), (unsigned long)(g_dl_stats[1] / nf / 1024));
         if (g_dl_stats[2])
@@ -2897,6 +3218,7 @@ frame_done:
         s_tl_gentype = 0;
     }
     free_retired(0);
+    rl_free_retired();
     gx_texture_frame();
 }
 #endif
