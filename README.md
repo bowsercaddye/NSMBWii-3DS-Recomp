@@ -51,13 +51,14 @@ Not fast enough yet on an Old one. Pictures per second:
 
 | | Title screen | World 1 map | Course 1-1 |
 |---|---|---|---|
-| Old 3DS, real console, **the version before this one** | 5 - 7 | 4 - 5 | 6 |
-| Old 3DS, this version, in the Azahar emulator | 24 - 29 | 21 - 41 | 35 - 50 |
+| Old 3DS, real console, two versions ago | 5 - 7 | 4 - 5 | 6 |
+| Old 3DS, this version, in the Azahar emulator | about 25 | about 22 | 34 - 41 |
 | New 3DS, this version with sound, in the Azahar emulator | 50 | 50 | 40 - 50 |
 
 **A real console is slower than the emulator**, which does not count the time spent waiting
-for memory: about three times slower on an Old 3DS. This version has not been measured on a
-console yet, and nothing has been measured on a real New 3DS.
+for memory: two to three times slower on an Old 3DS. A real one ran the version just before this one at
+about 10 fps; nothing has been measured on a real New 3DS. The lower screen shows the frame
+rate while you play.
 
 Where the time goes and what comes next is in the
 [performance report](docs/3DS_PERFORMANCE_REPORT.md).

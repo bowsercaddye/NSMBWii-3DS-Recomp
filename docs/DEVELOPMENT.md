@@ -91,7 +91,7 @@ One program. At start it looks at how much memory it got (`platform_3ds.c`, `g_o
 | Graphics thread | core 1, shared with the system | core 2 |
 | Large textures | up to 256 pixels, 16 bit | up to 512 pixels, 32 bit |
 | Model cache | 3.5 MB | 10 MB |
-| Steps of the game per picture | one, pictures are skipped when late | as many as are due |
+| Steps of the game per picture | one | as many as are due |
 | Sound | off; `enable_audio` tries it | on, with `dspfirm.cdc`; `no_audio` turns it off |
 
 ## Layout
@@ -157,7 +157,8 @@ have to exist, empty. Those marked *N* hold a number.
 | `no_preload` | open a scene at once, and load while it plays |
 | `no_skip_intro` | do not skip the opening by itself |
 | `skip_intro` *N* | stop skipping it after N frames (3000) |
-| `frameskip` *N* | 1 draws every frame, N draws one in N; without it, automatic |
+| `frameskip` *N* | draw one picture in N (default 1: all) |
+| `frameskip_auto` | leave a picture out when the game is late |
 | `tex_shrink` *N* | divide the textures' size by N |
 | `auto_quality` | drop some of the geometry to reach the target frame rate |
 
@@ -183,7 +184,7 @@ have to exist, empty. Those marked *N* hold a number.
 | File | Effect |
 |---|---|
 | `gx_profile` | list the busiest functions of the game every 10 s, by sampling. Only in a build made with `TRACE=1` |
-| `debug_panel` | frame rate and counters on the lower screen |
+| `debug_panel` | counters and the log on the lower screen, which otherwise shows the buttons and the frame rate |
 | `aud_per_frame` *N* | N turns of the sound library per frame |
 | `vtx_stats`, `gx_dl_hash` | what kind of vertices and display lists go by |
 | `gx_skip_all`, `gx_skip_dl`, `gx_no_submit` | leave out a part of the work, to see its cost |

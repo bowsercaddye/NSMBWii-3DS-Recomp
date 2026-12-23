@@ -14,9 +14,14 @@
  * anything, and a picture must follow every step that did. The process manager
  * has a stop bit for each of its phases; bit 4 is the drawing phase.
  *
- * The renderer has a core of its own and is often the slower side. While it is
- * more than a picture behind there is no use in painting another, so the time
- * goes into steps instead, up to HARD_STEPS.
+ * The renderer has a core of its own and is often the slower side. A step runs
+ * beside it, a picture must not: the game works out the matrices of every
+ * object for the new one in the place the last one is still drawn from, and
+ * the objects trembled whenever the camera moved. The last picture is over
+ * when it has been sent to the display, at the start of the next; only then is
+ * it known, too, whether the next will be left out (frame_skip.c). Not waiting
+ * for that showed empty pictures: black flashes on the world map. While the
+ * renderer is busy the time goes into steps instead, up to HARD_STEPS.
  *
  * Pictures come at FPS_LIMIT at most: at 60 each step has its own while the
  * machine keeps up. "fps_limit" sets a lower number for a steadier picture,
@@ -59,6 +64,8 @@ extern int g_step_draws;      /* hle_lazy.c */
 extern uint32_t g_step_no, g_paint_no;
 
 void gx_picture_mark(void);
+void gx_sync(void);
+int skip_picture(void);       /* frame_skip.c */
 int gx_pictures_behind(void);
 
 #define CALL(fn, ret) (c->lr = 0x##ret##u, f_##fn(c))
@@ -93,7 +100,7 @@ void hle_main_step(PPCContext *c)
         rt_log("main loop: up to %d steps for one picture", max_steps);
     }
 
-    uint64_t t0 = plat_time_us();
+    uint64_t t0 = plat_time_us(), t1;
     if (last)
         bank += t0 - last;
     last = t0;
@@ -112,11 +119,6 @@ void hle_main_step(PPCContext *c)
 
     int paint = registered;
     if (paint) {
-        while (gx_pictures_behind() > 1)              /* one in flight at most */
-            plat_sleep_us(100);
-        uint64_t t1 = plat_time_us();
-        t_gx += t1 - t0;
-        t0 = t1;
         g_vi_hurry = g_step_pacing && bank >= STEP_US;
         if (limit && bank < STEP_US)
             g_vi_due_us = t0 + (uint64_t)(STEP_US - bank);
@@ -126,6 +128,11 @@ void hle_main_step(PPCContext *c)
         t1 = plat_time_us();
         t_wait += t1 - t0;
         t0 = t1;
+        gx_sync();                                    /* the last picture is over: see above */
+        t1 = plat_time_us();
+        t_gx += t1 - t0;
+        t0 = t1;
+        n_paint += !skip_picture();
         CALL(80164D50, 800E4E7C);                     /* CalcMaterial */
     }
     CALL(800D0610, 800E4E80);                         /* dPad::beginPad_BR */
@@ -151,9 +158,8 @@ void hle_main_step(PPCContext *c)
             CALL(80164E70, 800E4ED8);                 /* RemoveAllFromScnRoot */
             registered = 0;
         }
-        n_paint++;
         g_paint_no++;
-        uint64_t t1 = plat_time_us();
+        t1 = plat_time_us();
         t_paint += t1 - t0;
         t0 = t1;
     }
@@ -184,7 +190,7 @@ void hle_main_step(PPCContext *c)
     if (bank < (limit ? -4 * STEP_US : 0))
         bank = limit ? -4 * STEP_US : 0;
     run++;
-    int busy = max_steps > 1 && gx_pictures_behind() > 1 && run < HARD_STEPS && bank >= STEP_US;
+    int busy = max_steps > 1 && gx_pictures_behind() > 0 && run < HARD_STEPS && bank >= STEP_US;
     int draw = (!busy && run >= need && (bank < STEP_US || run >= max_steps)) || menu || dvd_now || registered;
     if (!menu && !dvd_now) {
         c->r[3] = c->r[13] + 0xFFFFAA20u;
@@ -225,7 +231,7 @@ void hle_main_step(PPCContext *c)
     c->r[1] = sp;
 
     n_step++;
-    uint64_t t1 = plat_time_us();
+    t1 = plat_time_us();
     t_step += t1 - t0;
     if (!t_win)
         t_win = t1;

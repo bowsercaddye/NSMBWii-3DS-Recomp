@@ -26,9 +26,11 @@ replaces are in the git history of this file.
 | first one that started | 2.7 | 0.6 - 0.7 |
 | model cache and the rest of the graphics work (`251d74c`) | 11.3 | 3.5 |
 | lighter generated code (`79423ad`) | about 18 | **5 - 7** |
-| this one: registers in C variables, game and graphics side by side | **24 - 29** | not measured |
+| registers in C variables, game and graphics side by side (`7244936`) | 24 - 29 | **about 10** |
+| this one: the same without the black flashes and the trembling | about 25 | not measured |
 
-On the console the version before this one ran the opening at 5 - 7, the world 1 map at
+The console figure for `7244936` is the middle of 62 five-second windows in its log, almost
+all between 8.4 and 11. The version before that ran the opening at 5 - 7, the world 1 map at
 4 - 5 and course 1-1 at about 6, with moments at 10 - 12.
 
 Other scenes of this version on an Old 3DS, Azahar at 100%:
@@ -36,9 +38,9 @@ Other scenes of this version on an Old 3DS, Azahar at 100%:
 | Scene | fps |
 |---|---|
 | opening | about 25 |
-| world 1 map | 21 - 41, mostly 24 |
-| course 1-1 | 35 - 50 |
-| course 1-1 with 15 more Goombas on screen | 34 - 37 |
+| world 1 map | about 22 |
+| course 1-1 | 34 - 41 |
+| course 1-1 with 15 more Goombas on screen (before the last change) | 34 - 37 |
 
 **New 3DS**, Azahar at 300% clock, with sound: the game at 95 - 98% of its speed and about
 50 pictures a second on the title screen, on the map and in course 1-1, less while a scene
@@ -123,6 +125,8 @@ register set by the function before them.
 |---|---|
 | guest registers live in C variables, and only those somebody reads are written back (`regflow.py`) | less memory traffic in every function |
 | the game does not wait for its picture to be drawn (`early_done` in `hw.c`), until now only on a New 3DS | opening 18 → 21 - 25, title 19 → 24 - 29 |
+| but the next picture waits for the last one to be over (`gx_sync` in `hle_main.c`): both use the same matrices, and without it objects trembled when the camera moved and the map flashed black | world 1 map 24 → 22 |
+| every picture is drawn, none is left out when late (`frameskip_auto` brings that back) | the game a fifth slower, but no fewer pictures than steps |
 | a picture that is left out is not prepared either, down to the models' matrices (`frame_skip.c`, `hle_lazy.c`) | crowded courses |
 | matrix functions in C (`hle_math.c`) | |
 | with the sound off, the sound library runs once per frame, in one step as long as the time that has passed | a fifth of its cost, and sounds end on time |

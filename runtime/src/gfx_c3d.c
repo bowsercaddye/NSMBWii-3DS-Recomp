@@ -3321,15 +3321,15 @@ void gfx_texture_will_change(void) {}
  * that much more often. The picture updates less; the game runs closer to
  * real time.
  *
- * The default is adaptive, which is the only setting that cannot make things
- * worse: a step is due every 16.683 ms, and a draw is skipped only when the
- * clock says we are already past the next step's deadline. Where the machine
- * keeps up -- menus, lighter levels -- nothing is ever skipped and the game
- * looks exactly as before. One skip in a row is the limit: every other step
- * is shown however far behind we fall. Two made the game itself a little
- * faster and the picture a good deal choppier.
- * sdmc:/3ds/nsmbw/frameskip overrides: 1 disables skipping entirely, N > 1
- * forces a draw every Nth frame. */
+ * It is off by default. Now that game and renderer run side by side, a skipped
+ * frame saves less than it costs to look at. On an Old 3DS slowed down to a
+ * console's speed in Azahar, skipping when late took the world map from 9.8
+ * steps a second to 12.1 (9.8 pictures to 9.2), and menus from 15.1 steps to
+ * 19.7 (15.1 pictures to 10.8).
+ *
+ * In sdmc:/3ds/nsmbw/, a file "frameskip_auto" skips when late: a draw is left
+ * out when the clock says we are already past the next step's deadline, one in
+ * a row at most. "frameskip" holding N > 1 draws every Nth frame. */
 #define SIM_STEP_US 16683             /* one 59.94 Hz simulation step */
 #define SKIP_RUN_MAX 1                /* never skip more than this in a row */
 int g_gfx_skip_frame;
@@ -3385,11 +3385,8 @@ void gfx_present(void)
          * but the present: the EFB-copy path opens a GPU frame before it
          * asks to present, and ending a frame nothing was drawn into swaps
          * an empty buffer to the display. begin_frame() now refuses to open
-         * one while a frame is being skipped. Set frameskip to 1 to switch
-         * the pacing off, or N > 1 to force a draw every Nth frame. */
-        /* On a New 3DS the main loop (hle_main.c) decides what is drawn. */
-        extern int g_step_pacing;
-        s_skip_n = rt_debug_num("frameskip", g_step_pacing || !g_old3ds ? 1 : 0);
+         * one while a frame is being skipped. */
+        s_skip_n = rt_debug_flag("frameskip_auto") ? 0 : rt_debug_num("frameskip", 1);
         /* Off by default: dropping primitives to hit a frame-rate target
          * fragments whatever it touches, and on the world map that cost the
          * castle and left holes in the terrain. Correct pictures win. Put a

@@ -553,8 +553,8 @@ static void panel_line(const char *fmt, ...)
  * measurable slice of the very frame time it reports. Cursor positioning
  * rather than a clear, so nothing flickers. */
 /* The bottom screen a player sees: the title, what the buttons do, and
- * nothing else. Drawn once and then left alone -- it never changes, and a
- * console printf twice a second is not free at four frames a second.
+ * the frame rate. Drawn once; after that only the frame rate changes, once a
+ * second, because a console printf is not free at four frames a second.
  *
  * The statistics screen this replaced reported heap, linear and VRAM free,
  * the flag list and a scrolling log. That is the right screen for finding a
@@ -595,6 +595,23 @@ static void panel_port(void)
         panel_line(dsp_audio_off() ? "    Sound is off (no_audio)." : "");
 }
 
+/* pictures shown in a second, on the second row: one short line a second */
+static void panel_fps(void)
+{
+    static uint64_t since;
+    static uint32_t shown;
+    uint64_t now = plat_time_us();
+    shown += !g_gfx_skip_frame;
+    if (!since)
+        since = now;
+    if (now - since < 1000000)
+        return;
+    panel_at(2, 1);
+    panel_line("               %5.1f fps", (double)shown * 1e6 / (double)(now - since));
+    since = now;
+    shown = 0;
+}
+
 void plat_status(uint32_t prims)
 {
     static int debug = -1;
@@ -606,6 +623,7 @@ void plat_status(uint32_t prims)
             drawn = 1;
             panel_port();
         }
+        panel_fps();
         return;
     }
     static uint64_t next_us, prev_us;
