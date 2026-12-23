@@ -28,7 +28,7 @@
 #define CSR_INT_BITS  (CSR_AIDINT | CSR_ARINT | CSR_DSPINT)
 
 void ax_process_cmdlist(uint32_t addr);   /* ax_hle.c */
-static int audio_off(void);               /* defined above dsp_update */
+int audio_off(void);                      /* defined above dsp_update */
 
 enum { DSP_OFF, DSP_ROM, DSP_UCODE };
 enum { AX_WAIT_SIZE, AX_WAIT_ADDR, AX_WAIT_TASK };
@@ -209,20 +209,16 @@ int dsp_interrupt_pending(void)
 
 /* ------------------------------------------------------------- AI DMA */
 
-/* Audio output is off in this build: the channel swap, peak meter and host
- * submit below are skipped, so nothing is audible. Everything the guest can
- * observe still runs -- the AX command list in ax_hle.c and the AI completion
- * interrupt in dsp_update -- because the game waits on both, and cutting
- * either one hangs it (see the notes at each). That leaves this worth only a
- * few per cent, not the 15% first measured at a 300% clock when the interrupt
- * was suppressed too.
- * Put a file named "enable_audio" in sdmc:/3ds/nsmbw/ to get sound back. */
-static int audio_off(void)
+/* Muted: a file named "mute" in sdmc:/3ds/nsmbw/. The channel swap, peak meter
+ * and host submit below are skipped and the voices not worked out. Everything
+ * the guest can observe still runs -- the AX command list in ax_hle.c and the
+ * AI completion interrupt in dsp_update -- because the game waits on both, and
+ * cutting either one hangs it (see the notes at each). */
+int audio_off(void)
 {
     static int v = -1;
     if (v < 0)
-        /* Old 3DS: the sound heap is too small to load anything */
-        v = g_old3ds || !rt_debug_flag("enable_audio");
+        v = rt_debug_flag("mute");
     return v;
 }
 
@@ -233,10 +229,13 @@ static int audio_off(void)
  * request bit and return. `at` is where each keeps those bits. */
 static void aux_effect(PPCContext *c, void (*orig)(PPCContext *), uint32_t at)
 {
+#ifndef __3DS__
     if (!audio_off()) {
         orig(c);
         return;
     }
+#endif
+    (void)orig;
     uint32_t busy = ld32(c->r[4] + at);
     if (busy)
         st32(c->r[4] + at, busy & ~2u);

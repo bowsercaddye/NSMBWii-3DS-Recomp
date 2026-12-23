@@ -69,6 +69,7 @@ DCZeroRange          hle_DCZeroRange   # this one really does zero memory
 # "wrap:name" keeps the recompiled function and calls name(c, original).
 memset               wrap:ram_memset
 0x802B9430           wrap:ram_ChildHeap      # EGG::ExpHeap::create(size, parent)
+0x80069720           plain                   # dAudio::init: ram_ChildHeap changes its r31
 0x8016E500           wrap:ram_ChildHeap      # the game's own: exp heap in a parent
 0x8016E630           wrap:ram_ChildHeap      # the game's own: frame heap in a parent
 0x801D3E30           wrap:ram_ExpAllocUsed   # AllocUsedBlockFromFreeBlock
@@ -84,6 +85,18 @@ memset               wrap:ram_memset
 0x800E5200           wrap:ram_NoTouch        # reserve a contiguous area by plugging every hole
 0x802BC120           wrap:ram_NoTouch        # EGG::Xfb buffer allocation
 0x802D3490           wrap:ram_NoTouch        # EGG::TextureBuffer::initialize (EFB copies)
+0x800B64E0           wrap:skip_Painter     # dGraph_c::painter: all of the picture (frame_skip.c)
+0x800B0B20           wrap:skip_Fader       # dFader_c::draw
+
+# --- a scene opens once everything in it is loaded (runtime/src/frame_skip.c)
+0x800B0A20           wrap:load_FadeIn      # dFader_c::startFadeIn
+0x800B0B00           wrap:load_FaderCalc   # dFader_c::calc
+0x80162E10           wrap:load_MainLoop    # fManager_c::mainLoop
+
+# --- fewer sounds on the 3DS (runtime/src/sound_3ds.c)
+0x8027B160           wrap:snd_Start        # SoundStartable::detail_StartSound
+0x8027B1C0           wrap:snd_Start        # SoundStartable::detail_HoldSound
+0x80283BA0           wrap:snd_WaveHeader   # detail::WaveFileReader: samples read when first played
 0x800EFB50           wrap:map_Calc           # world map model: per-frame calc (map_still.c)
 0x8016A1A0           wrap:map_CalcWorld      # m3d::mdl_c::calcWorld
 0x80169D90           wrap:map_MdlSetup       # m3d::mdl_c::setup

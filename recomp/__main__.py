@@ -16,7 +16,7 @@ import struct
 import time
 
 from .analyze import REL_BASE, Program, discover
-from . import crflow
+from . import crflow, regflow
 from .lift import FunctionLifter
 from .sigdb import load_dsy, match_functions
 from .symbols import build_symbols
@@ -98,6 +98,9 @@ def main():
     for a, n in names.items():
         by_name.setdefault(n, a)
     hle = load_hle(args.hle, by_name)
+    # "plain": a hook looks at the registers of this function (see regflow.py)
+    plain = {a for a, n in hle.items() if n == "plain"}
+    hle = {a: n for a, n in hle.items() if n != "plain"}
     returns_twice = {by_name[n] for n in ("OSSaveContext",) if n in by_name}
     print(f"{len(funcs)} functions found, {len(names)} named, in {time.time() - t0:.1f}s")
 
@@ -116,6 +119,13 @@ def main():
         if body:
             bodies[f.fn.start] = body
     crflow.solve(bodies)
+    plain |= {f.fn.start for f in lifters if f.plain}
+    wrapped = {a for a, n in hle.items() if n.startswith("wrap:")}
+    regs = regflow.solve(bodies, plain, wrapped)
+    print(f"registers: {sum(1 for r in regs.values() if r.frameless)} functions without a stack frame, "
+          f"{sum(1 for r in regs.values() if not r.balanced)} whose frame is not followed, "
+          f"{sum(1 for r in regs.values() if r.clob)} change registers they should keep, "
+          f"{sum(1 for r in regs.values() if r.lost)} read one after an indirect call")
     odd = [b for b in bodies.values() if b.livein & crflow.LOCAL & ~crflow.VARARGS or b.ret_need]
     print(f"condition register: {len(odd)} functions pass bits to or from their caller, "
           f"{sum(1 for b in bodies.values() if b.lost)} read bits after an indirect call")
@@ -126,11 +136,17 @@ def main():
         for f in lifters[k:k + CHUNK]:
             if f.fn.start in names:
                 lines.append(f"/* {names[f.fn.start]} */")
-            body = f.text(bodies.get(f.fn.start), bodies)
+            body = f.text(bodies.get(f.fn.start), bodies, regs, wrapped)
             unimpl += sum("ppc_unimplemented" in l for l in body)
             lines += body
         write_if_changed(os.path.join(args.out_dir, f"ppc_recomp_{k // CHUNK:03d}.c"),
                          "\n".join(lines) + "\n")
+
+    # for tools/lifter/abtest.py: the r and f registers each function reads
+    mask = 0xFFFFFFFF
+    write_if_changed(os.path.join(args.out_dir, "ppc_reads.txt"),
+                     "".join(f"{a:08X} {r.s_in & mask:08X} {r.s_in >> 32 & mask:08X}\n"
+                             for a, r in sorted(regs.items())))
 
     # chunks left over from a previous run with more functions
     n_chunks = (len(funcs) + CHUNK - 1) // CHUNK

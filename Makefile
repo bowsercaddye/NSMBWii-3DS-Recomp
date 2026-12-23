@@ -38,7 +38,7 @@ OPT         := -O2 -DRT_LAZY_RAM -DRT_SMALL_CODE
 #---------------------------------------------------------------------------------
 ARCH    := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 
-CFLAGS  := -g -Wall -Wno-unused-label $(OPT) -std=gnu11 -mword-relocations \
+CFLAGS  := -g -Wall -Wno-unused-label -Wno-unused-but-set-variable $(OPT) -std=gnu11 -mword-relocations \
            -ffunction-sections $(ARCH)
 CFLAGS  += $(INCLUDE) -D__3DS__
 ifeq ($(TRACE),1)
@@ -62,7 +62,7 @@ CFLAGS  += -DRT_PROF_EVERY=0
 endif
 ASFLAGS := -g $(ARCH)
 LDFLAGS  = -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--gc-sections \
-           -Wl,--wrap=__system_allocateHeaps
+           -Wl,--wrap=__system_allocateHeaps -Wl,--section-ordering-file,$(TOPDIR)/config/func_order.ld
 
 LIBS    := -lcitro3d -lctru -lm
 LIBDIRS := $(CTRULIB)

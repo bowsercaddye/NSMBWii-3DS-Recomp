@@ -814,9 +814,10 @@ static RT_NORETURN void run_fresh(HostThread *me)
     uint32_t pc = ld32(ctx + CTX_SRR0);
     rt_log("[t%d] start context %08lX at %08lX (%s)", me->id, (unsigned long)ctx,
            (unsigned long)pc, symbol_name(pc, NULL));
+    uint32_t back = c->lr;             /* recompiled code does not keep lr */
     ppc_call_indirect(c, pc);
     /* the entry returned: continue at its return address (OSExitThread) */
-    ppc_call_indirect(c, c->lr);
+    ppc_call_indirect(c, back);
     rt_fatal("guest thread ran past its exit function");
 }
 

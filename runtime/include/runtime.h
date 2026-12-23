@@ -30,6 +30,10 @@ void guest_read(void *dst, uint32_t addr, uint32_t len);
 int iso_open(const char *path);
 int iso_read(uint64_t part_offset, void *dst, uint32_t len);   /* partition-relative */
 int iso_read_raw(uint64_t disc_offset, void *dst, uint32_t len);
+/* sound_3ds.c: samples read from the disc when first played */
+int samples_skip(uint64_t off, uint32_t guest, const uint8_t *data, uint32_t n);
+void samples_need(uint32_t guest, uint32_t n);
+void samples_log(void);
 uint64_t iso_partition_offset(void);
 
 /* loader.c */

@@ -207,7 +207,10 @@ static int di_ioctl(uint32_t cmd, uint32_t in, uint32_t in_len, uint32_t out, ui
         }
         for (uint32_t n = 0; n < len; n += sizeof s_xfer) {
             uint32_t k = len - n < sizeof s_xfer ? len - n : sizeof s_xfer;
+            if (samples_skip(off + n, out + n, NULL, k))
+                continue;
             iso_read(off + n, s_xfer, k);
+            samples_skip(off + n, out + n, s_xfer, k);
             guest_write(out + n, s_xfer, k);
         }
         return 1;

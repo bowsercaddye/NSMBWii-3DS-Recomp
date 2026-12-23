@@ -197,7 +197,7 @@ static void free_retired(int all)
 }
 static uint32_t s_gtex_bytes;
 extern u32 __ctru_heap_size;
-#define GPU_TEX_BUDGET (g_old3ds ? 4u << 20 : 20u << 20)   /* of 10 and 40 MiB of linear memory */
+#define GPU_TEX_BUDGET (g_old3ds ? 11u << 19 : 20u << 20)  /* of 16.5 and 40 MiB of linear memory */
 
 static int pow2(int v)
 {
@@ -329,6 +329,7 @@ static void upload_rgba(C3D_Tex *tex, const uint32_t *src, int w, int h, int fx,
         }
     }
     GSPGPU_FlushDataCache(tex->data, tex->size);
+    g_gfx_loads++;
 }
 
 static GpuTex *find_efb_copy(uint32_t addr, int w, int h) { return ghash_find(addr, 1, w, h); }
@@ -2457,9 +2458,7 @@ int gfx_draw_direct(const struct VtxPlan *pl, const uint8_t *data, uint32_t coun
  * compared when something was written near it, or now and then regardless. */
 #define MODEL_SETS 128
 #define MODEL_WAYS 4
-/* Old 3DS: 4 MB kept every model of the opening, but from the world map on the
- * scene was covered in coloured noise. Why is not known; 2 MB draws clean. */
-#define MODEL_BUDGET (g_old3ds ? 2u << 20 : 10u << 20)
+#define MODEL_BUDGET (g_old3ds ? 7u << 19 : 10u << 20)
 
 typedef struct {
     uint32_t first, nidx;                 /* its indices */
@@ -2930,6 +2929,7 @@ int gfx_draw_list(uint32_t addr, const uint8_t *src, uint32_t size, uint32_t hav
             s_mstat[3]++;
             return 0;
         }
+        g_gfx_loads++;
     }
     m->last_use = s_frame;
 
@@ -3241,12 +3241,13 @@ void gfx_texture_will_change(void) {}
  * worse: a step is due every 16.683 ms, and a draw is skipped only when the
  * clock says we are already past the next step's deadline. Where the machine
  * keeps up -- menus, lighter levels -- nothing is ever skipped and the game
- * looks exactly as before. Two skips in a row is the limit, so the picture
- * always refreshes at least every third step however far behind we fall.
+ * looks exactly as before. One skip in a row is the limit: every other step
+ * is shown however far behind we fall. Two made the game itself a little
+ * faster and the picture a good deal choppier.
  * sdmc:/3ds/nsmbw/frameskip overrides: 1 disables skipping entirely, N > 1
  * forces a draw every Nth frame. */
 #define SIM_STEP_US 16683             /* one 59.94 Hz simulation step */
-#define SKIP_RUN_MAX 2                /* never skip more than this in a row */
+#define SKIP_RUN_MAX 1                /* never skip more than this in a row */
 int g_gfx_skip_frame;
 static int s_skip_n = -1;
 static uint32_t s_skip_ctr, s_skip_run;
@@ -3286,13 +3287,14 @@ static uint64_t s_step_due;
 
 void gfx_present(void)
 {
-    g_gfx_prims_last = s_prims_cur;
+    if (!g_gfx_skip_frame)
+        g_gfx_prims_last = s_prims_cur;
     s_prims_cur = 0;
     plat_status(g_gfx_prims_last);
     if (s_skip_n < 0) {
         /* Adaptive by default: this is what keeps the game off slow motion.
          * A step is due every target_us(), and a draw is skipped only when
-         * the clock is already past that deadline, at most twice running.
+         * the clock is already past that deadline, never twice running.
          * A scene already meeting its target never skips a frame.
          *
          * This used to blacken the screen. The cause was not the skipping
@@ -3365,7 +3367,8 @@ void gfx_present(void)
 frame_done:
     /* Decide before the next frame's drawing begins: exp_drop() in
      * gx_vertex.c reads the flag for every primitive. */
-    s_prims_seen_last = g_gfx_prims_seen;
+    if (!skipped)                 /* the game does not draw a skipped one: see frame_skip.c */
+        s_prims_seen_last = g_gfx_prims_seen;
     g_gfx_prims_seen = 0;
     if (!skipped) {
         /* Measure only drawn frames: a skipped one says nothing about how
@@ -3423,7 +3426,7 @@ frame_done:
         if (!s_step_due || now > s_step_due + 40 * (uint64_t)step)
             s_step_due = now;                  /* first step, or hopelessly adrift */
         s_step_due += step;
-        int behind = (int64_t)(now - s_step_due) > 0;
+        int behind = (int64_t)(now - s_step_due) > 0 && !g_gfx_hold;
         /* A copy the game asked for while we were skipping produced an
          * empty texture. Draw the next frame whatever the clock says, so it
          * is filled in rather than left black. */
@@ -3534,6 +3537,7 @@ frame_done:
                (unsigned long)(linearSpaceFree() >> 10), (unsigned long)(vramSpaceFree() >> 10),
                (unsigned long)(s_gtex_bytes >> 10));
         gram_log();
+        samples_log();
         memset(s_tl_count, 0, sizeof s_tl_count);
         s_tl_gentype = 0;
     }

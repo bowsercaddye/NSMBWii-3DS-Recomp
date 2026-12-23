@@ -41,6 +41,10 @@ static inline uint32_t ppc_clz(uint32_t v) { return v ? __builtin_clz(v) : 32; }
 typedef union { double d; uint64_t u; } fpr_t;
 typedef struct { uint8_t lt, gt, eq, so; } crf_t;
 
+/* the bits of a floating point register kept in a C variable */
+RT_INLINE uint64_t d2u(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
+RT_INLINE double u2d(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
+
 typedef struct PPCContext {
     uint32_t r[32];
     fpr_t f[32];        /* ps0 / plain FPR */
@@ -63,7 +67,23 @@ typedef struct PPCContext {
  * instruction on each of the 468,000 guest accesses in the generated code. */
 extern uintptr_t g_membias[65536];
 
-RT_INLINE uint8_t *host_ptr(uint32_t a) { return (uint8_t *)(g_membias[a >> 16] + a); }
+#if defined(__3DS__) && defined(RT_LAZY_RAM)
+/* where guest_ram.c puts MEM1, for addresses known when compiling: the game's
+ * own data and what follows it, which mem_init() maps in one piece */
+#define RT_MEM1_HOST 0x08FB5000u
+#define RT_FIXED(a) (__builtin_constant_p(a) && (a) - 0x802D0000u < 0x81800000u - 0x802D0000u)
+#define RT_FIXED_PTR(a) ((uint8_t *)((a) - 0x80000000u + RT_MEM1_HOST))
+#else
+#define RT_FIXED(a) 0
+#define RT_FIXED_PTR(a) ((uint8_t *)0)
+#endif
+
+RT_INLINE uint8_t *host_ptr(uint32_t a)
+{
+    if (RT_FIXED(a))
+        return RT_FIXED_PTR(a);
+    return (uint8_t *)(g_membias[a >> 16] + a);
+}
 
 RT_INLINE uint32_t ROTL32(uint32_t x, uint32_t n) { n &= 31; return n ? (x << n) | (x >> (32 - n)) : x; }
 
@@ -103,6 +123,8 @@ RT_INLINE uint8_t *host_ptr_o(uint32_t b, int32_t o) {
      * negative offset, which C++ downcasts do produce) wraps to the top of the
      * guest space and lands outside every allocation; applied here it reaches
      * into the leading slack, where a wild access can do no harm. */
+    if (RT_FIXED(b))
+        return RT_FIXED_PTR(b) + o;
     return (uint8_t *)(g_membias[b >> 16] + b + (uintptr_t)(intptr_t)o);
 }
 RT_INLINE uint32_t ld8_o(uint32_t b, int32_t o)  { return *host_ptr_o(b, o); }

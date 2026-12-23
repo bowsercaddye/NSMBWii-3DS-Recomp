@@ -31,7 +31,7 @@ void __wrap___system_allocateHeaps(void)
 {
     g_old3ds = OS_KernelConfig->app_memtype < 6;   /* 6, 7: 124 and 178 MiB, New 3DS only */
     __ctru_heap_size = (g_old3ds ? 9 : 28) * 512 * 1024;
-    __ctru_linear_heap_size = (g_old3ds ? 25 : 80) * 512 * 1024;
+    __ctru_linear_heap_size = (g_old3ds ? 33 : 80) * 512 * 1024;
     __real___system_allocateHeaps();
 }
 
@@ -343,6 +343,7 @@ static FILE *s_log;
  * lines a window of stats nobody can read as it flies past. Lines now go to a
  * small ring that the status panel prints at a fixed place, so the screen
  * stays legible and log.txt still receives everything. */
+extern int g_gfx_skip_frame;              /* gfx_c3d.c */
 #define LOGRING 7
 #define LOGCOLS 40
 static char s_ring[LOGRING][LOGCOLS];
@@ -390,10 +391,11 @@ static void panel_line(const char *fmt, ...)
 void plat_status(uint32_t prims)
 {
     static uint64_t next_us, prev_us;
-    static uint32_t frames;
-    static float fps, frame_ms;
+    static uint32_t frames, pictures;
+    static float fps, pps, frame_ms;
     uint64_t now = plat_time_us();
     frames++;
+    pictures += !g_gfx_skip_frame;
     if (prev_us && now > prev_us) {
         float ms = (float)(now - prev_us) / 1000.0f;
         frame_ms = frame_ms ? frame_ms * 0.9f + ms * 0.1f : ms;   /* smoothed */
@@ -404,10 +406,10 @@ void plat_status(uint32_t prims)
     if (next_us) {
         uint64_t span = now - (next_us - 500000);
         if (span)
-            fps = (float)frames * 1e6f / (float)span;
+            fps = (float)frames * 1e6f / (float)span, pps = (float)pictures * 1e6f / (float)span;
     }
     next_us = now + 500000;
-    frames = 0;
+    frames = pictures = 0;
 
     struct mallinfo mi = mallinfo();
     panel_at(1, 1);
@@ -415,6 +417,7 @@ void plat_status(uint32_t prims)
     panel_line("3DS, built " __DATE__ " " __TIME__);
     panel_line("");
     panel_line("   %6.1f fps     %6.1f ms/frame", (double)fps, (double)frame_ms);
+    panel_line("   %6.1f pictures a second", (double)pps);
     panel_line("   %6lu primitives last frame", (unsigned long)prims);
     panel_line("");
     panel_line("   heap   %5lu / %5lu KiB",
@@ -424,8 +427,8 @@ void plat_status(uint32_t prims)
     panel_line("   VRAM   %5lu KiB free",
                (unsigned long)(vramSpaceFree() >> 10));
     panel_line("");
-    panel_line("audio muted. sdmc:/3ds/nsmbw/ flags:");
-    panel_line("  enable_audio  no_skip_intro");
+    panel_line("sdmc:/3ds/nsmbw/ flags:");
+    panel_line("  mute          no_skip_intro");
     panel_line("  autoplay      vtx_stats");
     panel_line("---------------------------------------");
     for (unsigned i = 0; i < LOGRING; i++) {

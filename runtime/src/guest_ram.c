@@ -137,6 +137,16 @@ void gram_idle(uint32_t guest, uint32_t len)
         if (s_state[p] == LIVE) { s_state[p] = IDLE; s_live--; s_idle++; }
 }
 
+/* idle pages inside the range go back to the system now */
+void gram_drop(uint32_t guest, uint32_t len)
+{
+    uint32_t o = span_off(guest);
+    if (s_all || !o || len > SPAN - o)
+        return;
+    for (uint32_t p = (o + PG - 1) / PG, end = (o + len) / PG; p < end; p++)
+        if (s_state[p] == IDLE) { s_state[p] = NONE; s_idle--; host_release(p, 1); }
+}
+
 int gram_backed(uint32_t guest)
 {
     uint32_t o = span_off(guest);
@@ -200,6 +210,7 @@ int gram_init(uint8_t **mem1, uint8_t **mem2)
     /* the top of the 96 MiB the heap address range holds; libctru's own heap
      * is at the bottom (__ctru_heap_size) */
     s_base = (uint8_t *)(0x0E000000u - NPG * PG);
+    _Static_assert(0x0E000000u - NPG * PG + OFF1 == RT_MEM1_HOST, "RT_MEM1_HOST in ppc_context.h");
 #else
     s_base = VirtualAlloc(NULL, SPAN, MEM_RESERVE, PAGE_READWRITE);
     AddVectoredExceptionHandler(1, on_fault);
@@ -246,6 +257,8 @@ PLAIN(ram_FrmCreate) PLAIN(ram_FrmAlloc) PLAIN(ram_FrmRecord) PLAIN(ram_FrmFree)
 PLAIN(ram_memset) PLAIN(ram_NoTouch)
 #else
 
+int audio_off(void);                       /* dsp.c */
+
 /* a block that will hold a child heap: back its header only, the child's own
  * allocations back the rest */
 static int s_child;
@@ -254,9 +267,11 @@ static int s_child;
 /* allocations the CPU never writes: see ram_NoTouch */
 static int s_notouch;
 
+int samples_block(uint32_t size);          /* sound_3ds.c */
+
 static uint32_t block_len(uint32_t len)
 {
-    if (s_notouch && len >= 0x4000u)
+    if ((s_notouch && len >= 0x4000u) || samples_block(len))
         return 0x20u;
     if (!s_child)
         return len;
@@ -279,11 +294,11 @@ void ram_NoTouch(PPCContext *c, orig_t orig)
 /* EGG / game "create heap (size, parent)" */
 void ram_ChildHeap(PPCContext *c, orig_t orig)
 {
-    /* dAudio::init asks for 13 MiB of sound data. Sound is off on an Old 3DS:
-     * with a small heap the sound archive cannot load its banks, and the
-     * player treats every sound as unavailable. r31 is the caller's copy of
-     * the size, handed to the sound player right after. */
-    if (g_old3ds && c->lr == 0x80069758u && c->r[31] == 0x00D00000u) {
+    /* dAudio::init asks for 13 MiB of sound data. Muted on an Old 3DS, a small
+     * heap will do: the sound archive cannot load its banks, and the player
+     * treats every sound as unavailable. r31 is the caller's copy of the size,
+     * handed to the sound player right after. */
+    if (g_old3ds && audio_off() && c->lr == 0x80069758u && c->r[31] == 0x00D00000u) {
         c->r[31] = 0x00180000u;
         c->r[3] = 0x00181000u;
     }

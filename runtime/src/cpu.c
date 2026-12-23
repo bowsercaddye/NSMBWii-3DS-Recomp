@@ -4,8 +4,11 @@
 #include <string.h>
 #include "runtime.h"
 
-/* indirect calls (virtual functions, function pointers) hit a small
- * direct-mapped cache before the binary search over ~39,000 functions */
+/* indirect calls (virtual functions, function pointers) hit a small cache, two
+ * entries to a set, before the binary search over ~39,000 functions. Functions
+ * start at multiples of 16: indexed by addr >> 2, as it was, three quarters of
+ * the entries stayed empty and half of a frame's functions threw each other
+ * out, each time for 16 steps through memory no cache holds. */
 #define CALL_CACHE 4096
 static struct { uint32_t addr; ppc_func_t fn; } s_call_cache[CALL_CACHE];
 
@@ -13,11 +16,16 @@ static ppc_func_t search_function(uint32_t addr);
 
 ppc_func_t lookup_function(uint32_t addr)
 {
-    uint32_t h = (addr >> 2) & (CALL_CACHE - 1);
+    uint32_t h = (addr >> 4 ^ addr >> 15) & (CALL_CACHE - 1);
     if (s_call_cache[h].addr == addr && s_call_cache[h].fn)
         return s_call_cache[h].fn;
-    ppc_func_t fn = search_function(addr);
+    ppc_func_t fn = s_call_cache[h ^ 1].addr == addr ? s_call_cache[h ^ 1].fn : NULL;
+    if (fn)
+        return fn;
+    fn = search_function(addr);
     if (fn) {
+        if (s_call_cache[h].fn)            /* the newest in front */
+            s_call_cache[h ^ 1] = s_call_cache[h];
         s_call_cache[h].addr = addr;
         s_call_cache[h].fn = fn;
     }

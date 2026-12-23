@@ -100,6 +100,8 @@ extern uint32_t g_vtx_stats[24];
 extern uint32_t g_last_index[16];      /* per-vertex work breakdown, see gx_vertex.c */
 extern uint32_t g_gfx_prims_last;
 extern int g_gfx_skip_frame;
+extern uint32_t g_gfx_loads;          /* frame_skip.c */
+extern int g_gfx_hold;
 extern uint32_t g_gfx_prims_seen;    /* primitives offered this frame */
 extern int g_gfx_keep;               /* primitives kept per 16; 16 = all */         /* this frame is simulated but not drawn */    /* primitives in the frame just presented */
 uint32_t gx_vertex_size(int vat);

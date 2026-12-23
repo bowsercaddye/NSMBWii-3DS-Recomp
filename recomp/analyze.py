@@ -69,6 +69,16 @@ class Program:
             cache[sec.addr] = self.insns(sec)
         return cache[sec.addr], (addr - sec.addr) // 4
 
+    def small_data(self):
+        """{2: value, 13: value}, from the lis/ori pairs of __init_registers."""
+        if not hasattr(self, "_small_data"):
+            self._small_data = {}
+            stream, idx = self.stream_at(self.entry & ~0xFFF)
+            for i, j in zip(stream[idx:idx + 1024], stream[idx + 1:]):
+                if i.opcd == 15 and i.rA == 0 and i.rD in (2, 13) and j.opcd == 24 and j.rS == j.rA == i.rD:
+                    self._small_data.setdefault(i.rD, (i.simm << 16 | j.uimm) & 0xFFFFFFFF)
+        return self._small_data
+
     def special_entries(self):
         out = {self.entry}
         for rel in self.rels.values():
