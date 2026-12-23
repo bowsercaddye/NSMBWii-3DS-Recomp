@@ -1551,8 +1551,8 @@ static void setup_textures(DrawSetup *ds, float scale[3][2])
                          (minf == 1 || minf == 3 || minf == 5) ? GPU_LINEAR : GPU_NEAREST);
         C3D_TexBind(u, &g->tex);
         ds->unit_flip[u] = !g->efb_copy;
-        scale[u][0] = (float)g->w / g->tex.width;
-        scale[u][1] = (float)g->h / g->tex.height;
+        scale[u][0] = (float)g->w / (g->fx * g->tex.width);
+        scale[u][1] = (float)g->h / (g->fy * g->tex.height);
     }
 }
 
@@ -2800,17 +2800,29 @@ static void copy_to_texture(int x0, int y0, int w, int h, int half, uint32_t cop
         return;
     }
     if (!g) {
+        /* Whole-screen copies are kept at half size: at full size each is a
+         * 2 MB texture, two of them do not fit in VRAM, and only a texture in
+         * VRAM can be drawn into. The one that went to linear memory instead
+         * was never drawn and showed whatever had been there before. They are
+         * masks and blurs, on a screen 400 pixels wide. */
+        int sk = tw > 256 || th > 256 ? 2 : 1;
         g = gtex_alloc();
-        if (!C3D_TexInitVRAM(&g->tex, (u16)pow2(tw), (u16)pow2(th), GPU_RGBA8) &&
-            !C3D_TexInit(&g->tex, (u16)pow2(tw), (u16)pow2(th), GPU_RGBA8))
-            return;
+        while (!C3D_TexInitVRAM(&g->tex, (u16)(pow2(tw) / sk), (u16)(pow2(th) / sk), GPU_RGBA8)) {
+            sk *= 2;
+            if (pow2(tw) / sk < 8 || pow2(th) / sk < 8 || sk > 8) {
+                static int warned;
+                if (!warned++)
+                    rt_log("gfx: no VRAM for a %dx%d EFB copy", tw, th);
+                return;
+            }
+        }
         g->rt = C3D_RenderTargetCreateFromTex(&g->tex, GPU_TEXFACE_2D, 0, -1);
         g->used = 1;
         g->efb_copy = 1;
         g->key = dest;
         g->w = (uint16_t)tw;
         g->h = (uint16_t)th;
-        g->fx = g->fy = 1;
+        g->fx = g->fy = (uint8_t)sk;
         ghash_insert(g);
         s_gtex_bytes += g->tex.width * g->tex.height * 4;
     }
@@ -2822,12 +2834,19 @@ static void copy_to_texture(int x0, int y0, int w, int h, int half, uint32_t cop
     float sx0, st0, sx1, st1;
     efb_tc(x0, y0, &sx0, &st0);
     efb_tc(x0 + w, y0 + h, &sx1, &st1);
-    float x1n = 2.0f * tw / g->tex.width - 1.0f, y1n = 2.0f * th / g->tex.height - 1.0f;
+    float x1n = 2.0f * tw / g->fx / g->tex.width - 1.0f, y1n = 2.0f * th / g->fy / g->tex.height - 1.0f;
     static const float white[4] = {1, 1, 1, 1};
     quad(q, -1, -1, x1n, y1n, -0.5f, sx0, st0, sx1, st1, white);
     C3D_FrameDrawOn(g->rt);
     frag_forget();
     simple_env(1);
+    if (copy_fmt >= 7 && copy_fmt <= 10) {
+        /* one channel of the EFB, which reads back in all four */
+        static const GPU_TEVOP_RGB rgb[4] = {GPU_TEVOP_RGB_SRC_ALPHA, GPU_TEVOP_RGB_SRC_R, GPU_TEVOP_RGB_SRC_G, GPU_TEVOP_RGB_SRC_B};
+        static const GPU_TEVOP_A alpha[4] = {GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_G, GPU_TEVOP_A_SRC_B};
+        C3D_TexEnvOpRgb(C3D_GetTexEnv(0), rgb[copy_fmt - 7], 0, 0);
+        C3D_TexEnvOpAlpha(C3D_GetTexEnv(0), alpha[copy_fmt - 7], 0, 0);
+    }
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
     frag_forget();
     C3D_TexBind(0, &s_efb_tex);
@@ -2885,7 +2904,7 @@ static void patch_textures(GpuTex *src, uint32_t dest, uint32_t copy_fmt)
         float x0 = 2.0f * x * sx - 1.0f, x1 = 2.0f * (x + src->w) * sx - 1.0f;
         float ytop = 1.0f - 2.0f * y * sy, ybot = 1.0f - 2.0f * (y + src->h) * sy;
         static const float white[4] = {1, 1, 1, 1};
-        quad(q, x0, ybot, x1, ytop, -0.5f, 0, (float)src->h / src->tex.height, (float)src->w / src->tex.width, 0, white);
+        quad(q, x0, ybot, x1, ytop, -0.5f, 0, (float)src->h / src->fy / src->tex.height, (float)src->w / src->fx / src->tex.width, 0, white);
         C3D_FrameDrawOn(g->rt);
         frag_forget();
         simple_env(1);
@@ -3037,7 +3056,7 @@ static void show_copies(void)
             return;
         static const float white[4] = {1, 1, 1, 1};
         float x0 = -0.98f + (n % 10) * 0.19f, y0 = 0.75f - (n / 10) * 0.3f, x1 = x0 + 0.17f, y1 = y0 - 0.27f;
-        float s1 = (float)g->w / g->tex.width, t1 = (float)g->h / g->tex.height;
+        float s1 = (float)g->w / g->fx / g->tex.width, t1 = (float)g->h / g->fy / g->tex.height;
         quad(q, y1, -x0, y0, -x1, -0.5f, 0, 0, s1, t1, white);
         /* the screen is on its side: s runs along NDC y */
         float ss[6] = {0, 0, s1, 0, s1, s1}, ts[6] = {0, t1, t1, 0, t1, 0};
