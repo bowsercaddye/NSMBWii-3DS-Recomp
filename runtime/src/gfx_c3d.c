@@ -983,6 +983,17 @@ static int plan_channel(In a, In b, In c, In d, int sub, uint32_t bias, Op *ops)
             ops[0].inv[1] = lkind == 3;
             return 1;
         }
+        if (d.kind == IN_SRC && d.src == GPU_PREVIOUS && !(c.kind == IN_SRC && c.src == GPU_PREVIOUS) &&
+            !(a.kind == IN_SRC && a.src == GPU_PREVIOUS)) {
+            /* d is the stage before, which the first of two operations hides
+             * from the second. Add the halves of the lerp to it in turn; that
+             * also needs only one constant at a time. */
+            ops[0].func = GPU_MULTIPLY_ADD;
+            ops[0].s[0] = b; ops[0].s[1] = c; ops[0].s[2] = d;
+            ops[1].func = GPU_MULTIPLY_ADD;
+            ops[1].s[0] = a; ops[1].s[1] = c; ops[1].inv[1] = 1; ops[1].prev_op[2] = 1;
+            return 2;
+        }
         ops[0].func = GPU_INTERPOLATE; ops[0].s[0] = b; ops[0].s[1] = a; ops[0].s[2] = c;
         ops[1].func = GPU_ADD; ops[1].s[0] = d; ops[1].prev_op[1] = 1;
         return 2;
@@ -1079,6 +1090,17 @@ static void emit_op(C3D_TexEnv *env, const Op *op, int is_alpha, Consts *k)
     C3D_TexEnvFunc(env, is_alpha ? C3D_Alpha : C3D_RGB, op->func);
 }
 
+static void known_constant(In *in, int is_alpha)
+{
+    if (in->kind != IN_SRC || in->src != GPU_CONSTANT || !in->needs_const)
+        return;
+    uint32_t bytes = operand_bytes(is_alpha, in->op), v = in->constant & bytes;
+    if (v == 0)
+        in->kind = IN_ZERO;
+    else if (v == bytes)
+        in->kind = IN_ONE;
+}
+
 static void build_program(const DrawSetup *ds, Program *p)
 {
     uint32_t gen = g_gx.bp[BP_GENMODE];
@@ -1118,6 +1140,16 @@ static void build_program(const DrawSetup *ds, Program *p)
             build_input(1, asel[k], unit, tswap, rswap, kc, ka, rs_rgb, rs_a, cur, buffered, &ai[k]);
         }
         Op cop[2], aop[2];
+        /* The registers and constants a stage reads are very often plain 0 or 1.
+         * Known as such, lerp(0, r, tex) + prev is one operation with one
+         * constant; not known, it took two operations and two constants, more
+         * than a PICA stage has. */
+        for (int k = 0; k < 4; k++) {
+            if (!BITS(cenv, 16, 2))
+                known_constant(&ci[k], 0);
+            if (!BITS(aenv, 16, 2))
+                known_constant(&ai[k], 1);
+        }
         int nc = plan_channel(ci[0], ci[1], ci[2], ci[3], (int)BITS(cenv, 18, 1), BITS(cenv, 16, 2), cop);
         int na = plan_channel(ai[0], ai[1], ai[2], ai[3], (int)BITS(aenv, 18, 1), BITS(aenv, 16, 2), aop);
         int steps = nc > na ? nc : na;
@@ -1174,10 +1206,36 @@ static int prog_key(const DrawSetup *ds, uint32_t *k)
         k[n++] = g_gx.bp[BP_KSEL(i)];
     for (int i = 0; i < 8; i++)
         k[n++] = (uint32_t)(ds->unit[i] + 1);
-    memcpy(&k[n], g_gx.tev_reg, sizeof g_gx.tev_reg);
-    n += 16;
-    memcpy(&k[n], g_gx.tev_konst, sizeof g_gx.tev_konst);
-    n += 16;
+    /* Only the registers and constants some stage reads: the others change
+     * between draws, and with them in the key the translation was redone
+     * several times a frame for nothing. */
+    uint32_t regs = 0, konsts = 0;
+    for (int s = 0; s < nstages; s++) {
+        uint32_t c = g_gx.bp[BP_TEV_COLOR(s)], a = g_gx.bp[BP_TEV_ALPHA(s)];
+        uint32_t ks = g_gx.bp[BP_KSEL(s / 2)] >> ((s & 1) * 10), kc = BITS(ks, 4, 5), ka = BITS(ks, 9, 5);
+        for (int i = 0; i < 16; i += 4)
+            if (BITS(c, i, 4) < 8)
+                regs |= 1u << (BITS(c, i, 4) >> 1);
+        for (int i = 4; i < 16; i += 3)
+            if (BITS(a, i, 3) < 4)
+                regs |= 1u << BITS(a, i, 3);
+        if (kc >= 12)
+            konsts |= 1u << (kc & 3);
+        if (ka >= 16)
+            konsts |= 1u << (ka & 3);
+    }
+    for (int i = 0; i < 4; i++, n += 4) {
+        if (regs >> i & 1)
+            memcpy(&k[n], g_gx.tev_reg[i], 16);
+        else
+            memset(&k[n], 0, 16);
+    }
+    for (int i = 0; i < 4; i++, n += 4) {
+        if (konsts >> i & 1)
+            memcpy(&k[n], g_gx.tev_konst[i], 16);
+        else
+            memset(&k[n], 0, 16);
+    }
     return n;
 }
 
