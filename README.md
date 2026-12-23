@@ -44,14 +44,9 @@ You need:
 - **Python 3.10+** and, depending on the target, **Visual Studio** (PC) or
   **devkitPro** (3DS).
 
-Then it is four steps:
-
-```bash
-python tools/extract_disc.py nsmbwii.iso game     # 1. extract the disc
-python -m recomp game build/gen                   # 2. recompile the game code
-python tools/build_pc.py                          # 3a. build for Windows
-make cia-full                                     # 3b. or for the 3DS (devkitPro shell)
-```
+Put the disc image in the project folder as `nsmbwii.iso`, then **double-click
+`build.bat`** for the 3DS, or run `build pc` for Windows. It extracts the disc,
+recompiles the game and builds, doing only what is needed.
 
 👉 **Step-by-step guide, with every tool and where each file goes:
 [docs/BUILDING.md](docs/BUILDING.md)**

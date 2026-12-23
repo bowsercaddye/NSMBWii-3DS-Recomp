@@ -3,6 +3,7 @@
 # Addresses are for SMNE01 rev 2.
 
 # --- CPU / OS primitives (runtime/src/hle_os.c)
+800E4E40             hle_main_step       # one pass of the main loop: steps and pictures apart
 OSLoadContext        hle_OSLoadContext
 OSSaveContext        hle_OSSaveContext_indirect   # direct calls get setjmp inline
 OSEnableInterrupts   hle_OSEnableInterrupts
@@ -61,3 +62,77 @@ DCFlushRangeNoSync   hle_nop
 DCStoreRangeNoSync   hle_nop
 ICInvalidateRange    hle_nop
 DCZeroRange          hle_DCZeroRange   # this one really does zero memory
+
+# ---- compiler register save/restore helpers (runtime/src/hle_ppc.c)
+# A fall-through chain in the game, so each link is its own entry point and
+# the recompiler emits each as a C function tail-calling the next: entering
+# _savegpr_14 costs fourteen calls, and fourteen g_membias lookups, because
+# host_ptr_o can only share a page lookup within one function. Flat C does
+# the whole run in one of each. 5504 call sites in the generated source.
+_savegpr_14   hle_savegpr_14
+_savegpr_15   hle_savegpr_15
+_savegpr_16   hle_savegpr_16
+_savegpr_17   hle_savegpr_17
+_savegpr_18   hle_savegpr_18
+_savegpr_19   hle_savegpr_19
+_savegpr_20   hle_savegpr_20
+_savegpr_21   hle_savegpr_21
+_savegpr_22   hle_savegpr_22
+_savegpr_23   hle_savegpr_23
+_savegpr_24   hle_savegpr_24
+_savegpr_25   hle_savegpr_25
+_savegpr_26   hle_savegpr_26
+_savegpr_27   hle_savegpr_27
+_restgpr_14   hle_restgpr_14
+_restgpr_15   hle_restgpr_15
+_restgpr_16   hle_restgpr_16
+_restgpr_17   hle_restgpr_17
+_restgpr_18   hle_restgpr_18
+_restgpr_19   hle_restgpr_19
+_restgpr_20   hle_restgpr_20
+_restgpr_21   hle_restgpr_21
+_restgpr_22   hle_restgpr_22
+_restgpr_23   hle_restgpr_23
+_restgpr_24   hle_restgpr_24
+_restgpr_25   hle_restgpr_25
+_restgpr_26   hle_restgpr_26
+_restgpr_27   hle_restgpr_27
+_savefpr_23   hle_savefpr_23
+_savefpr_28   hle_savefpr_28
+_restfpr_23   hle_restfpr_23
+_restfpr_28   hle_restfpr_28
+
+# Hot leaves with native versions (runtime/src/hle_math.c)
+PSMTXConcat hle_PSMTXConcat
+PSMTXCopy hle_PSMTXCopy
+PSMTXIdentity hle_PSMTXIdentity
+PSMTXRotRad hle_PSMTXRotRad
+801C09F0 hle_PSMTXRotTrig
+PSMTXTrans hle_PSMTXTrans
+PSMTXTransApply hle_PSMTXTransApply
+PSMTXScale hle_PSMTXScale
+PSMTXScaleApply hle_PSMTXScaleApply
+PSMTXMultVec hle_PSMTXMultVec
+80238200 hle_MTX34MultTrans
+802382B0 hle_MTX34RotXYZFIdx
+802403C0 hle_AnmCurve12
+801C9A80 hle_GXLoadTexMtxImm
+801C9940 hle_GXLoadPosMtxImm
+8026C210 hle_AuxReverb
+801C99C0 hle_GXLoadNrmMtxImm
+80237BD0 hle_SinFIdx
+80237C40 hle_CosFIdx
+802E8620 hle_sqrt
+800B3100 hle_RectOverlap
+80080880 hle_BgCtrInSpan
+8010A6C0 hle_TileQuad
+801C7350 hle_GXLoadTexObjPreLoaded
+801C5570 hle_GXBegin
+
+# Entry hooks: + runs the C function first, then the original
+801D4710 +hook_heap_free
+80168180 +hook_mdl_node
+# skip_*: returns to the caller when the C function says so
+8016A1A0 +skip_mdl_calc
+802CD4B0 +skip_light_maps
+80101AA0 +skip_loop_pos

@@ -17,6 +17,8 @@
 .constf consts(1.0, 0.0, 0.0039215686, 0.0)
 .alias  ones  consts.xxxx
 .alias  inv255 consts.zzzz
+.alias  tczw  consts.yyyx   ; (_, _, 0.0, 1.0): the z and w a texcoord
+                            ; output must carry, see outtc writes below
 
 .out outpos position
 .out outclr color
@@ -74,6 +76,8 @@
 	mov r4, tcs[0]
 	mul outtc0.x, r2.x, r4.x
 	mad outtc0.y, r2.y, r4.y, r4.z
+	mov outtc0.zw, tczw        ; all four configured components must be
+	                           ; written exactly once or the PICA freezes
 
 	; unit 1
 	mov r1.xyz, insrc1
@@ -102,6 +106,8 @@
 	mov r4, tcs[1]
 	mul outtc1.x, r2.x, r4.x
 	mad outtc1.y, r2.y, r4.y, r4.z
+	mov outtc1.zw, tczw        ; all four configured components must be
+	                           ; written exactly once or the PICA freezes
 
 	; unit 2
 	mov r1.xyz, insrc2
@@ -130,6 +136,8 @@
 	mov r4, tcs[2]
 	mul outtc2.x, r2.x, r4.x
 	mad outtc2.y, r2.y, r4.y, r4.z
+	mov outtc2.zw, tczw        ; all four configured components must be
+	                           ; written exactly once or the PICA freezes
 
 	end
 .end

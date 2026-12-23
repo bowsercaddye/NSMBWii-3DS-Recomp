@@ -27,6 +27,8 @@ struct plat_sem { LightSemaphore s; };
 plat_sem *plat_sem_create(void)
 {
     plat_sem *s = malloc(sizeof *s);
+    if (!s)
+        rt_fatal("out of memory for a thread semaphore");
     LightSemaphore_Init(&s->s, 0, 0x7FFF);
     return s;
 }
@@ -97,11 +99,13 @@ static void catch_crashes(void)
     void *stack = malloc(CRASH_STACK);
     if (stack)
         threadOnException(crash_handler, (u8 *)stack + CRASH_STACK, WRITE_DATA_TO_HANDLER_STACK);
+    else
+        rt_log("no handler stack: a crash on this thread will not write crash.txt");
 }
 
 /* hangs: no presented frame for 30 s writes hang.txt once (graphics stage,
  * guest thread, last guest functions) */
-volatile uint32_t g_gfx_stage, g_progress;
+volatile uint32_t g_gfx_stage, g_progress, g_frames_drawn;
 
 /* ---------------------------------------------------------------- profiler
  * Where does the guest actually spend its time? Every recompiled function
@@ -146,7 +150,7 @@ static void prof_report(void)
         return;
     }
     rt_log("[guest] %lu samples, busiest guest functions:", (unsigned long)s_psamp_total);
-    for (int rank = 0; rank < 15; rank++) {
+    for (int rank = 0; rank < 70; rank++) {
         uint32_t best = 0, besti = PROF_SLOTS;
         for (uint32_t i = 0; i < PROF_SLOTS; i++)
             if (s_psamp[i].hits > best) { best = s_psamp[i].hits; besti = i; }
@@ -165,6 +169,47 @@ static void prof_report(void)
 }
 #endif /* RT_TRACE_RING */
 
+#ifdef RT_GXPROF
+/* The renderer's call stack, kept by the hooks GXPROF=1 compiles in. */
+static void *volatile s_gxstk[64];
+static volatile int s_gxdep;
+__attribute__((no_instrument_function)) void __cyg_profile_func_enter(void *fn, void *site)
+{
+    (void)site;
+    s_gxstk[++s_gxdep & 63] = fn;
+}
+__attribute__((no_instrument_function)) void __cyg_profile_func_exit(void *fn, void *site)
+{
+    (void)fn; (void)site;
+    if (s_gxdep > 0)
+        s_gxdep--;
+}
+static struct { uint32_t fn, self, all, stamp; } s_gxf[256];
+static void gxprof_sample(void)
+{
+    static uint32_t n;
+    int d = s_gxdep;
+    n++;
+    for (int i = d > 63 ? 63 : d; i >= 1; i--) {
+        uint32_t f = (uint32_t)s_gxstk[i], h = (f >> 2) & 255;
+        for (int k = 0; k < 256; k++, h = (h + 1) & 255)
+            if (s_gxf[h].fn == f || !s_gxf[h].fn) {
+                s_gxf[h].fn = f;
+                s_gxf[h].self += i == d;
+                if (s_gxf[h].stamp != n) { s_gxf[h].stamp = n; s_gxf[h].all++; }
+                break;
+            }
+    }
+    if (n % 10000 == 0) {
+        for (int k = 0; k < 256; k++)
+            if (s_gxf[k].all >= 20)
+                rt_log("[gxf] %08lX %lu %lu", (unsigned long)s_gxf[k].fn, (unsigned long)s_gxf[k].self, (unsigned long)s_gxf[k].all);
+        rt_log("[gxf] end %lu", (unsigned long)n);
+        memset(s_gxf, 0, sizeof s_gxf);
+    }
+}
+#endif
+
 static void profiler(void *arg)
 {
     (void)arg;
@@ -174,12 +219,90 @@ static void profiler(void *arg)
     for (;;) {
         svcSleepThread(1000000LL);            /* 1 ms: about 50 samples a frame */
         prof_note(g_trace_ring[(g_trace_pos - 1) & 1023]);
+#ifdef RT_GXPROF
+        gxprof_sample();
+#endif
         if (plat_time_us() >= next_report) {
             next_report = plat_time_us() + 10000000ull;
             prof_report();
         }
     }
 #endif
+}
+
+/* Inclusive profile: "stack_prof" walks the guest's stack back chain every
+ * millisecond and credits each function on it once, so a function's figure is
+ * the time spent in it and everything it called -- which part of the game's
+ * frame, rather than which leaf. Works without the trace ring. The guest may
+ * be anywhere when it is read; a torn chain costs one odd sample. Function
+ * addresses only: build/gen/symbols.txt has the names there are. */
+#define SPROF_SLOTS 4096
+static struct { uint32_t addr, hits, parent; } *s_sprof;
+
+static uint32_t func_start(uint32_t a)
+{
+    uint32_t lo = 0, hi = g_ppc_func_count;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        if (g_ppc_funcs[mid].addr <= a) lo = mid + 1; else hi = mid;
+    }
+    return lo ? g_ppc_funcs[lo - 1].addr : 0;
+}
+
+static void stack_profiler(void *arg)
+{
+    (void)arg;
+    s_sprof = calloc(SPROF_SLOTS, sizeof *s_sprof);
+    if (!s_sprof)
+        return;
+    uint32_t total = 0;
+    uint64_t next_report = plat_time_us() + 10000000ull;
+    for (;;) {
+        svcSleepThread(1000000LL);
+        uint32_t ra[48], n = 0, sp = rt_guest_sp();
+        for (int k = 0; k < 48 && sp >= 0x80000000u && sp < 0x94000000u && !(sp & 3); k++) {
+            uint32_t next = ld32(sp);
+            if (next <= sp || next >= 0x94000000u)
+                break;
+            uint32_t a = func_start(ld32(next + 4));
+            uint32_t dup = 0;
+            for (uint32_t j = 0; j < n; j++)
+                dup |= ra[j] == a;
+            if (a && !dup)
+                ra[n++] = a;
+            sp = next;
+        }
+        total++;
+        for (uint32_t j = 0; j < n; j++) {
+            uint32_t h = (ra[j] * 2654435761u) >> 20;
+            for (uint32_t i = 0; i < 64; i++) {
+                uint32_t k = (h + i) & (SPROF_SLOTS - 1);
+                if (s_sprof[k].addr == ra[j] || !s_sprof[k].addr) {
+                    s_sprof[k].addr = ra[j];
+                    s_sprof[k].hits++;
+                    s_sprof[k].parent = j + 1 < n ? ra[j + 1] : 0;
+                    break;
+                }
+            }
+        }
+        if (plat_time_us() < next_report)
+            continue;
+        rt_log("[stack] %lu samples", (unsigned long)total);
+        for (int rank = 0; rank < 90; rank++) {
+            uint32_t b = 0;
+            for (uint32_t i = 1; i < SPROF_SLOTS; i++)
+                if (s_sprof[i].hits > s_sprof[b].hits) b = i;
+            if (s_sprof[b].hits * 100 < total)
+                break;
+            rt_log("[stack] %lu.%lu %08lX %08lX", (unsigned long)(s_sprof[b].hits * 100ull / total),
+                   (unsigned long)(s_sprof[b].hits * 1000ull / total % 10),
+                   (unsigned long)s_sprof[b].addr, (unsigned long)s_sprof[b].parent);
+            s_sprof[b].hits = 0;
+        }
+        memset(s_sprof, 0, SPROF_SLOTS * sizeof *s_sprof);
+        total = 0;
+        next_report = plat_time_us() + 10000000ull;
+    }
 }
 
 static void watchdog(void *arg)
@@ -236,6 +359,37 @@ static void thread_entry(void *p)
     s.fn(s.arg);
 }
 
+/* ---- thread priorities
+ *
+ * The 3DS kernel schedules strictly by priority and does not time-slice
+ * between threads of equal priority: a thread keeps the core until it blocks
+ * or until a higher-priority thread becomes ready. Guest code busy-waits for
+ * interrupts rather than blocking (see rt_poll in hle_os.c), so a guest thread
+ * waiting on the 1 ms timer never yields -- and if the timer thread shares its
+ * priority, the timer never runs and the wait never ends. That is a deadlock
+ * on hardware. Azahar round-robins equal priorities, so the very same build
+ * runs there, which is why this only ever showed up on a real console: the
+ * boot reached the first guest thread that waits on an interrupt (the nw4r
+ * sound thread) and froze with no further log output.
+ *
+ * The service threads must therefore outrank the guest. The exheader fixes
+ * the main thread's priority and nothing may be created above it, so the
+ * guest tier moves down rather than the services up. The main thread runs
+ * guest code itself, so it joins the guest tier once the services exist. */
+#define GUEST_PRIO_DROP 1
+static s32 s_base_prio = 0x30;    /* services: watchdog, timer, profiler */
+static s32 s_guest_prio = 0x31;   /* guest host threads, and main once lowered */
+
+static void init_priorities(void)
+{
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    s_base_prio = prio;
+    s_guest_prio = prio + GUEST_PRIO_DROP;
+    if (s_guest_prio > 0x3F)
+        s_guest_prio = 0x3F;
+}
+
 static Thread create_thread(void (*fn)(void *), void *arg, uint32_t stack_size, s32 prio, int core)
 {
     ThreadStart *s = malloc(sizeof *s);
@@ -251,18 +405,21 @@ static Thread create_thread(void (*fn)(void *), void *arg, uint32_t stack_size, 
 
 int plat_thread_start(void (*fn)(void *), void *arg, uint32_t stack_size)
 {
-    s32 prio = 0x30;
-    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     /* same core as the main thread: guest threads never run concurrently */
-    Thread t = create_thread(fn, arg, stack_size, prio, -2);
+    Thread t = create_thread(fn, arg, stack_size, s_guest_prio, -2);
+    if (!t)
+        rt_log("cannot create a guest host thread (priority %ld, %lu KiB stack)",
+               (long)s_guest_prio, (unsigned long)(stack_size / 1024));
     return t ? 0 : -1;
 }
 
 int plat_service_thread_start(void (*fn)(void *), void *arg, uint32_t stack_size)
 {
-    s32 prio = 0x30;
-    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    Thread t = create_thread(fn, arg, stack_size, prio > 0x19 ? prio - 1 : prio, -2);
+    /* above the guest tier, so a busy-waiting guest thread cannot starve it */
+    Thread t = create_thread(fn, arg, stack_size, s_base_prio, -2);
+    if (!t)
+        rt_log("cannot create a service thread (priority %ld): the guest will hang "
+               "waiting for an interrupt that never arrives", (long)s_base_prio);
     return t ? 0 : -1;
 }
 
@@ -350,8 +507,55 @@ static void panel_line(const char *fmt, ...)
  * printf is not free, and at 8-30 fps a per-frame redraw would be a
  * measurable slice of the very frame time it reports. Cursor positioning
  * rather than a clear, so nothing flickers. */
+/* The bottom screen a player sees: the title, what the buttons do, and
+ * nothing else. Drawn once and then left alone -- it never changes, and a
+ * console printf twice a second is not free at four frames a second.
+ *
+ * The statistics screen this replaced reported heap, linear and VRAM free,
+ * the flag list and a scrolling log. That is the right screen for finding a
+ * bug and the wrong one for playing a game, so it moved behind a flag:
+ * "debug_panel" in sdmc:/3ds/nsmbw/ brings it back. log.txt is unchanged
+ * either way and still records every line. */
+static void panel_port(void)
+{
+    panel_at(1, 1);
+    panel_line("");
+    panel_line("");
+    panel_line("      New Super Mario Bros. Wii");
+    panel_line("");
+    panel_line("           for Nintendo 3DS");
+    panel_line("");
+    panel_line("  -----------------------------------");
+    panel_line("");
+    panel_line("    Circle Pad / Pad      Move");
+    panel_line("");
+    panel_line("    A  /  B               Jump");
+    panel_line("    Y                     Run");
+    panel_line("    X  /  L  /  R         Spin");
+    panel_line("");
+    panel_line("    START                 Pause");
+    panel_line("    SELECT                Minus");
+    panel_line("");
+    panel_line("    START + SELECT        Quit");
+    panel_line("");
+    panel_line("  -----------------------------------");
+    panel_line("");
+    panel_line("    Sound is off in this build.");
+}
+
 void plat_status(uint32_t prims)
 {
+    static int debug = -1;
+    if (debug < 0)
+        debug = rt_debug_flag("debug_panel");
+    if (!debug) {
+        static int drawn;
+        if (!drawn) {
+            drawn = 1;
+            panel_port();
+        }
+        return;
+    }
     static uint64_t next_us, prev_us;
     static uint32_t frames;
     static float fps, frame_ms;
@@ -499,11 +703,20 @@ int main(void)
 {
     osSetSpeedupEnable(true);
     catch_crashes();
-    threadCreate(watchdog, NULL, 16 * 1024, 0x18, -2, true);
+    init_priorities();
+    /* Created before the main thread drops into the guest tier, and at the
+     * service priority: a watchdog the guest can starve never reports the
+     * hang it exists to report. */
+    if (!threadCreate(watchdog, NULL, 16 * 1024, s_base_prio, -2, true))
+        rt_log("cannot create the watchdog thread: hangs will go unreported");
     if (rt_debug_flag("gx_profile")) {
-        Thread th = threadCreate(profiler, NULL, 32 * 1024, 0x18, -2, true);
+        Thread th = threadCreate(profiler, NULL, 32 * 1024, s_base_prio, -2, true);
         rt_log("[guest] sampling profiler thread: %s", th ? "started" : "FAILED");
     }
+    if (rt_debug_flag("stack_prof"))
+        threadCreate(stack_profiler, NULL, 16 * 1024, s_base_prio, -2, true);
+    svcSetThreadPriority(CUR_THREAD_HANDLE, s_guest_prio);
+    rt_log("threads: services at priority %ld, guest at %ld", (long)s_base_prio, (long)s_guest_prio);
     gfxInitDefault();
     consoleInit(GFX_BOTTOM, NULL);
     s_romfs = R_SUCCEEDED(romfsInit());

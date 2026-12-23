@@ -1114,3 +1114,782 @@ All three configurations (default, `TRACE=1`, `TRACE=0`) compile clean under
   3.48 M-line output, where the effect could differ; code *layout* (ordering
   hot functions together) is the lever that would actually matter there, and
   it needs profile data.
+
+## 16. The audio/video ratio, and what measuring it closed off
+
+### 16.1 A benchmark worth trusting
+
+The old number was "frames reached in 200 s", and it could not settle a 9 %
+difference. Two faults. `[stats] frame N` counted VI retraces, and the VI is
+paced from the wall clock, so that line was the elapsed time under another
+name. And comparing frames drawn in a fixed wall time compares the scene mix
+as much as the speed, because a faster build is somewhere else in the game
+when the clock runs out.
+
+The line is now keyed on `g_progress`, which counts logical frames whether
+drawn or skipped, and prints elapsed seconds beside it. The auto-advance
+`intro_fixed` synthesises is a function of the poll count, so the game is in
+the same place at the same logical frame whatever the speed: **"seconds to
+frame N" is the same work in both builds.** Run-to-run spread on the early
+markers is about 1 % (frame 300 at 16.6/16.7/16.7 s across three builds) and
+widens to 10-13 % later, where SD loading dominates. Anything under ~10 % in
+the late markers is not measurable here.
+
+### 16.2 The win: audio was running nine times too often
+
+With `savegpr` out of the trace ring (§16.3), the guest sampler's hot names
+were suddenly all AX and nw4r::snd. The game's own sound library is
+recompiled PowerPC woken by the AI completion interrupt, so it lands in
+"game+rest" and *not* in the audio slice of the `[prof]` line -- which is why
+muting the DSP chain earlier had looked like it dealt with audio.
+
+The AI interrupt is paced from the guest clock, while the renderer manages a
+few frames a second. On the console the interrupt lands every 3 ms against a
+16.7 ms frame: five or six audio frames per video frame. Here the ratio had
+run to about **fifty**, none of it audible with the output off.
+
+Priced by stretching the period eightfold, then fixed properly by capping the
+ratio -- derived from the period the game asked for, not a constant, and
+lifted after a second with nothing drawn so loading screens still get sound
+progress:
+
+| build | logical frames in ~200 s |
+| --- | --- |
+| uncapped | about 600 |
+| cap 12 | 1200 at 163 s |
+| cap 6 (console ratio) | 1500 at 188 s |
+| cap 2 | 1500 at 153 s |
+
+Audio fell from 7-8 % of the frame to 1-2 %, and the adaptive guest clock in
+`hle_os.c` climbed 80 -> 92 -> 100 % instead of sagging to 51-67 %, so the
+game now runs at its proper speed as well as drawing more often. Same scene,
+same assets (heap within 12 KiB, identical texture totals), no errors, and
+the player-count transition that audio changes have broken before is intact.
+
+**Roughly 2.4x.** Capping the ratio is better than stretching the period
+because the ratio is what the game sequences on: a sound lasts the number of
+video frames it was written to last, whatever the frame rate.
+
+### 16.3 Where the time goes now
+
+Measured with the existing probe flags, as seconds to logical frame 1200
+against a 163.5 s baseline:
+
+| removed | time | share |
+| --- | --- | --- |
+| matrix row scan (`gx_skip_rows`) | 156.5 s | 4 % |
+| GPU vertex building (`gx_skip_write`) | 150.3 s | 8 % |
+| all draw submission (`gx_no_submit`) | ~134 s | ~18 % |
+| the entire renderer (`gx_skip_all`) | ~103 s | **~37 %** |
+
+So **deleting the whole renderer buys only 1.6x; about 63 % is the recompiled
+game logic itself.** Supporting figures: the GPU does 0.8 ms of drawing per
+frame (~99.5 % idle), the GX thread is busy 11 ms per VI frame, and 530
+display-list calls carrying 503 KiB of commands become 87 draws.
+
+### 16.4 Three ideas closed by measurement
+
+- **Flattening the register save/restore chains.** `_savegpr_N`/`_restgpr_N`
+  fall through one into the next and have 5504 call sites between them; they
+  are now HLE'd as plain loops, and direct calls go straight to the override
+  rather than through the generated wrapper (which had *added* a call layer).
+  Measured: frame 900 at 110.4 s against 111.3 s -- inside the spread. Kept,
+  because it is strictly fewer calls and fewer page lookups, but Azahar
+  cannot price what it targets: its dynarec makes a call far cheaper than an
+  ARM11 does, and it does not model the 16 KiB I-cache at all. Needs a
+  hardware A/B to settle. It did buy one thing outright: HLE'd functions no
+  longer emit `RT_TRACE`, and `savegpr` had been over half the sampler's
+  output.
+- **Slowing the VI retrace.** Same shape of argument as the audio fix: nine or
+  ten retraces land inside every frame the game manages, each an interrupt
+  dispatch, a handler and a reschedule. **Wrong.** `vi_div` 2 gave 175.8 s and
+  4 gave ~183 s against 163.5 s. The game is partly VI-gated after all, and
+  the pacing it loses costs more than the interrupt overhead it saves.
+  Reverted.
+- **Caching converted display lists.** `gx_dl_hash` says **50 % of command
+  bytes are byte-identical to the previous frame**, which sounds promising
+  until it is put against §16.3: parse and vertex load together are 19 % of
+  the frame, so a *perfect* cache caps at about 9.5 %, before its own hashing
+  cost and before the state-dependence that stops many unchanged lists being
+  reusable. Under the 10 % noise floor, for a large and risky change to the
+  renderer. Not built.
+
+The same arithmetic rules out the micro-optimisations below it: `OSSetCurrentContext`
+is 6.3 % of samples and not HLE'd, and `tl_write_verts` has an 8 % ceiling --
+halving either is unverifiable here. Further work on this build wants either
+hardware measurement or better output from the recompiler, not more tuning.
+
+## 17. The ceiling, measured
+
+Asked for 25-30 fps. This section is why that is not reachable by tuning,
+with the numbers rather than an opinion.
+
+### 17.1 What is actually on screen
+
+`[prof] N fps` counts *logical* frames, drawn or not, and the adaptive
+policy draws about a third of them. The rate a player sees is the product:
+
+| mode | logical fps | drawn | visible fps | input lag |
+| --- | --- | --- | --- | --- |
+| adaptive (default) | 5.3 | 34 % | **1.8** | 189 ms |
+| `frameskip` 2 | 4.2 | 50 % | **2.1** | 238 ms |
+| `frameskip` 1 (draw every frame) | 2.8 | 100 % | **2.8** | 357 ms |
+
+Skipping is a real trade, not a free win: it buys logical rate, which is
+responsiveness, and spends visible smoothness. Drawing every frame is 56 %
+more visible frames and twice the input lag. Neither is playable, and which
+looks better is a judgement, so the default is unchanged and `frameskip`
+selects it.
+
+Against a 25 fps target that is **9-14x**, after this session's 2.4x.
+
+### 17.2 Why tuning cannot close it
+
+From §16.3, deleting the entire renderer buys 1.6x, so roughly 63 % is the
+recompiled game logic. Closing 10x would need the renderer gone *and* the
+game logic about 5x faster. The supporting figures all agree:
+
+- guest thread busy 47 % of real time, GX thread 66 %, so about 113 % of one
+  core spread over two -- neither saturated
+- per logical frame: 89 ms of guest work and 125 ms of GX work, which sum to
+  the 190 ms frame. The two are **serialised**, and perfect overlap would
+  give max(89, 125) rather than the sum: about 1.5x, not 10x
+- the GPU does 0.8 ms per frame and is ~99.5 % idle, so nothing is waiting on
+  the hardware
+
+### 17.3 SelectThread, and the one hypothesis Azahar cannot test
+
+With audio no longer masking it, the sampler put 45.8 % on
+`OSGetCurrentContext` -- three instructions with a single static call site,
+so that is the sampler's bias showing its caller's body. The caller is
+`SelectThread` (801B4EA0), the guest scheduler.
+
+That reframes the 53 % "idle": the guest OS has no runnable thread, but it
+does not stop. It spins in `SelectThread` waiting for an interrupt, and the
+spin is recompiled PowerPC walking the thread queues.
+
+On the application core that spin costs nothing by itself, because the
+renderer is on core 2 -- but **the two cores share L2 on a New 3DS**, so the
+spin plausibly takes bandwidth the GX thread wants. `idle_sleep` yields
+instead of spinning. Measured in Azahar it is *worse* (50 us gave 169.4 s
+against 162.8 s, 300 us worse still), which is the expected result there:
+Azahar models no L2, so the only effect it can show is the interrupt delay
+the sleep adds. The flag is left in, defaulting to 0, as a hardware
+experiment -- it is the one idea here whose mechanism this emulator cannot
+reproduce either way.
+
+### 17.4 What would actually move it
+
+Not tuning. Either much better recompiler output -- the 63 % is 100 MB of
+generated C with no profile-guided layout, and §15 already notes layout as
+the lever that needs profile data -- or a reduction in what the game
+simulates, which stops it being a faithful port. Both are projects, not
+passes.
+
+One unknown is worth settling before either: **every number in this report
+is Azahar's.** Its dynarec is not a New 3DS, and for a CPU-bound workload it
+may well be the faster of the two. The hardware rate is not known, and it is
+cheap to find out.
+
+## 18. Fixing the profiler, and the ceiling that fell out of it
+
+Sections 16 and 17 were built on two broken instruments, and both answers in
+section 17 were wrong because of it.
+
+**The sampler counted the idle spin as work.** `take_sample` credited the
+newest trace-ring entry whether or not a guest thread was runnable. Over half
+the wall clock had none, so the histogram was mostly the scheduler, and every
+real hotspot sat under it. Skipping samples taken with `OSCurrentThread == 0`,
+and adding a second histogram over the newest twelve distinct entries, changed
+the answer completely.
+
+**The flag directory was never fully cleared.** `run_exp.sh` cleared a
+hand-kept list that had not been updated, and `aud_per_frame` and `idle_sleep`
+were found left over from an earlier session. Any run before this one may have
+been contaminated; the "G_real, default flags" run of section 17 certainly
+cannot be trusted. The runner now clears everything that is not game data.
+
+With both fixed, the picture was not the one in section 17.
+
+### GXDrawDone serialises the whole pipeline
+
+The finish interrupt is raised by `hw_bp_event`, which the command processor
+calls -- and the command processor runs on the GX thread. So the guest could
+not be told the frame was done until the GX thread had drained all of it. The
+guest slept meanwhile, and because a sleeping thread leaves no runnable thread,
+that time was counted as idle rather than as a GX wait. `PROF_GXSYNC` read 0%
+throughout and was technically right, which is what made it so misleading.
+
+Raising the interrupt where the guest *emits* PE_DONE instead lets the two
+overlap. Idle went from 59% to 9%.
+
+This is a real correctness gamble, not a free win: the GX thread reads display
+lists and indexed vertex arrays straight out of guest RAM, and GXDrawDone is
+exactly the game's signal that it may reuse them. It is on by default because
+the map, its HUD and the menus are identical to the serialised build, but that
+is evidence rather than proof -- the harness cannot get past the world map, so
+it has never been seen inside a level. `no_early_done` turns it off.
+
+### Where the time actually went
+
+Steady state on the world map, from the `[prof]` line (the `[stats]` line is a
+cumulative average from boot and flatters the result by about 1.7x, because the
+early menus are cheap -- a trap worth avoiding):
+
+| build | logical fps | drawn | visible fps | idle |
+|---|---|---|---|---|
+| clean baseline | 6.2 | 34% | 2.1 | 59% |
+| one audio frame per video frame | 6.7 | 34% | 2.3 | 66% |
+| + overlap guest and renderer | 8.6 | 34% | 2.9 | 9% |
+| + bulk write-gather pipe | 8.6 | 34% | 2.9 | 8% |
+| drawing every frame | 3.5 | 100% | **3.5** | 5% |
+| **renderer removed entirely** | **13.9** | -- | -- | 12% |
+
+The last row is the number that matters. Even with a completely free renderer
+the guest alone caps at 13.9 fps. 25-30 fps is not reachable by making the
+renderer faster, because the renderer is not what is in the way.
+
+### Two approaches closed by measurement
+
+**The idle GPU cannot be used.** It draws for 0.7 ms a frame and is 99.5%
+idle, and a PICA200 would transform these vertex counts without noticing. But
+GX gives every attribute its own index and the PICA has one index per vertex,
+so the arrays can only be handed over when position, normal and texcoord agree.
+Measured in the heaviest scene: **7%**. The other 93% must be de-indexed on the
+CPU, which is exactly what is already done.
+
+**The per-vertex passes are not the cost.** With the renderer on the critical
+path, removing `tl_write_verts` entirely buys 7.8% and removing `rows_of` buys
+5.5%. Removing the whole renderer buys 26%. There is no single large item in
+it; the cost is spread across parse, decode, write and submit.
+
+### What is left, and how big it is
+
+The guest profile, with idle excluded, is about half GX SDK command emission:
+`GXLoadTexMtxImm` 10.7%, `GXLoadTexObjPreLoaded` 6.7%, `__GXSetMatrixIndex`
+4.8%, `__GXCalculateVLim` 4.6%, `GXInvalidateTexAll` 4.3%, `GXLoadPosMtxImm`
+3.9%, then a long tail of `GXSet*`. These are SDK functions whose whole job is
+to push bytes into the write-gather pipe. Making that path bulk was worth 1.12x;
+HLE'ing the functions themselves is worth perhaps another 1.2x and is the
+largest single item left on the guest side.
+
+The other imbalance is that the work is all on one core. In the heaviest scene
+the GX thread is 98% busy while the guest is blocked 74% on a full ring: core 2
+is pinned and core 0 is three-quarters idle. The per-vertex loops are pure and
+fixed-stride, so they can be split across both; that is worth perhaps 1.4x in
+GX-bound scenes. Neither of these, nor both together, closes a 7x gap.
+
+### The honest bound
+
+A drawn frame on the world map costs about 290 ms. 30 fps needs 33 ms. The
+guest half of that does not go away: with the renderer deleted outright the
+game still manages only 13.9 fps, and roughly half of what remains is nw4r
+scene-graph and animation work that belongs to the game itself. The realistic
+ceiling for this approach is in the low teens of logical frames per second, and
+visible frames are fewer still.
+
+One caveat on all of it: every number here is Azahar's, and every scene here is
+the world map. `autoplay` presses buttons blind and never got past it, so
+nothing in this section was measured inside a level.
+
+## 19. Where core 2's 119 ms actually goes, and why 25-30 is not in Azahar
+
+Section 18 fixed the profiler. This section is the first decomposition taken
+with instruments that are all in the same clock, and it closes the question the
+previous three attempts left open.
+
+### The scene
+
+World map, `intro_fixed`, steady state: 8.4 logical fps, 33% of frames drawn,
+3,692 primitives and 25,788 vertices a frame, 530 display-list calls carrying
+503 KiB of commands. Core 2 is busy 100% of wall clock at 119 ms per logical
+frame; core 0 spends 51% in game code and is blocked 40% on a full ring. Core 2
+is therefore the only core whose work sets the frame rate -- making the guest
+faster while this holds changes nothing but the size of its wait.
+
+### The decomposition
+
+Six runs, 150 s each, one piece of the renderer removed in each:
+
+| removed | logical fps | core 2 ms/frame | saved |
+|---|---|---|---|
+| nothing | 8.4 | 119.3 | -- |
+| `rows_of` + conflict + upload | 9.7 | 104.1 | 15.2 |
+| texgen source block | 9.8 | 100.4 | 18.9 |
+| all of `tl_write_verts` | 10.2 | 93.1 | 26.2 |
+| all of `gfx_draw_raw` | 12.0 | 84.6 | 34.7 |
+| the whole renderer | 13.9 | 32.1 | 87.2 |
+
+So core 2's 119 ms is about **52 ms loading vertices, 35 ms submitting, and
+32 ms parsing commands**. Nothing in it exceeds 16%.
+
+### Three independent proofs that the target is out of reach here
+
+1. **Delete the renderer outright and the guest alone reaches 13.9 fps.** 25 fps
+   needs twice as much again from code that is not the renderer.
+2. **Total CPU work is about 190 ms a frame across the two cores** (119 on core
+   2, ~70 of real work on core 0). 25 fps is a 40 ms budget. That is 4.7x, and a
+   perfect two-core rebalance of the work that exists buys 1.25x.
+3. **The cost is diffuse.** Two targeted per-vertex optimizations -- hoisting the
+   constant matrix row bytes out of `tl_write_verts`, and gating the
+   `g_last_index` diagnostic store that ran about 90,000 times a frame on the
+   hottest line in the renderer -- are strictly less work per vertex and
+   measured 8.4 -> 8.5 fps, 119.3 -> 121.7 ms. Nothing. Both were kept: they
+   cost nothing either.
+
+Two things that sound like levers and are not. **The GPU cannot take the
+transform, because it already has it**: `[tl]` reports 3,692 of 3,692 primitives
+on the GPU transform path, zero on the CPU path, and the PICA draws in 0.2-0.7
+ms a frame while sitting 99.5% idle. And **HLE'ing the GX SDK does not help
+yet**: it is 51% of the guest's running time (`GXLoadTexMtxImm` 18.1% by itself,
+then `GXInvalidateTexAll` 7.5%, `__GXSetMatrixIndex` 6.4%,
+`GXLoadTexObjPreLoaded` 4.5%, `GXLoadPosMtxImm` 3.6%, and a long `GXSet*`
+tail), and `GXLoadTexMtxImm` in particular is an ideal HLE -- its payload is
+big-endian in guest RAM and big-endian in the FIFO, so it is a 48-byte copy
+instead of thirteen stores through the MMIO dispatch. But it emits the same
+FIFO bytes, so core 2 parses the same stream, and core 2 is the wall. It raises
+the ceiling of 13.9 fps; it does not raise 8.4.
+
+### What is left, and the one thing not yet tried
+
+Within this design the honest remaining headroom is a two-core split of the
+vertex work (1.25x, from proof 2) and the GX SDK HLE (worth nothing until the
+first lands). Neither, nor both, is 3x.
+
+The one number that has never been checked is the one that matters most. Core
+2 spends 119 ms a frame on 25,788 vertices and 503 KiB of command bytes: at 804
+MHz that is roughly 3,700 cycles per vertex, for reading about fifteen
+components, byte-swapping them, converting to float and storing 56 bytes.
+Native ARM11 code should want a few hundred. **The whole 4.7x deficit is the
+size of a plausible dynarec penalty**, and every figure in sections 16 to 19 is
+Azahar's. This is the cheapest experiment available and it has not been run:
+install `nsmbw3ds_full.cia` on the console and read `[prof]` off
+`sdmc:/3ds/nsmbw/log.txt`.
+
+Still true, and still the biggest gap in the evidence: every scene measured
+here is the world map. `autoplay` was given 360 s in this session and never
+left it -- the primitive count sat at 3,966 throughout -- so nothing in this
+report has been measured inside a level, which is the scene the frame-rate
+target is actually about.
+
+## 20. Drawing the world map flat, and the price of every sixteenth
+
+Section 19 priced the renderer by switching its stages off. This section
+prices the *scene* instead, by drawing less of it, which is the only lever
+that reaches the guest as well as core 2.
+
+`exp_drop` in `gx_vertex.c` already thins only perspective draws -- the HUD,
+the score and the world name are orthographic quads and dropping one in N of
+those deletes whole letters ("World" came back as "W r d"). So pinning the
+kept fraction to zero leaves exactly the two-dimensional part of the frame,
+which is what "make the map 2D" asks for. Two knobs were added for this:
+`gx_keep` (sixteenths, overriding the controller) and `map_2d` (the zero
+case, which `rt_debug_num` cannot express because it folds 0 into the
+default).
+
+World map, `intro_fixed`, 150 s each, steady state:
+
+| 3D geometry | primitives | vertices | core 2 ms | logical fps | frames drawn | visible fps | guest game code |
+|---|---|---|---|---|---|---|---|
+| 16/16 (all)   | 3,734 | 26,084 | 119 | 8.4  | 34%  | 2.9  | 51% |
+| 12/16         | 2,749 | 19,328 |  98 | 10.1 | 34%  | 3.4  | 62% |
+| 8/16          | 1,986 | 14,171 |  84 | 12.0 | 35%  | 4.2  | 73% |
+| 4/16          | 1,690 | 12,180 |  84 | 12.0 | 59%  | 7.1  | 73% |
+| 0/16 (map_2d) |   150 |    600 |  48 | 13.9 | 100% | 13.9 | 85% |
+
+Four things the table settles.
+
+**The guest is the wall, and it is at 14 fps.** Deleting every 3D primitive
+in the scene -- 26,084 vertices down to 600, core 2 from 119 ms to 48 and
+from 100% busy to 21% -- buys 8.4 to 13.9 logical fps and no more. This
+reproduces section 19's `gx_skip_all` figure of 13.9 by a completely
+different route, and the guest line says why: game code rises from 51% to
+85% of core 0 while time blocked on the GX thread falls from 40% to 0.
+Beyond 4/16 there is nothing left on core 2 to win.
+
+**`[dl]` does not move.** 530 display list calls and 503 KiB of commands a
+frame at 0/16, the same as at 16/16. The guest emits the whole scene
+whichever way this knob is set; only the consumer stops working. Any scheme
+that drops geometry in the renderer is bounded by that, and the bound is the
+13.9 above.
+
+**The visible rate is not the logical rate, and it moves further.** Under the
+default pacing the map draws one frame in three, so 8.4 logical fps is 2.9
+fps on the screen. Lighter frames are skipped less often as well as arriving
+sooner, so the two effects compound: 4/16 is only 1.4x the logical rate but
+2.4x the visible one, and 0/16 is 1.7x logical against 4.8x visible. This is
+the column a player would notice, and it is the one the controller does not
+optimise for.
+
+**Flat is not a map.** 150 primitives and 600 vertices remain, and they are
+the HUD, the score and the world name. The terrain, the paths, the castle,
+the player and the enemies are all perspective geometry and all of it goes.
+The switch is a measurement and a floor, not a presentable setting.
+
+What the floor does buy is headroom for a *drawn* 2D map: at 0/16 core 2 is
+79% idle and the GPU spends 0.4 ms a frame. A backdrop captured from one
+full-detail frame and blitted on the flat ones would cost almost nothing of
+that, and the camera on the map is static except when the player moves
+between nodes. That path is untried.
+
+## 21. Cutting the guest: 20,400 stores a frame, and two controllers at odds
+
+Section 20 ended with the renderer at its floor and the guest holding the
+map to 13.9 fps. This section is what came off the guest.
+
+### The write-gather pipe
+
+`[stats]` now counts the stores as well as the bytes: **43.9 million stores
+in 2,100 frames, about 20,400 a frame** for 58 KiB. Every one of them was a
+four-byte burst that descended four calls -- `mmio_st32`, `gx_fifo_write32`,
+`fifo_put`, `stage_add` -- building a byte buffer on the way, then paid for a
+bounds test, a `host_ptr` lookup and a four-byte copy into guest memory, a
+per-byte draw-done scan, and a ring append with its own full test and wrap
+mask.
+
+Four changes, each measured on the flat map:
+
+| | logical fps | guest game code |
+|---|---|---|
+| per store, as before (`gx_block:1`) | 12.0 | 86% |
+| 256-byte blocks to the sniffer and ring | 14.9 | 79% |
+| + the copy into guest memory batched too | 15.0 | 74% |
+| + the fast path inlined into its callers | 15.0 | 68% |
+
+The frame rate saturates because of the rung structure below, but game code
+fell from 86% of core 0 to 68%, and at full detail from 51% to 38% -- about
+15 ms a frame. 1024-byte blocks measured the same as 256.
+
+The sniffer was rewritten as part of this. It shifted a 64-bit value and made
+two masked compares for every byte the guest pushed -- 58 KiB a frame, and a
+64-bit shift is several instructions on the 32-bit ARM11. A five-byte state
+machine costs one compare against 0x61 for the common byte, and is stricter
+in one way that matters: the old window anchored on any 0x61 four bytes back,
+so the value bytes of one BP write could be read as the opcode of another.
+
+Two things that did **not** work, recorded so they are not tried again.
+Switching the path off to price it hung twice: dropping the bytes parked
+every thread of the game in `SelectThread`, because the guest blocks in
+`OSReceiveMessage` on GX draw-done and the sniffer is what raises it; keeping
+the sniffer but cutting the feed to core 2 hung too, logging "0 frames in 2.0
+s", because `gfx_present` is called from `gfx_efb_copy` inside the command
+stream -- the ring is the frame clock. Timing it from the inside failed as
+well: sampling one call in 256 and scaling reported the path as 93% of core 0
+where game code was 87%, with one window at 481%, because `plat_time_us` is
+an SVC and costs more than the few dozen instructions it brackets.
+
+### The rung structure
+
+The guest advances one logical frame per whole number of VI retraces, so the
+rates available are 60/N: 30, 20, 15, 12, 10. The flat map sits between two
+of them -- `[frame] over 60/30/20/15/10/5/2 fps: 0 0 0 67 53 0 0, worst 67
+ms`, which is 67 frames of 120 at the 20 fps rung and 53 spilling to 4
+retraces. The average of 15.0 is that straddle, not a limit, and the next
+rung needs the guest frame under 50 ms against about 46 now.
+
+### Two controllers solving the same problem
+
+The map's frame target was 83,415 us -- 12 fps -- which was the rate it
+already held, so the thinning controller was never late and never cut
+anything. Raised to the 50 ms rung, with its floor lowered from 4/16 to 2/16,
+it walks itself down: `[q] 10920 primitives at 101 ms, target 50 ms: keeping
+2/16`.
+
+That exposed the real waste. Skipping protects the simulation's pace by
+dropping pictures; thinning protects it by drawing less of each one. Run
+together, the controller cut the map to 2/16 and the skipper then showed one
+frame in three of the result -- 15 logical frames a second delivered as 5.
+Only one of them adapts now.
+
+### Where the map stands
+
+| | logical fps | frames drawn | visible fps | primitives drawn |
+|---|---|---|---|---|
+| before | 8.4 | 34% | 2.9 | 3,734 |
+| defaults now | 11.5 | 100% | 11.5 | 1,491 |
+| `map_2d` | 15.0 | 100% | 15.0 | 150 |
+
+Four times the visible rate, and short of the 20-25 asked for. The guest is
+the wall: 48% game code, 21% idle and 30% blocked on core 2 at the default
+setting. The remaining lever large enough to matter is HLE for the GX SDK --
+`GXLoadTexMtxImm` is 18.1% of guest running time by itself and the hot GX
+calls together are about half -- which was worth nothing while core 2 was the
+critical path and is worth everything now that it is not. It needs
+`config/hle.txt`, hence regeneration of 100 MB of C, and FIFO encodings
+derived from what the game emits rather than guessed, because a wrong one
+hangs a console.
+
+## 22. Textures hashed every frame, and a guest frame 0.15 ms too long
+
+### 22.1 Timing the pieces of a draw
+
+`plat_time_us()` is an SVC, too dear to bracket a pipe store (section 21) but
+affordable around sections of hundreds of microseconds that run a couple of
+hundred times a frame. `sub_prof` (off by default) times each piece of a GPU
+batch on core 2. World map, defaults, per frame:
+
+| piece | ms | calls |
+|---|---|---|
+| draw call (`batch_flush`) | 5.4 | 214 |
+| **texture setup** | **11.7** | 214 |
+| uniforms | 0.9 | 214 |
+| vertex write, new batch | 2.6 | 214 |
+| program, fragment ops, scissor | 3.0 | 214 |
+| **append to an open batch** | **13.6** | 1,276 |
+
+The instrument costs about 2 us a section, which is why core 2 read 80-85 ms
+with it on against 76-77 off. Uniforms at 0.9 ms said caching them was
+nearly worthless; texture setup at 54 us a batch said something was wrong.
+
+### 22.2 Every texture drawn was hashed whole, every frame
+
+Counting inside `gx_get_texture`: 77 full-content hashes over 1,002 KiB a
+frame, and no mid-frame invalidations. The cache generation advances each
+frame, so each texture drawn was re-hashed to notice the guest rewriting
+texture memory in place. NSMBW does not do that to its models -- it animates
+by switching textures -- and the case that does, video, changes every byte.
+
+The per-frame check is now a sample: sixteen 64-byte slices spread across the
+texture, plus its palette. The full hash still runs once in sixteen frames
+for each texture, staggered by identity, so a small in-place edit is caught
+within sixteen frames rather than one. Textures of 2 KiB or less are hashed
+whole as before; `tex_full_verify` restores the old rule.
+
+| | textures | KiB hashed | core 2 | map |
+|---|---|---|---|---|
+| before | 11.7 ms | 1,002 | 77.1 ms | 13.1 fps |
+| sampled | 2.8 ms | 84 | 67.7 ms | 14.7 fps |
+
+### 22.3 Two filters that each save a little
+
+- **CP writes that change nothing.** The game rewrites CP registers for every
+  shape, mostly with the values already there, and each write marked the
+  vertex setup dirty, so the next primitive reran `setup_xf` and rebuilt a
+  plan -- including the 14 in 16 that thinning then drops, which only need
+  the vertex size. Unchanged writes now return early, and `gx_vertex_size`
+  has its own cache keyed on VCD/VAT changes. Parse floor (`gx_skip_all`)
+  21.9 -> 20.0 ms. `gx_cp_always_dirty` restores it.
+- **Uniform sets that repeat.** citro3d marks a uniform dirty whatever the
+  value, and the draw re-emits every dirty register. Comparing against
+  citro3d's own copy first: draw call 5.5 -> 4.9 ms, uniform setting 0.9 ->
+  1.2 ms for the compares. `gx_unif_always` restores it.
+
+- **Vertex writing decided per primitive.** `tl_write_verts` re-tested the
+  colour mode and matrix mode and switched on each unit's texgen source row
+  for every vertex. In the common case -- one matrix for the primitive, no
+  CPU lighting, units constant or regular texgens -- those are fixed, so the
+  row becomes an offset and a count up front and the loop only copies.
+  `tl_verify` runs both writers and compares bytes: 0 of 6,051,004 vertices
+  differed. Appends 13.6 -> 11.8 ms, core 2 67.2 -> 65.4 ms, map 14.8 ->
+  15.4 fps. `tl_general` turns it off.
+
+- **Fragment ops and scissor remembered.** Re-applied for every batch, and
+  every citro3d setter marks state for the draw to re-emit, though the GX
+  registers behind them rarely change between batches. The last registers
+  applied are kept; the EFB copies, the present and every change of render
+  target forget them. Draw call 5.1 -> 4.4 ms, core 2 63.5 -> 62.7 ms; the
+  map screenshot at 230 s matches the previous build's apart from animation
+  phase. `gx_frag_always` re-applies every time.
+
+### 22.4 The parser fast path, and a race it surfaced once
+
+`parse_whole` (commit 8fa9019) handles a whole GX command where it lies --
+primitives drawn in place, XF loads written in place, everything else copied
+once and executed -- instead of feeding the byte loop one byte at a time.
+Core 2 93.2 -> 76-77 ms, map 11.5 -> 13.1 fps. `gx_parse_slow` restores the
+byte loop.
+
+One of four runs threw 253 "display list ... ignored" lines in a single
+burst as the game left the map for a level; every one of about 200 other
+logs has exactly the 3 ES-ioctl lines. The level then rendered cleanly. This
+is the existing teardown race, not the fast path's: the early draw-done
+sniffer lets the guest free display lists that core 2 is still reading in
+place. Disabling early draw-done closes it and costs 13.1 -> 10.5 fps, so it
+stays open and noted.
+
+### 22.5 What the guest does with a 67 ms frame
+
+With core 2 cheaper the guest is back near the wall, and every guest-limited
+configuration -- renderer skipped outright (`gx_skip_all`), map drawn flat --
+lands on exactly 15.0 fps with 31% of the guest idle. A saturated machine
+does not produce an exact rung with a third of its time spare, so a frame
+timeline (`vi_trace`, since removed) recorded retraces, guest idle and wake,
+draw-done tokens and every interrupt dispatch:
+
+    R50.0 V50.0 x50.1 D51.0 F51.1 x51.1 ... I100.3 D100.3 R100.3
+
+- the retrace (R) and its interrupt (V) wake the main thread (x);
+- 1 ms of copy-out, then a draw-done token (D), whose finish interrupt (F)
+  comes back at once through the early sniffer and readies the thread again;
+- 49.1 ms of game work, ending 0.15 ms **after** the third retrace at
+  50.05 ms -- so the frame waits for the fourth, at 66.7.
+
+The guest frame is 50.2 ms against a 50.05 ms rung. The 31% idle is the
+16.5 ms from just missing one retrace to the next.
+
+Getting there meant closing several plausible wrong answers, each measured:
+
+- **VIWaitForRetrace's thread queue is never waited on.** EGG waits on its
+  own message queue fed from a retrace callback.
+- **The audio cap.** It schedules a capped block a period ahead before
+  checking the cap, so a capped block was dropped rather than held. Checking
+  first changed nothing measurable.
+- **The remote-speaker alarm.** The guest appeared to wake exactly on ticks
+  of the alarm at 80270C20 (an nw4r::snd routine over four 0xA8-byte records,
+  about 6.7 ms). It was an artifact. Polls exist only in spin loops (797
+  sites) and in interrupt enable/restore, so a stretch of pure computation
+  has no polls at all; the decrementer that fell due during it is dispatched
+  at the first poll afterwards, and "idle" and "awake" are only observable at
+  polls. A gap logger found 5.8 ms and 8.5-9.4 ms poll-free stretches every
+  frame, which is ordinary game code, not blocking.
+- **Holding the retrace until the guest is idle** (released at most one
+  period late) made it worse, 74-77 ms frames: the guest goes idle in
+  `GXDrawDone` before it starts waiting for the retrace, so a released
+  retrace is consumed by nobody and the frame waits for the next.
+- **Flushing the write-gather stage on the draw-done word** (45000002)
+  changed nothing: the token was not waiting in the stage, it is written 1 ms
+  after the retrace because that is how long the copy-out takes.
+
+### 22.6 Moving the rung instead of the frame
+
+If the guest frame is 50.2 ms and the rung 50.05, a slightly longer retrace
+should let the frame fit three of them. `vi_period_us` sets the emulated VI
+period (default 16,683). On the flat map, where the guest is the limit:
+
+| VI period | three retraces | map, flat | frames on the 3-retrace rung |
+|---|---|---|---|
+| 16,683 us | 50.05 ms | 15.0 fps | 67-68 of 120 |
+| 16,900 us | 50.7 ms | 15.6 fps | 25 of 120 |
+| 17,500 us | 52.5 ms | **17.0 fps** | **108-117 of 120** |
+
+So in this view the guest frame is 51-52 ms, a little longer than the single
+timeline suggested. NSMBW steps its logic once per frame, so the 17.5 ms
+period's 13% more logical frames are 13% more game speed as well as
+smoothness. It is not the default: it slows every 60 and 30 fps scene by 5%,
+at defaults the map is limited by core 2 (67 ms) so it does nothing there,
+and no level could be reached for measurement (autoplay did not enter one in
+300 s). It is the lever to try first on a level that sits just under a rung.
+
+### 22.7 Where it stands
+
+| | core 2 | map, defaults | map, flat |
+|---|---|---|---|
+| start of session | 76-77 ms | 13.1 fps | 15.0 fps |
+| textures sampled | 67.7 ms | 14.7 fps | 15.0 fps |
+| CP and uniform filters | 67.2 ms | 14.8 fps | 15.0 fps |
+| vertex writer, decisions per primitive | 65.4 ms | 15.4 fps | 15.0 fps |
+| fragment ops and scissor remembered | 62.7 ms | 15.5-16.0 fps | 15.0 fps |
+| + `vi_period_us:17500` (opt-in) | 67.1 ms | 14.8 fps | 17.0 fps |
+
+The map at defaults is now held by **both** sides at once: core 2 at 63 ms
+and the guest at 51-52 ms, against the 50 ms the 20 fps rung needs. Core 2's
+frame is about 20 ms of parsing (`gx_skip_all`), 17 ms of vertex loading
+(`gx_no_submit` minus that) and 30 ms of submission, of which converting
+vertices for the GPU is about 16 ms. A fused loader that writes the GPU's
+vertex format directly, skipping the intermediate `GXRawVertex`, is the
+largest remaining piece on that side. On the guest side, 1-2 ms is all the
+20 fps rung needs, so the GX SDK HLE of section 21 is worth doing next.
+
+Thinning harder does not get there either. `thin_floor:1` brings core 2 to
+50.6 ms, and the map stays at 15.0 fps (16.7 with `vi_period_us:17500`)
+because the guest is then the wall -- and at 1/16 the map is scattered
+fragments under the HUD. Closed.
+
+## 23. Full speed: steps apart from pictures, and work nobody looks at
+
+The aim changed in this session from "more fps" to "no slow motion, and then
+as many pictures as fit". All figures are from Azahar with New 3DS clocks,
+default settings, no thinning, scripted input (`pad_script`): the world 1 map
+and the first run of level 1-1. Nothing here has been timed on a console.
+
+### 23.1 Several steps for one picture
+
+The game does one logic step and one picture per frame and is written for 60 a
+second: at 15 fps it ran at 25% speed. `runtime/src/hle_main.c` replaces the
+main loop. It keeps a bank of real time, runs a step for every 16.7 ms in it,
+and paints only after the last one (at most 4 steps a picture, 8 while the
+renderer is still busy). The `[step]` log line gives the split:
+
+    [step] game at 100% speed: 60.0 steps/s, 20.3 pictures/s; step 6.0 ms, picture 30.6 ms + ...
+
+`one_step` restores the original loop. Everything below is judged by that
+line: what a step costs decides whether the game slows down, what a picture
+costs decides how many there are.
+
+### 23.2 What changed, and what each part gave
+
+| change | effect |
+|---|---|
+| display lists kept as GPU meshes (`gx.c`, `gfx_c3d.c`) | the map's triangles all drawn, thinning no longer needed |
+| scratch registers in C locals (`recomp/lanes.py`), native maths | map step 11.3 -> 7.3 ms |
+| at most one picture of renderer lag, sync on large heap frees | fixed corrupted levels once the guest outran the renderer |
+| lists lit by the ambient color alone are retained too | renderer 62 -> 43 ms a picture (map) |
+| model matrices only for drawn steps, light maps every third picture | map step 7.3 -> 6.0 ms, renderer 43 -> 33 ms |
+| display wait without the 1 ms tick | 3.5 -> 1 ms a picture |
+| small leaves inlined, native sin/cos, sqrt, box overlap, tile quads | 1-1 step about 8.0 -> 7.5 ms, picture 23.3 -> 22.3 ms |
+| native `GXBegin`, `GXLoadTexObjPreLoaded` (`runtime/src/hle_gx.c`) | picture about 0.7 ms less |
+
+Points worth knowing before touching any of it:
+
+- **Lighting with no lights.** Much of a scene sets the lighting bit with an
+  empty light mask. That is material times ambient, a constant, but the lit
+  path worked it out per vertex on the CPU and kept the list from being
+  retained.
+- **Lazy matrices** (`runtime/src/hle_lazy.c`). `m3d::mdl_c::calcWorld` was a
+  quarter of the time on the map and ran in every step. In a step no picture
+  follows, it is left until something asks for a bone through
+  `getMatrixForNode`, the only function that reads them directly, or until the next
+  drawn step. A model is only skipped if it was also worked out the step
+  before. Pose blending therefore advances on drawn steps only.
+  `calc_always` and `light_always` restore the originals.
+- **Conditional hooks.** `config/hle.txt` accepts `+hook_x` (runs first, then
+  the original) and `+skip_x` (returns to the caller if the C function returns
+  1).
+- **The flush primitive.** The SDK's `GXBegin` sends a primitive of zeros after
+  every texture load, for the console's pipeline. The native one does not.
+- `802E8620`, near the symbol `fmod`, is the C library's `sqrt`.
+
+### 23.3 Two rendering bugs
+
+**Black skies.** The sky of the map and of the levels is one TEV stage blending
+two constant colors. A PICA stage has one constant, so the second went in the
+combiner buffer -- but the register that sets the buffer's color is only
+visible from the *second* stage on; the first reads black. A stage that does
+nothing is now put in front when the first one needs the buffer.
+
+**Light maps** needed a grid for their indirect quads and the wrap mode of the
+normal map; see the commit.
+
+**The map's menu sometimes stood on black.** The game copies the screen once when
+the menu opens and shows that still behind it. When textures went over their
+budget the least recently used entry was dropped, and a copy that had not been
+shown for three pictures could be it. A texture can be decoded again, a copy
+cannot. Copies now count as used for 600 frames longer, and the oldest one goes
+only when VRAM has no room for a new one.
+
+**Fog is not implemented.** The map sets linear fog (color DCFFFF) that by the
+registers starts at 16,700 units of a 20,000 unit view, so it can only touch the
+most distant hills. Level 1-1 sets none.
+
+### 23.4 Where it stands
+
+| scene | before the split loop | now |
+|---|---|---|
+| world 1 map | ~25% speed, 15 pictures/s | **100% speed, 21 pictures/s** |
+| level 1-1, most of it | not measured before; 52% and 10 early in this session | **100% speed, 24-25 pictures/s** |
+| level 1-1, worst stretch (many enemies) | | **85% speed, 12.8 pictures/s** |
+| item screen, menus on the map | | 92-103% speed, 14-15 pictures/s |
+| loading a scene | | 45-85% over the 5 s window it falls in |
+
+Two scripted runs, 330 s (level, death, map, level again, item screen) and 260 s
+(pause, map menu, star coin list), had no crash and no stream errors. Finishing a level, other worlds and multiplayer were not
+exercised, nor was a real console.
+
+Core 0 is the limit everywhere now; the renderer is busy two thirds of the
+time. In the worst stretch a step takes 14 ms, most of it enemies testing the
+ground and walls around them, spread thin: no single function has more than
+3.3%. The picture's 30 ms on the map is nw4r walking its models and layouts;
+layouts are the largest single part and are drawn from scratch every time.
+
+Tools added: `gx_profile` with a `TRACE=1 GXPROF=1` build profiles the renderer
+by C function (`[gxf]` lines).

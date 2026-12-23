@@ -14,6 +14,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <malloc.h>
 #include "runtime.h"
 #include "platform.h"
@@ -62,6 +63,17 @@ static void gfx_prim_counted(void) { s_prims_cur++; }
  * counters are meant to avoid; the last is a genuine state change. */
 static uint32_t s_sig_path[3];
 static void batch_flush(void);
+static void frag_forget(void);
+/* "sub_prof": time the pieces of a GPU draw directly. Per-batch sections run
+ * for hundreds of microseconds and there are a couple of hundred a frame, so
+ * an SVC either side is affordable here, unlike the write-gather pipe where
+ * the timer outweighed the code. Off by default; it still costs a few ms a
+ * frame when on, so read its split, not its total. */
+static int s_subprof = -1;
+static uint64_t s_sub_us[7];
+static uint32_t s_sub_n[7];
+#define SUB_T0(v) uint64_t v = s_subprof > 0 ? plat_time_us() : 0
+#define SUB_ADD(k, v) do { if (s_subprof > 0) { s_sub_us[k] += plat_time_us() - (v); s_sub_n[k]++; } } while (0)
 
 /* GPU transform: vertex layout and uniform locations (vshader_tl.v.pica) */
 typedef struct {
@@ -78,6 +90,28 @@ typedef struct {
 } TLVert;
 
 #define TL_IDENTITY 66            /* identity rows after the mirrored matrix memory */
+
+/* A matrix row index on its way into the shader, bounded.
+ *
+ * The shader reads mtx[a0.x], mtx[a0.x+1] and mtx[a0.x+2], so a start row
+ * above TL_IDENTITY runs off the end of the 69-register array. The attribute
+ * carrying it is an unnormalised byte, so a stray guest value can be anything
+ * up to 255 -- which indexes clean out of the PICA's 96 vertex uniform
+ * registers. An emulator backs those with an array and reads whatever is
+ * there; on hardware it is undefined. Fall back to the identity, and say so
+ * once, because if this ever fires it is worth knowing. */
+static u8 tl_row(uint32_t row)
+{
+    static uint32_t bad;
+    if (row > TL_IDENTITY) {
+        if (!bad++)
+            rt_log("gfx: matrix row %lu out of range (max %d): using the identity",
+                   (unsigned long)row, TL_IDENTITY);
+        return (u8)TL_IDENTITY;
+    }
+    return (u8)row;
+}
+
 
 static struct {
     int mtx, post, proj, tcs, b_proj, b_dual, b_norm;
@@ -228,13 +262,24 @@ static void gtex_free(GpuTex *g)
     memset(g, 0, sizeof *g);
 }
 
+/* A texture can be decoded again; a copy of the screen exists nowhere else.
+ * The still picture behind the map's menu is copied once, and the menu may
+ * take several pictures to load its own textures before it first shows it. So
+ * copies count as used for this many frames longer than they were. */
+#define COPY_KEEP_FRAMES 600
+
+static uint32_t evict_age(const GpuTex *g)
+{
+    return g->last_use + (g->efb_copy ? COPY_KEEP_FRAMES : 0);
+}
+
 static GpuTex *gtex_alloc(void)
 {
     GpuTex *best = NULL;
     for (int i = 0; i < GPU_TEX_SLOTS; i++) {
         if (!s_gtex[i].used)
             return &s_gtex[i];
-        if (!best || s_gtex[i].last_use < best->last_use)
+        if (!best || evict_age(&s_gtex[i]) < evict_age(best))
             best = &s_gtex[i];
     }
     gtex_free(best);
@@ -245,13 +290,27 @@ static void evict_to_budget(void)
 {
     while (s_gtex_bytes > GPU_TEX_BUDGET) {
         GpuTex *old = NULL;
-        for (int i = 0; i < GPU_TEX_SLOTS; i++)
-            if (s_gtex[i].used && s_gtex[i].last_use + 2 < s_frame && (!old || s_gtex[i].last_use < old->last_use))
-                old = &s_gtex[i];
+        for (int i = 0; i < GPU_TEX_SLOTS; i++) {
+            GpuTex *g = &s_gtex[i];
+            if (g->used && evict_age(g) + 2 < s_frame && (!old || evict_age(g) < evict_age(old)))
+                old = g;
+        }
         if (!old)
             break;
         gtex_free(old);
     }
+}
+
+/* Makes room in VRAM for a new copy: the copy unused for longest goes. */
+static int evict_copy(void)
+{
+    GpuTex *old = NULL;
+    for (int i = 0; i < GPU_TEX_SLOTS; i++)
+        if (s_gtex[i].used && s_gtex[i].efb_copy && s_gtex[i].last_use + 2 < s_frame && (!old || s_gtex[i].last_use < old->last_use))
+            old = &s_gtex[i];
+    if (old)
+        gtex_free(old);
+    return old != NULL;
 }
 
 static inline uint32_t morton8(uint32_t x, uint32_t y)
@@ -372,6 +431,64 @@ static void cpu_view(void *data, uint32_t size)
     GSPGPU_InvalidateDataCache(data, size);
 }
 
+/* The PICA reads vertex and index data straight out of physical memory, while
+ * the CPU writes it through a write-back cache. Nothing flushed these two
+ * buffers, so on a console the GPU fetched whatever was in RAM beforehand --
+ * and for index data that means fetching vertices from wherever the stale
+ * indices happen to point. The second frame hung the GPU: C3D_FrameBegin then
+ * blocked for ever waiting for a frame that would never finish (the stall
+ * report's "graphics stage 1"), so the GX thread stopped draining the command
+ * ring, the PE_DONE command in it was never reached, and the guest thread
+ * sitting in GXDrawDone was never woken. Every other guest thread was waiting
+ * on that one, which is the whole-game freeze.
+ *
+ * Azahar has no cache to go stale, which is why this only ever appeared on
+ * hardware. Textures were already flushed (see upload_texture); these were
+ * missed because they are rewritten from scratch every frame.
+ *
+ * Flushed once per submitted frame, over just the range written, at the point
+ * the GPU is actually set loose on it. */
+static void flush_vertex_data(void)
+{
+    if (s_vpos)
+        GSPGPU_FlushDataCache(s_vbuf, s_vpos * sizeof(CVert));
+    if (s_ipos)
+        GSPGPU_FlushDataCache(s_ibuf, s_ipos * sizeof(u16));
+}
+
+/* C3D_FrameBegin waits for the GPU to finish the previous frame and it waits
+ * for ever. A GPU that stops finishing frames therefore takes the whole game
+ * down with it: that is how a graphics fault shows up as a dead console with
+ * the stall report blaming "graphics stage 1", and why the guest threads
+ * behind it all end up queued on one that never wakes.
+ *
+ * Waiting with a deadline costs nothing while the GPU is healthy -- it draws
+ * a frame in well under a millisecond, so a quarter of a second means wedged,
+ * not busy -- and when it is not healthy the guest carries on simulating, the
+ * watchdog still fires and the log keeps reporting. A dropped frame is a far
+ * smaller thing than a dead machine. */
+#define FRAME_BEGIN_TIMEOUT_US 250000
+
+static int frame_begin_bounded(u8 flags)
+{
+    uint64_t t0 = plat_time_us();
+    for (;;) {
+        if (C3D_FrameBegin(flags | C3D_FRAME_NONBLOCK))
+            return 1;
+        if (plat_time_us() - t0 >= FRAME_BEGIN_TIMEOUT_US) {
+            static uint32_t said;
+            if (said < 10) {
+                said++;
+                rt_log("gfx: GPU has not finished the previous frame after %d ms (frame %lu): "
+                       "dropping this one%s", (int)(FRAME_BEGIN_TIMEOUT_US / 1000),
+                       (unsigned long)s_frame, said == 10 ? " (last report)" : "");
+            }
+            return 0;
+        }
+        plat_sleep_us(100);
+    }
+}
+
 static void begin_frame(void)
 {
     if (s_in_frame)
@@ -399,11 +516,14 @@ static void begin_frame(void)
     static int sync = -1;
     if (sync < 0)
         sync = rt_debug_flag("gx_sync");
-    C3D_FrameBegin(sync ? C3D_FRAME_SYNCDRAW : 0);
+    int opened = frame_begin_bounded(sync ? C3D_FRAME_SYNCDRAW : 0);
     PROF_END(w, PROF_GPUWAIT);
     g_gfx_stage = 2;
+    if (!opened)
+        return;               /* s_in_frame stays 0: nothing draws this frame */
 
     C3D_FrameDrawOn(s_efb_rt);
+    frag_forget();
     s_vpos = 0;
     s_ipos = 0;
     s_in_frame = 1;
@@ -422,12 +542,18 @@ static void ensure_space(uint32_t nverts, uint32_t nidx)
     batch_flush();
     g_gfx_stage = 3;              /* mid-frame split */
     PROF_BEGIN(w);
+    flush_vertex_data();
     C3D_FrameEnd(0);
-    C3D_FrameBegin(0);
+    int reopened = frame_begin_bounded(0);
     PROF_END(w, PROF_GPUWAIT);
     g_gfx_stage = 4;
+    if (!reopened) {
+        s_in_frame = 0;       /* the rest of this frame is dropped */
+        return;
+    }
     s_tl_count[5]++;
     C3D_FrameDrawOn(s_efb_rt);
+    frag_forget();
     s_vpos = 0;
     s_ipos = 0;
 }
@@ -506,17 +632,38 @@ void gfx_init(void)
     if (!s_vbuf || !s_ibuf)
         rt_fatal("gfx: no linear memory for the vertex buffers");
 
-    C3D_TexInitVRAM(&s_efb_tex, RT_SIZE, RT_SIZE, GPU_RGBA8);
+    /* A console has 6 MiB of VRAM in two 3 MiB banks and an allocation cannot
+     * span them, so what fits depends on what libctru's framebuffers took
+     * first -- and the top screen's double when the 3D slider is up. The
+     * three allocations below used to go unchecked: a failed one leaves a
+     * texture with no pixels behind it and a render target aimed at nothing,
+     * which the GPU does not report, it simply stops finishing frames. The
+     * free space is logged either side so a failure says how close it was. */
+    rt_log("gfx: VRAM free %lu KiB before the render targets", (unsigned long)(vramSpaceFree() >> 10));
+    if (!C3D_TexInitVRAM(&s_efb_tex, RT_SIZE, RT_SIZE, GPU_RGBA8)) {
+        rt_log("gfx: no VRAM for the %dx%d EFB texture (%lu KiB free): using linear memory",
+               RT_SIZE, RT_SIZE, (unsigned long)(vramSpaceFree() >> 10));
+        if (!C3D_TexInit(&s_efb_tex, RT_SIZE, RT_SIZE, GPU_RGBA8))
+            rt_fatal("gfx: no memory anywhere for the %dx%d EFB texture", RT_SIZE, RT_SIZE);
+    }
     s_efb_rt = C3D_RenderTargetCreateFromTex(&s_efb_tex, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);
+    if (!s_efb_rt)
+        rt_fatal("gfx: no VRAM for the EFB depth buffer (%lu KiB free, %dx%d needs %lu KiB)",
+                 (unsigned long)(vramSpaceFree() >> 10), RT_SIZE, RT_SIZE,
+                 (unsigned long)((RT_SIZE * RT_SIZE * 4) >> 10));
     C3D_TexSetFilter(&s_efb_tex, GPU_LINEAR, GPU_LINEAR);
     C3D_TexSetWrap(&s_efb_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 
     s_screen = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    if (!s_screen)
+        rt_fatal("gfx: no VRAM for the screen render target (%lu KiB free)",
+                 (unsigned long)(vramSpaceFree() >> 10));
     C3D_RenderTargetSetOutput(s_screen, GFX_TOP, GFX_LEFT,
                               GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
                               GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
                               GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
     C3D_DepthMap(true, -1.0f, 0.0f);
+    rt_log("gfx: VRAM free %lu KiB after the render targets", (unsigned long)(vramSpaceFree() >> 10));
 }
 
 /* --------------------------------------------------------- pipeline state */
@@ -550,9 +697,29 @@ static GPU_BLENDFACTOR gx_blend_factor(uint32_t f, int is_src)
     }
 }
 
+/* Fragment ops and the scissor are re-applied for every batch, and each
+ * citro3d setter marks its state dirty for the next draw to re-emit, though
+ * the GX registers behind them rarely change between batches. The last
+ * registers applied are remembered; anything else that sets this state --
+ * the EFB copies, the present, every change of render target -- forgets
+ * them (frag_forget), so the next batch applies in full. "gx_frag_always"
+ * re-applies every time. */
+static uint32_t s_frag_key[4], s_scis_key[3];
+static int s_frag_valid, s_scis_valid, s_frag_always = -1;
+static void frag_forget(void) { s_frag_valid = s_scis_valid = 0; }
+
 static void apply_fragment_ops(void)
 {
     uint32_t zm = g_gx.bp[BP_ZMODE], cm = g_gx.bp[BP_CMODE0], gen = g_gx.bp[BP_GENMODE];
+    if (s_frag_always < 0)
+        s_frag_always = rt_debug_flag("gx_frag_always");
+    {
+        uint32_t key[4] = {zm, cm, gen & (3u << 14), g_gx.bp[BP_ALPHACOMPARE]};
+        if (s_frag_valid && !s_frag_always && !memcmp(key, s_frag_key, sizeof key))
+            return;
+        memcpy(s_frag_key, key, sizeof key);
+        s_frag_valid = 1;
+    }
     int mask = 0;
     if (BITS(cm, 3, 1)) mask |= GPU_WRITE_RED | GPU_WRITE_GREEN | GPU_WRITE_BLUE;
     if (BITS(cm, 4, 1)) mask |= GPU_WRITE_ALPHA;
@@ -616,11 +783,14 @@ typedef struct {
     int icoord, ss_s, ss_t, bias;
     int m[2][3], shift;          /* matrix rows and (17 - scale) */
     float inv_w, inv_h;          /* 1 / (stage texture size * 128) */
+    float k;                     /* scale of the matrix product */
     int gw, gh;                  /* indirect texture size */
     const uint32_t *tiled;       /* EFB copy: PICA tiled RGBA8, bottom-up */
     int tw, th;                  /* its power-of-two size */
     const uint32_t *rgba;        /* decoded texture: linear RGBA */
     int dw, dh;                  /* its (maybe halved) size */
+    int wrap_s, wrap_t;          /* 0 clamp, 1 repeat, 2 mirror */
+    uint64_t key;                /* decoded texture's key; 0: do not cache lookups */
 } IndUnit;
 
 typedef struct {
@@ -838,6 +1008,17 @@ static int plan_channel(In a, In b, In c, In d, int sub, uint32_t bias, Op *ops)
             ops[0].inv[1] = lkind == 3;
             return 1;
         }
+        if (d.kind == IN_SRC && d.src == GPU_PREVIOUS && !(c.kind == IN_SRC && c.src == GPU_PREVIOUS) &&
+            !(a.kind == IN_SRC && a.src == GPU_PREVIOUS)) {
+            /* d is the stage before, which the first of two operations hides
+             * from the second. Add the halves of the lerp to it in turn; that
+             * also needs only one constant at a time. */
+            ops[0].func = GPU_MULTIPLY_ADD;
+            ops[0].s[0] = b; ops[0].s[1] = c; ops[0].s[2] = d;
+            ops[1].func = GPU_MULTIPLY_ADD;
+            ops[1].s[0] = a; ops[1].s[1] = c; ops[1].inv[1] = 1; ops[1].prev_op[2] = 1;
+            return 2;
+        }
         ops[0].func = GPU_INTERPOLATE; ops[0].s[0] = b; ops[0].s[1] = a; ops[0].s[2] = c;
         ops[1].func = GPU_ADD; ops[1].s[0] = d; ops[1].prev_op[1] = 1;
         return 2;
@@ -864,6 +1045,7 @@ typedef struct {
     uint32_t val, mask;           /* stage constant and the bytes in use */
     uint32_t *bval, *bmask;       /* buffer color, for the whole program */
     int buf_ok;                   /* the buffer still holds its color */
+    int buf_used;                 /* some operand reads it there */
 } Consts;
 
 static uint32_t operand_bytes(int is_alpha, int op)
@@ -907,7 +1089,7 @@ static void resolve(const In *in, int inv, int is_alpha, Consts *k, GPU_TEVSRC *
     uint32_t bytes = operand_bytes(is_alpha, base_op);
     *src = GPU_CONSTANT;
     if (!fits(&k->val, &k->mask, want, bytes) && k->buf_ok && fits(k->bval, k->bmask, want, bytes))
-        *src = GPU_PREVIOUS_BUFFER;
+        *src = GPU_PREVIOUS_BUFFER, k->buf_used = 1;
     /* else: both colors taken, keep the stage constant (approximation) */
     *op = base_op + (inv ? 1 : 0);
 }
@@ -934,14 +1116,32 @@ static void emit_op(C3D_TexEnv *env, const Op *op, int is_alpha, Consts *k)
     C3D_TexEnvFunc(env, is_alpha ? C3D_Alpha : C3D_RGB, op->func);
 }
 
-static void build_program(const DrawSetup *ds, Program *p)
+static void known_constant(In *in, int is_alpha)
 {
+    if (in->kind != IN_SRC || in->src != GPU_CONSTANT || !in->needs_const)
+        return;
+    uint32_t bytes = operand_bytes(is_alpha, in->op), v = in->constant & bytes;
+    if (v == 0)
+        in->kind = IN_ZERO;
+    else if (v == bytes)
+        in->kind = IN_ONE;
+}
+
+/* 1: the first PICA stage reads the buffer color */
+static int translate(const DrawSetup *ds, Program *p, int lead)
+{
+    int early = 0;
     uint32_t gen = g_gx.bp[BP_GENMODE];
     int nstages = (int)BITS(gen, 10, 4) + 1;
     RegState rs_rgb[4], rs_a[4];
     for (int i = 0; i < 4; i++)
         rs_rgb[i].pica_stage = rs_a[i].pica_stage = -1;
     memset(p, 0, sizeof *p);
+    if (lead) {                 /* a stage that does nothing */
+        C3D_TexEnvInit(&p->env[0]);
+        C3D_TexEnvSrc(&p->env[0], C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
+        p->n = 1;
+    }
     int buffered = -1;          /* PICA stage whose output the buffer holds */
     uint32_t buf_bytes = 0;     /* bytes of the buffer color in use */
 
@@ -973,6 +1173,16 @@ static void build_program(const DrawSetup *ds, Program *p)
             build_input(1, asel[k], unit, tswap, rswap, kc, ka, rs_rgb, rs_a, cur, buffered, &ai[k]);
         }
         Op cop[2], aop[2];
+        /* The registers and constants a stage reads are very often plain 0 or 1.
+         * Known as such, lerp(0, r, tex) + prev is one operation with one
+         * constant; not known, it took two operations and two constants, more
+         * than a PICA stage has. */
+        for (int k = 0; k < 4; k++) {
+            if (!BITS(cenv, 16, 2))
+                known_constant(&ci[k], 0);
+            if (!BITS(aenv, 16, 2))
+                known_constant(&ai[k], 1);
+        }
         int nc = plan_channel(ci[0], ci[1], ci[2], ci[3], (int)BITS(cenv, 18, 1), BITS(cenv, 16, 2), cop);
         int na = plan_channel(ai[0], ai[1], ai[2], ai[3], (int)BITS(aenv, 18, 1), BITS(aenv, 16, 2), aop);
         int steps = nc > na ? nc : na;
@@ -981,12 +1191,14 @@ static void build_program(const DrawSetup *ds, Program *p)
         for (int k = 0; k < steps; k++) {
             C3D_TexEnv *env = &p->env[p->n];
             C3D_TexEnvInit(env);
-            Consts consts = {0, 0, &p->buf_color, &buf_bytes, !p->buf_mask_rgb && !p->buf_mask_a};
+            Consts consts = {0, 0, &p->buf_color, &buf_bytes, !p->buf_mask_rgb && !p->buf_mask_a, 0};
             if (k < nc) emit_op(env, &cop[k], 0, &consts);
             else { C3D_TexEnvSrc(env, C3D_RGB, GPU_PREVIOUS, 0, 0); C3D_TexEnvFunc(env, C3D_RGB, GPU_REPLACE); }
             if (k < na) emit_op(env, &aop[k], 1, &consts);
             else { C3D_TexEnvSrc(env, C3D_Alpha, GPU_PREVIOUS, 0, 0); C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE); }
             C3D_TexEnvColor(env, consts.val);
+            if (!p->n)
+                early = consts.buf_used;
             if (k == steps - 1) {
                 static const GPU_TEVSCALE sc_map[4] = {GPU_TEVSCALE_1, GPU_TEVSCALE_2, GPU_TEVSCALE_4, GPU_TEVSCALE_1};
                 C3D_TexEnvScale(env, C3D_RGB, sc_map[BITS(cenv, 20, 2)]);
@@ -1002,6 +1214,16 @@ static void build_program(const DrawSetup *ds, Program *p)
         C3D_TexEnvSrc(&p->env[0], C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
         p->n = 1;
     }
+    return early;
+}
+
+/* The buffer color set by register is what the second stage on reads: the
+ * first one gets black. The skies of the map and of the levels are one stage
+ * blending two colors, and the one kept in the buffer was lost. */
+static void build_program(const DrawSetup *ds, Program *p)
+{
+    if (translate(ds, p, 0) && p->n < 6)
+        translate(ds, p, 1);
 }
 
 /* the TEV -> combiner translation only depends on registers that change
@@ -1029,11 +1251,90 @@ static int prog_key(const DrawSetup *ds, uint32_t *k)
         k[n++] = g_gx.bp[BP_KSEL(i)];
     for (int i = 0; i < 8; i++)
         k[n++] = (uint32_t)(ds->unit[i] + 1);
-    memcpy(&k[n], g_gx.tev_reg, sizeof g_gx.tev_reg);
-    n += 16;
-    memcpy(&k[n], g_gx.tev_konst, sizeof g_gx.tev_konst);
-    n += 16;
+    /* Only the registers and constants some stage reads: the others change
+     * between draws, and with them in the key the translation was redone
+     * several times a frame for nothing. */
+    uint32_t regs = 0, konsts = 0;
+    for (int s = 0; s < nstages; s++) {
+        uint32_t c = g_gx.bp[BP_TEV_COLOR(s)], a = g_gx.bp[BP_TEV_ALPHA(s)];
+        uint32_t ks = g_gx.bp[BP_KSEL(s / 2)] >> ((s & 1) * 10), kc = BITS(ks, 4, 5), ka = BITS(ks, 9, 5);
+        for (int i = 0; i < 16; i += 4)
+            if (BITS(c, i, 4) < 8)
+                regs |= 1u << (BITS(c, i, 4) >> 1);
+        for (int i = 4; i < 16; i += 3)
+            if (BITS(a, i, 3) < 4)
+                regs |= 1u << BITS(a, i, 3);
+        if (kc >= 12)
+            konsts |= 1u << (kc & 3);
+        if (ka >= 16)
+            konsts |= 1u << (ka & 3);
+    }
+    for (int i = 0; i < 4; i++, n += 4) {
+        if (regs >> i & 1)
+            memcpy(&k[n], g_gx.tev_reg[i], 16);
+        else
+            memset(&k[n], 0, 16);
+    }
+    for (int i = 0; i < 4; i++, n += 4) {
+        if (konsts >> i & 1)
+            memcpy(&k[n], g_gx.tev_konst[i], 16);
+        else
+            memset(&k[n], 0, 16);
+    }
     return n;
+}
+
+/* "tev_dump": log each material the first time it is translated -- the TEV
+ * stages as the game set them, what they sample and how many of the PICA's six
+ * stages the translation took. */
+static void dump_material(const DrawSetup *ds, const Program *p)
+{
+    static int on = -1;
+    if (on < 0)
+        on = rt_debug_flag("tev_dump");
+    if (!on)
+        return;
+    uint32_t gen = g_gx.bp[BP_GENMODE];
+    int ns = (int)BITS(gen, 10, 4) + 1;
+    rt_log("[tev] frame %lu %s: %d stages -> %d, %d units, chans %lu, cc %08lX/%08lX, genmode %06lX zmode %02lX cm %04lX ac %06lX",
+           (unsigned long)s_frame, g_gx.xf_regs[XF_PROJECTION + 6] ? "ortho" : "persp", ns, p->n, ds->nunits,
+           (unsigned long)(g_gx.xf_regs[XF_NUM_COLORS] & 3), (unsigned long)g_gx.xf_regs[XF_COLOR0_CNTRL],
+           (unsigned long)g_gx.xf_regs[XF_ALPHA0_CNTRL], (unsigned long)gen, (unsigned long)g_gx.bp[BP_ZMODE],
+           (unsigned long)(g_gx.bp[BP_CMODE0] & 0xFFFF), (unsigned long)g_gx.bp[BP_ALPHACOMPARE]);
+    for (int s = 0; s < ns; s++) {
+        uint32_t t = g_gx.bp[BP_TREF(s)] >> ((s & 1) * 12), ks = g_gx.bp[BP_KSEL(s / 2)] >> ((s & 1) * 10);
+        uint32_t c = g_gx.bp[BP_TEV_COLOR(s)], a = g_gx.bp[BP_TEV_ALPHA(s)];
+        rt_log("[tev]  %d: map %lu coord %lu en %lu chan %lu | c %lu,%lu,%lu,%lu op %lu b%lu s%lu d%lu | a %lu,%lu,%lu,%lu op %lu b%lu s%lu d%lu sw %lu%lu | k %02lX %02lX ind %06lX", s,
+               (unsigned long)BITS(t, 0, 3), (unsigned long)BITS(t, 3, 3), (unsigned long)BITS(t, 6, 1), (unsigned long)BITS(t, 7, 3),
+               (unsigned long)BITS(c, 12, 4), (unsigned long)BITS(c, 8, 4), (unsigned long)BITS(c, 4, 4), (unsigned long)BITS(c, 0, 4),
+               (unsigned long)BITS(c, 18, 1), (unsigned long)BITS(c, 16, 2), (unsigned long)BITS(c, 20, 2), (unsigned long)BITS(c, 22, 2),
+               (unsigned long)BITS(a, 13, 3), (unsigned long)BITS(a, 10, 3), (unsigned long)BITS(a, 7, 3), (unsigned long)BITS(a, 4, 3),
+               (unsigned long)BITS(a, 18, 1), (unsigned long)BITS(a, 16, 2), (unsigned long)BITS(a, 20, 2), (unsigned long)BITS(a, 22, 2),
+               (unsigned long)BITS(a, 2, 2), (unsigned long)BITS(a, 0, 2),
+               (unsigned long)BITS(ks, 4, 5), (unsigned long)BITS(ks, 9, 5), (unsigned long)(g_gx.bp[0x10 + s] & 0xFFFFFF));
+    }
+    for (int m = 0; m < 8; m++) {
+        if (ds->unit[m] < 0) {
+            for (int s = 0; s < ns; s++) {
+                uint32_t t = g_gx.bp[BP_TREF(s)] >> ((s & 1) * 12);
+                if (BITS(t, 6, 1) && BITS(t, 0, 3) == (uint32_t)m) {
+                    rt_log("[tev]  map %d has no unit", m);
+                    break;
+                }
+            }
+            continue;
+        }
+        uint32_t i0 = g_gx.bp[BP_TX_IMAGE0(m)], ad = (g_gx.bp[BP_TX_IMAGE3(m)] & 0xFFFFFF) << 5;
+        int w = (int)BITS(i0, 0, 10) + 1, h = (int)BITS(i0, 10, 10) + 1;
+        rt_log("[tev]  map %d unit %d: %dx%d fmt %lu at %08lX%s, texgen %08lX", m, ds->unit[m], w, h, (unsigned long)BITS(i0, 20, 4),
+               (unsigned long)ad, ghash_find(ad, 1, w, h) ? " (EFB copy)" : "",
+               (unsigned long)g_gx.xf_regs[XF_TEXGEN0 + ds->unit_coord[ds->unit[m]]]);
+    }
+    for (int r = 0; r < 4; r++)
+        rt_log("[tev]  r%d %.2f %.2f %.2f %.2f  k%d %.2f %.2f %.2f %.2f", r, g_gx.tev_reg[r][0], g_gx.tev_reg[r][1],
+               g_gx.tev_reg[r][2], g_gx.tev_reg[r][3], r, g_gx.tev_konst[r][0], g_gx.tev_konst[r][1],
+               g_gx.tev_konst[r][2], g_gx.tev_konst[r][3]);
+    rt_log("[tev]  mat %08lX amb %08lX", (unsigned long)g_gx.xf_regs[XF_MATERIAL0], (unsigned long)g_gx.xf_regs[XF_AMBIENT0]);
 }
 
 static const Program *cached_program(const DrawSetup *ds)
@@ -1048,6 +1349,7 @@ static const Program *cached_program(const DrawSetup *ds)
         memcpy(c->key, key, n * sizeof key[0]);
         c->n = n;
         build_program(ds, &c->prog);
+        dump_material(ds, &c->prog);
     }
     return &c->prog;
 }
@@ -1099,6 +1401,7 @@ static void setup_indirect(IndUnit *iu, int stage, int map)
         iu->tiled = (const uint32_t *)g->tex.data;
         iu->tw = g->tex.width;
         iu->th = g->tex.height;
+        iu->key = 0;
     } else {
         const GXTexture *t = gx_get_texture(imap);
         if (!t)
@@ -1106,10 +1409,13 @@ static void setup_indirect(IndUnit *iu, int stage, int map)
         iu->rgba = t->rgba;
         iu->dw = t->width;
         iu->dh = t->height;
+        iu->key = t->key;
     }
     iu->gw = w;
     iu->gh = h;
     iu->icoord = icoord;
+    iu->wrap_s = (int)BITS(g_gx.bp[BP_TX_MODE0(imap)], 0, 2);
+    iu->wrap_t = (int)BITS(g_gx.bp[BP_TX_MODE0(imap)], 2, 2);
     uint32_t ss = g_gx.bp[0x25 + bt / 2] >> ((bt & 1) * 8);
     iu->ss_s = (int)BITS(ss, 0, 4);
     iu->ss_t = (int)BITS(ss, 4, 4);
@@ -1125,14 +1431,29 @@ static void setup_indirect(IndUnit *iu, int stage, int map)
     uint32_t simg = g_gx.bp[BP_TX_IMAGE0(map)];
     iu->inv_w = 1.0f / ((BITS(simg, 0, 10) + 1) * 128.0f);
     iu->inv_h = 1.0f / ((BITS(simg, 10, 10) + 1) * 128.0f);
+    iu->k = 1.0f / 8.0f * ldexpf(1.0f, -iu->shift);
     iu->on = 1;
 }
 
 /* indirect texel (x, y) in guest texels, as the (a, b, g) the TEV reads */
+static int ind_wrap(int x, int n, int mode)
+{
+    if (mode == 1 || mode == 2) {
+        int m = mode == 2 ? 2 * n : n;
+        x %= m;
+        if (x < 0)
+            x += m;
+        return x < n ? x : m - 1 - x;
+    }
+    return x < 0 ? 0 : x >= n ? n - 1 : x;
+}
+
 static void ind_texel(const IndUnit *iu, int x, int y, float out[3])
 {
-    x = x < 0 ? 0 : x >= iu->gw ? iu->gw - 1 : x;
-    y = y < 0 ? 0 : y >= iu->gh ? iu->gh - 1 : y;
+    /* The light maps' coordinates run from 0 to -1 in t and count on repeat:
+     * clamped, every lookup read the rim of the sphere, where no light falls. */
+    x = ind_wrap(x, iu->gw, iu->wrap_s);
+    y = ind_wrap(y, iu->gh, iu->wrap_t);
     if (iu->tiled) {
         int my = iu->th - 1 - y;
         uint32_t c = iu->tiled[((uint32_t)(my >> 3) * (iu->tw >> 3) + (x >> 3)) * 64 + morton8(x & 7, my & 7)];
@@ -1153,6 +1474,22 @@ static void ind_coord(const IndUnit *iu, const float *tc, float *s, float *t)
     float q = tc[2] != 0 ? tc[2] : 1.0f;
     float x = tc[0] / q / (float)(1 << iu->ss_s) * iu->gw - 0.5f;
     float y = tc[1] / q / (float)(1 << iu->ss_t) * iu->gh - 0.5f;
+    float k = iu->k;
+    /* The same grid of points reads the same normal map for every light of
+     * every light map, only through another matrix: keep what was read. */
+    static struct { uint64_t key; float x, y, ic[3]; } s_seen[512];
+    uint32_t slot = 0;
+    if (iu->key) {
+        union { float f; uint32_t u; } hx = {x}, hy = {y};
+        slot = ((hx.u * 2654435761u) ^ (hy.u * 2246822519u) ^ (uint32_t)iu->key) >> 7;
+        slot = (slot ^ (slot >> 9)) & 511;
+        if (s_seen[slot].key == iu->key && s_seen[slot].x == x && s_seen[slot].y == y) {
+            const float *v = s_seen[slot].ic;
+            *s = (iu->m[0][0] * v[0] + iu->m[0][1] * v[1] + iu->m[0][2] * v[2]) * k * iu->inv_w;
+            *t = (iu->m[1][0] * v[0] + iu->m[1][1] * v[1] + iu->m[1][2] * v[2]) * k * iu->inv_h;
+            return;
+        }
+    }
     int x0 = (int)floorf(x), y0 = (int)floorf(y);
     float fx = x - x0, fy = y - y0, a[3], b[3], c[3], d[3], ic[3];
     ind_texel(iu, x0, y0, a);
@@ -1164,7 +1501,12 @@ static void ind_coord(const IndUnit *iu, const float *tc, float *s, float *t)
         if (iu->bias & (1 << k))
             ic[k] -= 128.0f;
     }
-    float k = 1.0f / 8.0f * ldexpf(1.0f, -iu->shift);
+    if (iu->key) {
+        s_seen[slot].key = iu->key;
+        s_seen[slot].x = x;
+        s_seen[slot].y = y;
+        memcpy(s_seen[slot].ic, ic, sizeof ic);
+    }
     *s = (iu->m[0][0] * ic[0] + iu->m[0][1] * ic[1] + iu->m[0][2] * ic[2]) * k * iu->inv_w;
     *t = (iu->m[1][0] * ic[0] + iu->m[1][1] * ic[1] + iu->m[1][2] * ic[2]) * k * iu->inv_h;
 }
@@ -1254,8 +1596,8 @@ static void setup_textures(DrawSetup *ds, float scale[3][2])
                          (minf == 1 || minf == 3 || minf == 5) ? GPU_LINEAR : GPU_NEAREST);
         C3D_TexBind(u, &g->tex);
         ds->unit_flip[u] = !g->efb_copy;
-        scale[u][0] = (float)g->w / g->tex.width;
-        scale[u][1] = (float)g->h / g->tex.height;
+        scale[u][0] = (float)g->w / (g->fx * g->tex.width);
+        scale[u][1] = (float)g->h / (g->fy * g->tex.height);
     }
 }
 
@@ -1317,6 +1659,13 @@ static void to_rt(const GXVertex *v, const DrawSetup *ds, const float scale[3][2
 static void set_scissor(void)
 {
     uint32_t tl = g_gx.bp[BP_SCISSOR_TL], br = g_gx.bp[BP_SCISSOR_BR], off = g_gx.bp[BP_SCISSOR_OFFSET];
+    {
+        uint32_t key[3] = {tl, br, off};
+        if (s_scis_valid && s_frag_always <= 0 && !memcmp(key, s_scis_key, sizeof key))
+            return;
+        memcpy(s_scis_key, key, sizeof key);
+        s_scis_valid = 1;
+    }
     int ox = (int)BITS(off, 0, 10) * 2, oy = (int)BITS(off, 10, 10) * 2;
     int x0 = (int)BITS(tl, 12, 11) - ox, y0 = (int)BITS(tl, 0, 11) - oy;
     int x1 = (int)BITS(br, 12, 11) - ox + 1, y1 = (int)BITS(br, 0, 11) - oy + 1;
@@ -1364,6 +1713,8 @@ typedef struct {
     uint32_t gen[3];
     int chan, crgb, vrgb, va, lit;
     u8 mcol[4];
+    u8 tint[4];                   /* vertex colors are multiplied by this */
+    int tinted;                   /* ... unless it is white */
     int reason;                   /* CPU batch: s_tl_count slot of its fallback */
     uint32_t sgen, xgen;          /* g_gx_state_gen / g_gx_xfmem_gen its signature matches */
 } Batch;
@@ -1464,6 +1815,7 @@ static void batch_flush(void)
 {
     if (!s_batch.open)
         return;
+    SUB_T0(tf);
     g_gfx_stage = 5;
     s_batch.open = 0;
     use_program(s_batch.tl);
@@ -1475,6 +1827,7 @@ static void batch_flush(void)
         BufInfo_Add(bi, s_batch.vbase, sizeof(CVert), 5, 0x43210);
     C3D_DrawElements(GPU_TRIANGLES, (int)s_batch.nidx, C3D_UNSIGNED_SHORT, s_batch.ibase);
     s_tl_count[6]++;
+    SUB_ADD(0, tf);
 }
 
 static void batch_open(int tl, uint8_t *vbase, uint32_t nverts, uint32_t slots, u16 *ibase, uint32_t nidx)
@@ -1551,7 +1904,29 @@ void gfx_draw_indexed(const GXVertex *v, uint32_t nverts, const uint32_t *idx, u
 
 /* ------------------------------------------------------- GPU transform */
 
-static void unif4(int loc, const float *f) { C3D_FVUnifSet(GPU_VERTEX_SHADER, loc, f[0], f[1], f[2], f[3]); }
+/* citro3d marks a uniform dirty on every set, whatever the value, and the
+ * draw call then writes every dirty register to the command buffer. Most of
+ * what a batch sets -- the projection, the texture-coordinate scales, the
+ * three bool flags per unit -- is what the batch before it set, so the
+ * redundant sets were uploads with nothing to upload. Compared against
+ * citro3d's own copy, so a program switch, which re-dirties the lot, still
+ * sends the right values. "gx_unif_always" sets unconditionally again. */
+static int s_unif_always = -1;
+static void unif4(int loc, const float *f)
+{
+    const C3D_FVec *u = &C3D_FVUnif[GPU_VERTEX_SHADER][loc];
+    if (s_unif_always <= 0 && u->x == f[0] && u->y == f[1] && u->z == f[2] && u->w == f[3])
+        return;
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, loc, f[0], f[1], f[2], f[3]);
+}
+
+static void bool_unif(int id, int value)
+{
+    int bit = (C3D_BoolUnifs[GPU_VERTEX_SHADER] >> (id - 0x68)) & 1;
+    if (s_unif_always <= 0 && bit == (value != 0))
+        return;
+    C3D_BoolUnifSet(GPU_VERTEX_SHADER, id, value != 0);
+}
 
 static void unpack_color(uint32_t c, float *out)
 {
@@ -1685,6 +2060,17 @@ static void rows_of(const GXRawVertex *v, uint32_t n, uint64_t *m)
 }
 
 /* GPU transform vertices: position, unlit color, matrix row, texgen sources */
+static int s_tl_fast = -1, s_tl_verify;
+static uint32_t s_tl_mismatch, s_tl_checked;
+
+/* the ambient color over the components that came from the vertex */
+static void tint_color(const Batch *b, u8 *col)
+{
+    for (int k = 0; k < 4; k++)
+        if (k < 3 ? b->vrgb : b->va)
+            col[k] = (u8)((col[k] * b->tint[k] + 127) / 255);
+}
+
 static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
 {
     const Batch *b = &s_batch;
@@ -1696,9 +2082,99 @@ static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
     uint32_t rowof[3];
     for (int u = 0; u < nu; u++)
         rowof[u] = BITS(b->gen[u], 7, 5);
+    /* Matrix row bytes. Without a per-vertex matrix index every vertex of the
+     * primitive carries whatever the CP registers held when it began, so all
+     * four bytes are the same throughout and the work below -- four bounds
+     * checks and four indexings of texmtx[], for each of 25,788 vertices a
+     * frame -- produces one answer 25,788 times. rows_of() already skips past
+     * vertex 0 for the same reason. Computed once here; the per-vertex branch
+     * is kept for the draws that do carry an index. */
+    int const_mtx = !s_mtx_per_vertex && nverts > 0;
+    u8 cmtx[4];
+    if (const_mtx) {
+        cmtx[0] = tl_row(v[0].pnmtx);
+        for (int u = 0; u < nu; u++)
+            cmtx[1 + u] = b->mode[u] == 1 ? tl_row(v[0].texmtx[b->ds.unit_coord[u]])
+                                          : (u8)TL_IDENTITY;
+    }
     s_tl_verts[0] += nverts;
     if (b->mode[0] == 2 || b->mode[1] == 2 || b->mode[2] == 2)
         s_tl_verts[1] += nverts;
+    /* The common case, decided once for the primitive instead of once per
+     * vertex: one matrix for every vertex, no CPU lighting, and each unit
+     * either constant or a regular texgen. The general loop below re-tests
+     * the colour mode and the matrix mode and switches on the texgen's
+     * source row for every vertex of every unit; here the row becomes an
+     * offset into the vertex and a component count up front, and the loop
+     * only copies. Same bytes out -- "tl_verify" runs both and counts any
+     * difference, "tl_general" turns this off. */
+    const TLVert *verify = NULL;
+    if (s_tl_fast < 0) {
+        s_tl_fast = !rt_debug_flag("tl_general");
+        s_tl_verify = rt_debug_flag("tl_verify");
+    }
+    if (s_tl_fast && const_mtx && nu == 3 && !(b->crgb && b->lit && !EXP_CPULIGHT)) {
+        int kind[3] = {0, 0, 0}, ok = 1;
+        size_t off[3] = {0, 0, 0};
+        static const size_t k_rowoff[5] = {
+            offsetof(GXRawVertex, pos), offsetof(GXRawVertex, nrm[0]), offsetof(GXRawVertex, col[0]),
+            offsetof(GXRawVertex, nrm[1]), offsetof(GXRawVertex, nrm[2])};
+        for (int u = 0; u < 3 && ok; u++) {
+            if (b->mode[u] == 0)
+                continue;                               /* (0, 0, 1) */
+            if (b->mode[u] != 1) {
+                ok = 0;
+                break;
+            }
+            uint32_t row = rowof[u];
+            if (row <= 4) {
+                off[u] = k_rowoff[row];
+                kind[u] = BITS(b->gen[u], 2, 1) ? 2 : 1;  /* three components, or two and 1 */
+            } else if (row <= 12) {
+                off[u] = offsetof(GXRawVertex, tex) + (row - 5) * sizeof(float[2]);
+                kind[u] = 1;
+            }
+        }
+        if (ok) {
+            TLVert *dst = out;
+            if (s_tl_verify) {
+                static TLVert *scratch;
+                static uint32_t cap;
+                if (nverts > cap) {
+                    cap = nverts + 256;
+                    scratch = realloc(scratch, cap * sizeof *scratch);
+                }
+                dst = scratch;
+            }
+            const int chan = b->chan, crgb = b->crgb, vrgb = b->vrgb, va = b->va, tinted = b->tinted;
+            for (uint32_t i = 0; i < nverts; i++) {
+                const GXRawVertex *in = &v[i];
+                TLVert *o = &dst[i];
+                memcpy(o->pos, in->pos, sizeof o->pos);
+                if (!crgb) {
+                    o->col[0] = o->col[1] = o->col[2] = o->col[3] = 0;
+                } else {
+                    const u8 *vc = in->col8[chan];
+                    if (vrgb) { o->col[0] = vc[0]; o->col[1] = vc[1]; o->col[2] = vc[2]; }
+                    else { o->col[0] = b->mcol[0]; o->col[1] = b->mcol[1]; o->col[2] = b->mcol[2]; }
+                    o->col[3] = va ? vc[3] : b->mcol[3];
+                    if (tinted)
+                        tint_color(b, o->col);
+                }
+                memcpy(o->mtx, cmtx, 4);
+                for (int u = 0; u < 3; u++) {
+                    float *d = o->src[u];
+                    const float *src = (const float *)((const char *)in + off[u]);
+                    if (kind[u] == 0) { d[0] = 0; d[1] = 0; d[2] = 1.0f; }
+                    else if (kind[u] == 1) { d[0] = src[0]; d[1] = src[1]; d[2] = 1.0f; }
+                    else { d[0] = src[0]; d[1] = src[1]; d[2] = src[2]; }
+                }
+            }
+            if (!s_tl_verify)
+                return;
+            verify = dst;          /* the general loop below writes out; compared after it */
+        }
+    }
     for (uint32_t i = 0; i < nverts; i++) {
         const GXRawVertex *in = &v[i];
         TLVert *o = &out[i];
@@ -1715,11 +2191,15 @@ static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
             if (b->vrgb) { o->col[0] = vc[0]; o->col[1] = vc[1]; o->col[2] = vc[2]; }
             else { o->col[0] = b->mcol[0]; o->col[1] = b->mcol[1]; o->col[2] = b->mcol[2]; }
             o->col[3] = b->va ? vc[3] : b->mcol[3];
+            if (b->tinted)
+                tint_color(b, o->col);
         }
-        o->mtx[0] = (u8)in->pnmtx;
+        o->mtx[0] = const_mtx ? cmtx[0] : tl_row(in->pnmtx);
         for (int u = 0; u < nu; u++) {
             float *s = o->src[u];
-            o->mtx[1 + u] = b->mode[u] == 1 ? (u8)in->texmtx[b->ds.unit_coord[u]] : (u8)TL_IDENTITY;
+            o->mtx[1 + u] = const_mtx ? cmtx[1 + u]
+                          : (b->mode[u] == 1 ? tl_row(in->texmtx[b->ds.unit_coord[u]])
+                                             : (u8)TL_IDENTITY);
             if (b->mode[u] == 1) {
                 uint32_t g = b->gen[u], row = rowof[u];
                 s[2] = 1.0f;
@@ -1752,6 +2232,13 @@ static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
                 s[0] = s[1] = 0;
                 s[2] = 1.0f;
             }
+        }
+    }
+    if (verify) {
+        for (uint32_t i = 0; i < nverts; i++) {
+            if (memcmp(&verify[i], &out[i], sizeof out[i]))
+                s_tl_mismatch++;
+            s_tl_checked++;
         }
     }
 }
@@ -1815,6 +2302,9 @@ static int gpu_color_texgen(void)
     return v;
 }
 
+static int tl_modes(void);
+static void tl_uniforms(void);
+
 int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uint32_t nidx,
                  int mtx_per_vertex)
 {
@@ -1838,7 +2328,11 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
         }
     }
     if (batch_matches(1)) {
-        if (tl_append(v, nverts, idx, nidx)) {
+        SUB_T0(tapp);
+        int appended = tl_append(v, nverts, idx, nidx);
+        if (appended)
+            SUB_ADD(6, tapp);
+        if (appended) {
             s_tl_count[0]++;
             gfx_prim_counted();
             return 1;
@@ -1849,10 +2343,55 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
     }
     batch_flush();
 
+    SUB_T0(tnew);
+    Batch *b = &s_batch;
+    if (!tl_modes())
+        return 0;
+
+    uint32_t slots = tl_slots(nverts);
+    ensure_space(slots, nidx);
+    if (s_vpos + slots > VBUF_VERTS || s_ipos + nidx > IBUF_INDICES)
+        return 1;
+    TLVert *out = (TLVert *)&s_vbuf[s_vpos];
+    u16 *ind = &s_ibuf[s_ipos];
+    s_vpos += slots;
+    s_ipos += nidx;
+
+    SUB_T0(tuni);
+    tl_uniforms();
+    SUB_ADD(2, tuni);
+
+    SUB_T0(tvw);
+    tl_write_verts(out, v, nverts);
+    rows_of(v, nverts, b->rows);
+    rows_upload(b->rows);
+    batch_indices(ind, idx, nidx, 0);
+    SUB_ADD(3, tvw);
+    SUB_T0(tprog);
+    apply_program(cached_program(&b->ds));
+    apply_fragment_ops();
+    set_scissor();
+    batch_open(1, (uint8_t *)out, nverts, slots, ind, nidx);
+    SUB_ADD(4, tprog);
+    s_tl_count[0]++;
+    gfx_prim_counted();
+    SUB_ADD(5, tnew);
+    return 1;
+}
+
+/* Textures, texgen modes and colour source of the current state, into
+ * s_batch. 0: some texgen needs the CPU transform. */
+static int tl_modes(void)
+{
+    if (s_subprof < 0)
+        s_subprof = rt_debug_flag("sub_prof");
+    if (s_unif_always < 0)
+        s_unif_always = rt_debug_flag("gx_unif_always");
     Batch *b = &s_batch;
     uint32_t nchan = g_gx.xf_regs[XF_NUM_COLORS] & 3, ngen = g_gx.xf_regs[XF_NUM_TEXGENS] & 15;
-    int dual = g_gx.xf_regs[XF_DUALTEX] & 1;
+    SUB_T0(ttex);
     setup_textures(&b->ds, b->scale);
+    SUB_ADD(1, ttex);
     int chan = b->ds.chan;
     uint32_t ccr = g_gx.xf_regs[XF_COLOR0_CNTRL + chan], cca = g_gx.xf_regs[XF_ALPHA0_CNTRL + chan];
     b->lit = (uint32_t)chan < nchan && ((ccr | cca) & 2);
@@ -1906,16 +2445,44 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
         }
     }
 
-    uint32_t slots = tl_slots(nverts);
-    ensure_space(slots, nidx);
-    if (s_vpos + slots > VBUF_VERTS || s_ipos + nidx > IBUF_INDICES)
-        return 1;
-    TLVert *out = (TLVert *)&s_vbuf[s_vpos];
-    u16 *ind = &s_ibuf[s_ipos];
-    s_vpos += slots;
-    s_ipos += nidx;
+    /* colors: material register or vertex color (unlit) */
+    float mat[4];
+    unpack_color(g_gx.xf_regs[XF_MATERIAL0 + chan], mat);
+    b->chan = chan;
+    b->crgb = (uint32_t)chan < nchan;
+    b->vrgb = ccr & 1;
+    b->va = cca & 1;
+    /* Lighting enabled with no light in the mask is only the material times the
+     * ambient register, the same for every vertex and every position. The game
+     * draws much of a scene that way, and such a list can be retained. */
+    b->tinted = 0;
+    memset(b->tint, 255, sizeof b->tint);
+    if (b->lit) {
+        const uint32_t masks = 0xFu << 2 | 0xFu << 11;
+        int fixed = (!(ccr & 2) || !(ccr & (masks | 0x40))) && (!(cca & 2) || !(cca & (masks | 0x40)));
+        if (fixed) {
+            float amb[4];
+            unpack_color(g_gx.xf_regs[XF_AMBIENT0 + chan], amb);
+            for (int k = 0; k < 4; k++) {
+                if (!((k < 3 ? ccr : cca) & 2))
+                    continue;
+                mat[k] *= amb[k];
+                b->tint[k] = to_u8(amb[k]);
+                if ((k < 3 ? b->vrgb : b->va) && b->tint[k] != 255)
+                    b->tinted = 1;
+            }
+            b->lit = 0;
+        }
+    }
+    for (int k = 0; k < 4; k++)
+        b->mcol[k] = to_u8(mat[k]);
+    return 1;
+}
 
-    /* uniforms */
+static void tl_uniforms(void)
+{
+    Batch *b = &s_batch;
+    int dual = g_gx.xf_regs[XF_DUALTEX] & 1;
     tl_projection();
     for (int u = 0; u < 3; u++) {
         int proj = 0, dl = 0, nrm = 0;
@@ -1929,35 +2496,306 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
                     unif4(s_tl.post + u * 3 + r, &g_gx.xf_memf[0x500 + BITS(post, 0, 6) * 4 + r * 4]);
             }
         }
-        C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_tl.b_proj + u, proj);
-        C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_tl.b_dual + u, dl);
-        C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_tl.b_norm + u, nrm);
+        bool_unif(s_tl.b_proj + u, proj);
+        bool_unif(s_tl.b_dual + u, dl);
+        bool_unif(s_tl.b_norm + u, nrm);
         int flip = u < b->ds.nunits && b->ds.unit_flip[u];
         float t[4] = {b->scale[u][0], flip ? -b->scale[u][1] : b->scale[u][1], flip ? 1.0f : 0.0f, 0};
         unif4(s_tl.tcs + u, t);
     }
+}
 
-    /* colors: material register or vertex color (unlit) */
-    float mat[4];
-    unpack_color(g_gx.xf_regs[XF_MATERIAL0 + chan], mat);
-    b->chan = chan;
-    b->crgb = (uint32_t)chan < nchan;
-    b->vrgb = ccr & 1;
-    b->va = cca & 1;
-    for (int k = 0; k < 4; k++)
-        b->mcol[k] = to_u8(mat[k]);
+/* --------------------------------------------------- retained meshes
+ * The GPU half of the retained display lists: gx.c decides which lists to
+ * keep and whether a kept one is still what the guest has in memory. Here a
+ * list's primitives become one vertex buffer, with the vertices strips share
+ * stored once, and one index list per run between matrix loads. */
 
-    tl_write_verts(out, v, nverts);
-    rows_of(v, nverts, b->rows);
-    rows_upload(b->rows);
-    batch_indices(ind, idx, nidx, 0);
-    apply_program(cached_program(&b->ds));
-    apply_fragment_ops();
-    set_scissor();
-    batch_open(1, (uint8_t *)out, nverts, slots, ind, nidx);
-    s_tl_count[0]++;
-    gfx_prim_counted();
+static TLVert *s_bv;              /* the mesh being built */
+static uint32_t s_bnv, s_bvcap;
+static u16 *s_bi;
+static uint32_t s_bni, s_bicap;
+static RLPart *s_bp;
+static uint32_t s_bnp, s_bpcap, s_bprims;
+static int s_bfail, s_bonemtx;
+#define BHASH 0x20000
+static uint16_t *s_bhash;         /* vertex number + 1; 0 empty */
+uint32_t g_rl_bytes;              /* linear memory held by meshes */
+
+static struct { void *p; uint32_t frame; } s_rl_retired[512];
+static int s_rl_nretired;
+
+static void rl_free_retired(void)
+{
+    int keep = 0;
+    for (int i = 0; i < s_rl_nretired; i++) {
+        if (s_rl_retired[i].frame + 3 <= s_frame)
+            linearFree(s_rl_retired[i].p);
+        else
+            s_rl_retired[keep++] = s_rl_retired[i];
+    }
+    s_rl_nretired = keep;
+}
+
+/* The GPU may still be reading a mesh drawn this frame or the last. */
+void gfx_rl_free(RLMesh *m)
+{
+    if (m->verts) {
+        g_rl_bytes -= m->bytes;
+        if (s_rl_nretired < (int)(sizeof s_rl_retired / sizeof s_rl_retired[0])) {
+            s_rl_retired[s_rl_nretired].p = m->verts;
+            s_rl_retired[s_rl_nretired++].frame = s_frame;
+        }                          /* else leaked: 512 in three frames does not happen */
+    }
+    free(m->parts);
+    memset(m, 0, sizeof *m);
+}
+
+int gfx_rl_setup(RLFormat *f)
+{
+    if (gfx_cpu_tl())
+        return 0;
+    begin_frame();
+    if (!s_in_frame)
+        return 0;
+    batch_flush();
+    ensure_space(0, 0);           /* room in the command buffer */
+    if (!s_in_frame || !tl_modes())
+        return 0;
+    const Batch *b = &s_batch;
+    if (b->crgb && b->lit)        /* lit on the CPU, with lights that move */
+        return 0;
+    memset(f, 0, sizeof *f);
+    f->nunits = (uint32_t)b->ds.nunits;
+    for (int u = 0; u < 3; u++) {
+        if (b->mode[u] > 1)
+            return 0;
+        f->mode[u] = (uint32_t)b->mode[u];
+        if (b->mode[u]) {
+            f->gen[u] = b->gen[u];
+            f->coord[u] = (uint32_t)b->ds.unit_coord[u];
+        }
+    }
+    f->crgb = (uint32_t)b->crgb;
+    if (b->crgb) {
+        f->chan = (uint32_t)b->chan;
+        f->vrgb = (uint32_t)b->vrgb;
+        f->va = (uint32_t)b->va;
+        if (!b->vrgb)
+            f->mcol = b->mcol[0] | (uint32_t)b->mcol[1] << 8 | (uint32_t)b->mcol[2] << 16;
+        if (!b->va)
+            f->mcol |= (uint32_t)b->mcol[3] << 24;
+        if (b->tinted)
+            memcpy(&f->tint, b->tint, 4);
+    }
+    f->matidx_a = g_gx.cp_matidx_a;
+    f->matidx_b = g_gx.cp_matidx_b;
     return 1;
+}
+
+void gfx_rl_build_begin(void)
+{
+    if (!s_bhash)
+        s_bhash = malloc(BHASH * sizeof *s_bhash);
+    if (s_bhash)
+        memset(s_bhash, 0, BHASH * sizeof *s_bhash);
+    s_bnv = s_bni = s_bnp = s_bprims = 0;
+    s_bfail = !s_bhash;
+    s_bonemtx = 1;
+}
+
+void gfx_rl_build_part(uint32_t cmd_off, uint32_t cmd_len)
+{
+    if (s_bnp == s_bpcap) {
+        RLPart *n = realloc(s_bp, (s_bpcap + 64) * sizeof *s_bp);
+        if (!n) { s_bfail = 1; return; }
+        s_bp = n;
+        s_bpcap += 64;
+    }
+    RLPart *p = &s_bp[s_bnp++];
+    memset(p, 0, sizeof *p);
+    p->cmd_off = cmd_off;
+    p->cmd_len = cmd_len;
+    p->ioff = s_bni;
+}
+
+int gfx_rl_build_prim(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uint32_t nidx,
+                      int mtx_per_vertex)
+{
+    static TLVert *tmp;
+    static u16 *remap;
+    static uint32_t cap;
+    if (nverts > cap) {
+        free(tmp);
+        free(remap);
+        cap = nverts + 256;
+        tmp = malloc(cap * sizeof *tmp);
+        remap = malloc(cap * sizeof *remap);
+        if (!tmp || !remap) { cap = 0; s_bfail = 1; }
+    }
+    if (s_bfail || !s_bnp)
+        return 0;
+    if (s_bnv + nverts > s_bvcap) {
+        uint32_t c = s_bnv + nverts + 4096;
+        TLVert *n = realloc(s_bv, c * sizeof *s_bv);
+        if (!n) { s_bfail = 1; return 0; }
+        s_bv = n;
+        s_bvcap = c;
+    }
+    if (s_bni + nidx > s_bicap) {
+        uint32_t c = s_bni + nidx + 8192;
+        u16 *n = realloc(s_bi, c * sizeof *s_bi);
+        if (!n) { s_bfail = 1; return 0; }
+        s_bi = n;
+        s_bicap = c;
+    }
+    s_mtx_per_vertex = mtx_per_vertex;
+    if (mtx_per_vertex)
+        s_bonemtx = 0;
+    tl_write_verts(tmp, v, nverts);
+    for (uint32_t i = 0; i < nverts; i++) {
+        const uint32_t *w = (const uint32_t *)&tmp[i];
+        uint32_t h = 2166136261u;
+        for (uint32_t k = 0; k < sizeof(TLVert) / 4; k++)
+            h = (h ^ w[k]) * 16777619u;
+        h ^= h >> 15;
+        for (;; h++) {
+            uint16_t *slot = &s_bhash[h & (BHASH - 1)];
+            if (!*slot) {
+                if (s_bnv >= 0xFFFE) { s_bfail = 1; return 0; }
+                s_bv[s_bnv] = tmp[i];
+                remap[i] = (u16)s_bnv++;
+                *slot = (uint16_t)s_bnv;
+                break;
+            }
+            if (!memcmp(&s_bv[*slot - 1], w, sizeof(TLVert))) {
+                remap[i] = (u16)(*slot - 1);
+                break;
+            }
+        }
+    }
+    RLPart *p = &s_bp[s_bnp - 1];
+    for (uint32_t i = 0; i + 2 < nidx; i += 3) {
+        u16 a = remap[idx[i]], b = remap[idx[i + 1]], c = remap[idx[i + 2]];
+        if (a == b || b == c || a == c)
+            continue;             /* a strip's stitching: no area, no pixels */
+        s_bi[s_bni++] = a;
+        s_bi[s_bni++] = b;
+        s_bi[s_bni++] = c;
+        p->nidx += 3;
+    }
+    uint64_t rows[2];
+    rows_of(v, nverts, rows);
+    p->rows[0] |= rows[0];
+    p->rows[1] |= rows[1];
+    s_bprims++;
+    return 1;
+}
+
+#define RL_BUDGET  (6u << 20)
+#define RL_RESERVE (1536u << 10)   /* linear memory left alone, for textures */
+
+/* 0: failed; -1: no memory, worth trying again once something is freed */
+int gfx_rl_build_end(RLMesh *m, const RLFormat *f)
+{
+    if (s_bfail || !s_bprims)
+        return 0;
+    uint32_t vb = s_bnv * sizeof(TLVert), bytes = vb + s_bni * sizeof(u16);
+    if (!bytes)
+        bytes = 4;
+    if (g_rl_bytes + bytes > RL_BUDGET || linearSpaceFree() < bytes + RL_RESERVE)
+        return -1;
+    memset(m, 0, sizeof *m);
+    m->verts = linearAlloc(bytes);
+    m->parts = malloc(s_bnp * sizeof *m->parts);
+    if (!m->verts || !m->parts) {
+        if (m->verts) linearFree(m->verts);
+        free(m->parts);
+        memset(m, 0, sizeof *m);
+        return -1;
+    }
+    memcpy(m->verts, s_bv, vb);
+    m->idx = (uint16_t *)((uint8_t *)m->verts + vb);
+    memcpy(m->idx, s_bi, s_bni * sizeof(u16));
+    memcpy(m->parts, s_bp, s_bnp * sizeof *m->parts);
+    GSPGPU_FlushDataCache(m->verts, bytes);
+    m->nverts = s_bnv;
+    m->bytes = bytes;
+    m->nparts = s_bnp;
+    m->nprims = s_bprims;
+    m->fmt = *f;
+    m->one_matrix = s_bonemtx && s_bnp == 1 && !s_bp[0].cmd_len;
+    for (int k = 0; k < 3; k++) {
+        float lo = s_bnv ? s_bv[0].pos[k] : 0, hi = lo;
+        for (uint32_t i = 1; i < s_bnv; i++) {
+            float x = s_bv[i].pos[k];
+            if (x < lo) lo = x;
+            if (x > hi) hi = x;
+        }
+        m->mid[k] = (lo + hi) * 0.5f;
+        m->half[k] = (hi - lo) * 0.5f;
+    }
+    g_rl_bytes += bytes;
+    return 1;
+}
+
+/* Is the mesh's bounding box wholly outside the view? Only for a perspective
+ * view and a mesh under one matrix. Nothing it holds could reach the screen,
+ * so skipping it changes no pixel. */
+int gfx_rl_outside(const RLMesh *m)
+{
+    if (!m->one_matrix || g_gx.xf_regs[XF_PROJECTION + 6] != 0)
+        return 0;
+    const float *M = &g_gx.xf_memf[BITS(g_gx.cp_matidx_a, 0, 6) * 4];
+    float P[4];
+    for (int i = 0; i < 4; i++)
+        P[i] = gx_xf_float(g_gx.xf_regs[XF_PROJECTION + i]);
+    /* inside is >= 0; clip x = P0 x + P1 z, y = P2 y + P3 z, w = -z */
+    const float pl[5][3] = {{-P[0], 0, -1 - P[1]}, {P[0], 0, -1 + P[1]},
+                            {0, -P[2], -1 - P[3]}, {0, P[2], -1 + P[3]}, {0, 0, -1}};
+    for (int i = 0; i < 5; i++) {
+        const float *n = pl[i];
+        float d = n[0] * M[3] + n[1] * M[7] + n[2] * M[11];
+        for (int k = 0; k < 3; k++) {
+            float a = n[0] * M[k] + n[1] * M[4 + k] + n[2] * M[8 + k];
+            d += a * m->mid[k] + fabsf(a) * m->half[k];
+        }
+        if (d < 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* after gfx_rl_setup, and again if the list loads a matrix a uniform copies */
+void gfx_rl_uniforms(void)
+{
+    tl_uniforms();
+}
+
+void gfx_rl_draw_part(const RLMesh *m, const RLPart *p)
+{
+    if (!p->nidx)
+        return;
+    ensure_space(0, 0);
+    if (!s_in_frame)
+        return;
+    rows_upload(p->rows);
+    use_program(1);
+    if (p == m->parts) {
+        apply_program(cached_program(&s_batch.ds));
+        apply_fragment_ops();
+        set_scissor();
+    }
+    C3D_BufInfo *bi = C3D_GetBufInfo();
+    BufInfo_Init(bi);
+    BufInfo_Add(bi, m->verts, sizeof(TLVert), 6, 0x543210);
+    C3D_DrawElements(GPU_TRIANGLES, (int)p->nidx, C3D_UNSIGNED_SHORT, m->idx + p->ioff);
+    s_tl_count[6]++;
+}
+
+void gfx_rl_done(const RLMesh *m)
+{
+    s_prims_cur += m->nprims;
 }
 
 
@@ -1999,9 +2837,13 @@ static void simple_env(int textured)
         C3D_TexEnvInit(C3D_GetTexEnv(i));
     C3D_TexEnvBufUpdate(C3D_Both, 0);
     C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    frag_forget();
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    frag_forget();
     C3D_CullFace(GPU_CULL_NONE);
+    frag_forget();
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    frag_forget();
 }
 
 /* EFB rect -> RT texture coordinates */
@@ -2041,17 +2883,31 @@ static void copy_to_texture(int x0, int y0, int w, int h, int half, uint32_t cop
         return;
     }
     if (!g) {
+        /* Whole-screen copies are kept at half size: at full size each is a
+         * 2 MB texture, two of them do not fit in VRAM, and only a texture in
+         * VRAM can be drawn into. The one that went to linear memory instead
+         * was never drawn and showed whatever had been there before. They are
+         * masks and blurs, on a screen 400 pixels wide. */
+        int sk = tw > 256 || th > 256 ? 2 : 1;
         g = gtex_alloc();
-        if (!C3D_TexInitVRAM(&g->tex, (u16)pow2(tw), (u16)pow2(th), GPU_RGBA8) &&
-            !C3D_TexInit(&g->tex, (u16)pow2(tw), (u16)pow2(th), GPU_RGBA8))
-            return;
+        while (!C3D_TexInitVRAM(&g->tex, (u16)(pow2(tw) / sk), (u16)(pow2(th) / sk), GPU_RGBA8)) {
+            if (evict_copy())
+                continue;
+            sk *= 2;
+            if (pow2(tw) / sk < 8 || pow2(th) / sk < 8 || sk > 8) {
+                static int warned;
+                if (!warned++)
+                    rt_log("gfx: no VRAM for a %dx%d EFB copy", tw, th);
+                return;
+            }
+        }
         g->rt = C3D_RenderTargetCreateFromTex(&g->tex, GPU_TEXFACE_2D, 0, -1);
         g->used = 1;
         g->efb_copy = 1;
         g->key = dest;
         g->w = (uint16_t)tw;
         g->h = (uint16_t)th;
-        g->fx = g->fy = 1;
+        g->fx = g->fy = (uint8_t)sk;
         ghash_insert(g);
         s_gtex_bytes += g->tex.width * g->tex.height * 4;
     }
@@ -2063,15 +2919,25 @@ static void copy_to_texture(int x0, int y0, int w, int h, int half, uint32_t cop
     float sx0, st0, sx1, st1;
     efb_tc(x0, y0, &sx0, &st0);
     efb_tc(x0 + w, y0 + h, &sx1, &st1);
-    float x1n = 2.0f * tw / g->tex.width - 1.0f, y1n = 2.0f * th / g->tex.height - 1.0f;
+    float x1n = 2.0f * tw / g->fx / g->tex.width - 1.0f, y1n = 2.0f * th / g->fy / g->tex.height - 1.0f;
     static const float white[4] = {1, 1, 1, 1};
     quad(q, -1, -1, x1n, y1n, -0.5f, sx0, st0, sx1, st1, white);
     C3D_FrameDrawOn(g->rt);
+    frag_forget();
     simple_env(1);
+    if (copy_fmt >= 7 && copy_fmt <= 10) {
+        /* one channel of the EFB, which reads back in all four */
+        static const GPU_TEVOP_RGB rgb[4] = {GPU_TEVOP_RGB_SRC_ALPHA, GPU_TEVOP_RGB_SRC_R, GPU_TEVOP_RGB_SRC_G, GPU_TEVOP_RGB_SRC_B};
+        static const GPU_TEVOP_A alpha[4] = {GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_G, GPU_TEVOP_A_SRC_B};
+        C3D_TexEnvOpRgb(C3D_GetTexEnv(0), rgb[copy_fmt - 7], 0, 0);
+        C3D_TexEnvOpAlpha(C3D_GetTexEnv(0), alpha[copy_fmt - 7], 0, 0);
+    }
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    frag_forget();
     C3D_TexBind(0, &s_efb_tex);
     draw_verts(q, 6);
     C3D_FrameDrawOn(s_efb_rt);
+    frag_forget();
     patch_textures(g, dest, copy_fmt);
 }
 
@@ -2123,15 +2989,18 @@ static void patch_textures(GpuTex *src, uint32_t dest, uint32_t copy_fmt)
         float x0 = 2.0f * x * sx - 1.0f, x1 = 2.0f * (x + src->w) * sx - 1.0f;
         float ytop = 1.0f - 2.0f * y * sy, ybot = 1.0f - 2.0f * (y + src->h) * sy;
         static const float white[4] = {1, 1, 1, 1};
-        quad(q, x0, ybot, x1, ytop, -0.5f, 0, (float)src->h / src->tex.height, (float)src->w / src->tex.width, 0, white);
+        quad(q, x0, ybot, x1, ytop, -0.5f, 0, (float)src->h / src->fy / src->tex.height, (float)src->w / src->fx / src->tex.width, 0, white);
         C3D_FrameDrawOn(g->rt);
+        frag_forget();
         simple_env(1);
         C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+        frag_forget();
         C3D_TexSetFilter(&src->tex, g->w < g->gw ? GPU_LINEAR : GPU_NEAREST, GPU_NEAREST);
         C3D_TexBind(0, &src->tex);
         draw_verts(q, 6);
     }
     C3D_FrameDrawOn(s_efb_rt);
+    frag_forget();
 }
 
 static void clear_rect(int x0, int y0, int w, int h)
@@ -2152,6 +3021,7 @@ static void clear_rect(int x0, int y0, int w, int h)
     if (BITS(cm, 4, 1)) mask |= GPU_WRITE_ALPHA;
     if (BITS(g_gx.bp[BP_ZMODE], 4, 1)) mask |= GPU_WRITE_DEPTH;
     C3D_DepthTest(true, GPU_ALWAYS, (GPU_WRITEMASK)mask);
+    frag_forget();
     draw_verts(q, 6);
 }
 
@@ -2211,8 +3081,21 @@ static uint32_t s_drawn, s_skipped;   /* frames drawn vs simulated only */
 int g_gfx_keep = 16;                  /* primitives kept per 16; 16 = all */
 static int s_thin_auto = 1;
 static uint32_t s_thin_min = 2000;
+/* "map_2d": draw no perspective geometry in a scene at or above s_flat_min
+ * primitives, leaving only the orthographic quads -- the HUD, the score and
+ * the world name. See the init below for why it is scoped by weight. */
+static int s_flat;
+static uint32_t s_flat_min = 3000;
+/* How far the controller may thin. It stopped at 4/16 because below that the
+ * map lost its castle, but 4/16 was also chosen against a 12 fps target that
+ * it never had to work for. With a 20 fps target it needs the room: 2/16 is
+ * sparse, 0/16 is map_2d and leaves nothing, so 2 is the floor and
+ * thin_floor moves it. */
+static int s_thin_floor = 2;
 uint32_t g_gfx_prims_seen;            /* primitives offered this frame, dropped or not */
-static uint32_t s_prims_seen_last;
+uint32_t g_gfx_prims_slow;            /* those not drawn from a retained list */
+static uint32_t s_prims_seen_last, s_prims_slow_last;
+uint32_t g_gfx_prims_offered;         /* s_prims_seen_last, for hle_input.c */
 
 /* Only rates of 60/n exist on a retrace-locked game, so these are the real
  * rungs: 30 is 2 retraces, 20 is 3, 12 is 5.
@@ -2221,13 +3104,56 @@ static uint32_t s_prims_seen_last;
  * available this early, and by that measure the title screen and a level
  * look the same -- both a couple of thousand primitives. They therefore
  * share the 30 target; the title settles around 20 of its own accord. */
+/* The world map's target. It was 83415 us -- 12 fps -- which was the rate the
+ * map could hold with all its geometry, and which therefore told the thinning
+ * controller it had already won: it never cut anything, because nothing was
+ * ever late. With the write-gather pipe batched the guest can carry about 20
+ * fps on this scene, so the target is what decides how much geometry has to
+ * go, and asking for 12 asks for none. 50 ms is the 20 fps rung; map_target_us
+ * moves it. */
+static uint32_t s_map_target_us = 50000;
+
 static uint32_t target_us(uint32_t prims)
 {
     if (prims < 1000)  return 33366;  /* loading screens and menus: 30 */
     if (prims < 9000)  return 33366;  /* a level, and the title screen: 30 */
-    return 83415;                     /* the world map: 12, drawn in full */
+    return s_map_target_us;           /* the world map */
 }
 static uint64_t s_step_due;
+
+/* "show_copies": the textures copied out of the EFB, over the picture. The
+ * characters are lit through two of these each, so what is in them decides
+ * whether Mario has any colour. */
+static void show_copies(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = rt_debug_flag("show_copies");
+    if (!on)
+        return;
+    int n = 0;
+    for (int i = 0; i < GPU_TEX_SLOTS && n < 40; i++) {
+        GpuTex *g = &s_gtex[i];
+        if (!g->used || !g->efb_copy || g->last_use + 4 < s_frame)
+            continue;
+        CVert *q = alloc_verts(6);
+        if (!q)
+            return;
+        static const float white[4] = {1, 1, 1, 1};
+        float x0 = -0.98f + (n % 10) * 0.19f, y0 = 0.75f - (n / 10) * 0.3f, x1 = x0 + 0.17f, y1 = y0 - 0.27f;
+        float s1 = (float)g->w / g->fx / g->tex.width, t1 = (float)g->h / g->fy / g->tex.height;
+        quad(q, y1, -x0, y0, -x1, -0.5f, 0, 0, s1, t1, white);
+        /* the screen is on its side: s runs along NDC y */
+        float ss[6] = {0, 0, s1, 0, s1, s1}, ts[6] = {0, t1, t1, 0, t1, 0};
+        for (int k = 0; k < 6; k++) {
+            q[k].tc[0][0] = ss[k];
+            q[k].tc[0][1] = ts[k];
+        }
+        C3D_TexBind(0, &g->tex);
+        draw_verts(q, 6);
+        n++;
+    }
+}
 
 void gfx_present(void)
 {
@@ -2247,12 +3173,19 @@ void gfx_present(void)
          * one while a frame is being skipped. Set frameskip to 1 to switch
          * the pacing off, or N > 1 to force a draw every Nth frame. */
         s_skip_n = rt_debug_num("frameskip", 0);
-        /* Off by default: dropping primitives to hit a frame-rate target
-         * fragments whatever it touches, and on the world map that cost the
-         * castle and left holes in the terrain. Correct pictures win. Put a
-         * file "auto_quality" in sdmc:/3ds/nsmbw/ to trade detail for the
-         * 60/30/20 targets instead. */
-        s_thin_auto = rt_debug_flag("auto_quality");
+        /* On by default now, which reverses the earlier call. It was off
+         * because thinning fragments what it touches -- on the world map it
+         * cost the castle and left holes in the terrain -- and a correct
+         * picture was judged worth more than the rate.
+         *
+         * What changed is the price. With the write-gather pipe batched the
+         * map holds 11.5 frames a second with every one of them drawn, where
+         * at full detail it manages 8.4 logical frames of which a third reach
+         * the screen: 2.9 fps. Four times the motion is no longer a trade
+         * against detail, it is a different order of thing, and a map that
+         * updates three times a second is not a correct picture of a game.
+         * "full_detail" puts it back. */
+        s_thin_auto = !rt_debug_flag("full_detail");
         /* Below this many primitives a scene is held to be limited by the
          * game's own logic rather than by drawing, and is left alone. It also
          * keeps gameplay out of it: a level is mostly ground the player
@@ -2260,11 +3193,59 @@ void gfx_present(void)
          * rate. Lower it (sdmc:/3ds/nsmbw/thin_min_prims) to let levels thin
          * towards 30 as well. */
         s_thin_min = (uint32_t)rt_debug_num("thin_min_prims", 2000);
+        s_map_target_us = (uint32_t)rt_debug_num("map_target_us", 50000);
+        s_thin_floor = rt_debug_num("thin_floor", 2);
+        if (s_thin_floor < 1) s_thin_floor = 1;   /* 0 would divide by zero below */
+        if (s_thin_floor > 15) s_thin_floor = 15;
+        /* "gx_keep" pins the sixteenths of 3D geometry drawn and switches the
+         * controller off (the whole of it sits under s_thin_auto, including
+         * the reset to 16 on a scene change, so nothing puts the value back).
+         * 16 is everything; 0 draws no perspective geometry at all, leaving
+         * only the orthographic quads -- the HUD, the score and the world
+         * name -- over an empty background. 0 is also the bound on what any
+         * "draw the map flat" scheme can buy, because exp_drop returns before
+         * a vertex is loaded or a draw submitted, so nothing downstream of it
+         * can be cheaper. */
+        int keep = rt_debug_num("gx_keep", -1);
+        if (keep >= 0) {
+            g_gfx_keep = keep > 16 ? 16 : keep;
+            s_thin_auto = 0;
+            rt_log("gfx: 3D geometry pinned at %d/16 (gx_keep)", g_gfx_keep);
+        }
+        /* rt_debug_num folds a value of 0 into its default -- every other
+         * caller reads 0 as "off" -- so keep = 0, the one setting worth
+         * naming, cannot be written as a number and gets a flag of its own.
+         *
+         * Scoped by primitive count rather than applied outright: pinned at
+         * 0 everywhere this deletes the perspective geometry of every scene,
+         * which on the world map is the map and in a level is the level. The
+         * threshold picks out scenes as heavy as the map (3,734 primitives a
+         * frame) and leaves menus and loading screens, which already hold
+         * their target, untouched. Autoplay has never reached a level, so
+         * what a level draws is unmeasured and the number below is set from
+         * the map alone; raise map_2d_min if a level turns out to cross it. */
+        s_flat = rt_debug_flag("map_2d");
+        s_flat_min = (uint32_t)rt_debug_num("map_2d_min", 3000);
+        /* Thinning and skipping were each solving the same problem and
+         * halving what the other won. Skipping protects the simulation's pace
+         * by dropping pictures; thinning protects it by drawing less of each
+         * one. Run together on the thinned map, the controller cut geometry
+         * to 2/16 and the skipper then showed one frame in three of the
+         * result: 15 logical frames a second delivered as 5. With skipping
+         * off the same scene draws every frame at 11.5. So whichever is
+         * adapting, only one of them does.
+         *
+         * After s_thin_auto is read, not before: an earlier version tested it
+         * on the line above and got the initialiser rather than the setting,
+         * so full_detail would have switched thinning off and left skipping
+         * off with it. */
+        if (s_thin_auto && s_skip_n == 0)
+            s_skip_n = 1;                      /* 1: draw every frame */
         if (s_skip_n < 0)
             s_skip_n = 0;
     }
     int skipped = g_gfx_skip_frame;
-    if (skipped) s_skipped++; else s_drawn++;
+    if (skipped) s_skipped++; else { s_drawn++; g_frames_drawn++; }
     if (!skipped)
         s_rtt_missed = 0;
     if (skipped) {
@@ -2297,19 +3278,33 @@ void gfx_present(void)
             q[i].tc[1][0] = q[i].tc[1][1] = q[i].tc[2][0] = q[i].tc[2][1] = 0;
         }
         C3D_FrameDrawOn(s_screen);
+        frag_forget();
         simple_env(1);
         C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+        frag_forget();
         C3D_TexBind(0, &s_efb_tex);
         draw_verts(q, 6);
+        show_copies();
     }
     g_gfx_stage = 9;              /* present */
-    C3D_FrameEnd(0);
-    s_in_frame = 0;
+    if (s_in_frame) {
+        flush_vertex_data();
+        C3D_FrameEnd(0);
+        s_in_frame = 0;
+    }
 frame_done:
     /* Decide before the next frame's drawing begins: exp_drop() in
      * gx_vertex.c reads the flag for every primitive. */
-    s_prims_seen_last = g_gfx_prims_seen;
+    s_prims_seen_last = g_gfx_prims_offered = g_gfx_prims_seen;
     g_gfx_prims_seen = 0;
+    s_prims_slow_last = g_gfx_prims_slow;
+    g_gfx_prims_slow = 0;
+    /* Decided on the count just finished, so a scene change costs one frame
+     * at the wrong setting and no more. */
+    if (s_flat) {
+        g_gfx_keep = s_prims_seen_last >= s_flat_min ? 0 : 16;
+        s_thin_auto = 0;
+    }
     if (!skipped) {
         /* Measure only drawn frames: a skipped one says nothing about how
          * long the picture takes to produce. */
@@ -2329,7 +3324,15 @@ frame_done:
                 g_gfx_keep = 16;
                 grace = 0;
             }
-            if (took > want && g_gfx_keep > 4 && s_prims_seen_last >= s_thin_min) {
+            /* Only primitives that take the ordinary path can be thinned, or
+             * are worth it. Where retained lists carry the scene there is
+             * nothing left to cut, however late the frame is. */
+            if (s_prims_slow_last < s_thin_min && g_gfx_keep < 16) {
+                g_gfx_keep = 16;
+                grace = 0;
+                rt_log("[q] retained lists carry the scene: keeping 16/16");
+            }
+            if (took > want && g_gfx_keep > s_thin_floor && s_prims_slow_last >= s_thin_min) {
                 if (++grace >= 8) { g_gfx_keep--; grace = 0;
                     rt_log("[q] %lu primitives at %lu ms, target %lu ms: keeping %d/16",
                            (unsigned long)s_prims_seen_last, (unsigned long)(took / 1000),
@@ -2361,6 +3364,18 @@ frame_done:
             uint64_t dur = now - prev_any;
             if (skipped) { s_dur_skip += dur; s_n_skip++; }
             else         { s_dur_drawn += dur; s_n_drawn++; }
+            /* Halve both once either side has 64 samples, so the comparison
+             * below is a moving average rather than the scene's whole
+             * history. Without this the evidence never aged: the thinning
+             * controller spends the first seconds of the world map cutting
+             * geometry, and the expensive frames from before it had finished
+             * outvoted every cheap one after, so the map went on dropping two
+             * frames in three long after drawing had stopped being what held
+             * it back -- 15 fps of logical frames shown as 5. */
+            if (s_n_drawn >= 64 || s_n_skip >= 64) {
+                s_dur_drawn /= 2; s_n_drawn /= 2;
+                s_dur_skip  /= 2; s_n_skip  /= 2;
+            }
         }
         prev_any = now;
         if (!s_step_due || now > s_step_due + 40 * (uint64_t)step)
@@ -2410,12 +3425,18 @@ frame_done:
                    (s_tl_gentype & 0xC) ? " colour" : "");
         rt_log("[tl] %lu vertices per frame, %lu with an indirect lookup", (unsigned long)(s_tl_verts[0] / nf),
                (unsigned long)(s_tl_verts[1] / nf));
+        if (s_tl_verify > 0) {
+            rt_log("[tl] verify: %lu of %lu vertices differ between the fast and general writers",
+                   (unsigned long)s_tl_mismatch, (unsigned long)s_tl_checked);
+            s_tl_mismatch = s_tl_checked = 0;
+        }
         if (s_drawn + s_skipped) {
             rt_log("[skip] %lu of %lu frames drawn (%lu%%); geometry %d/16",
                    (unsigned long)s_drawn, (unsigned long)(s_drawn + s_skipped),
                    (unsigned long)(s_drawn * 100 / (s_drawn + s_skipped)), g_gfx_keep);
             s_drawn = s_skipped = 0;
         }
+        gx_rlist_report(nf);
         rt_log("[dl] per frame: %lu display list calls, %lu KiB of commands",
                (unsigned long)(g_dl_stats[0] / nf), (unsigned long)(g_dl_stats[1] / nf / 1024));
         if (g_dl_stats[2])
@@ -2461,6 +3482,24 @@ frame_done:
                (unsigned long)(s_sig_path[0] / nf), (unsigned long)(s_sig_path[1] / nf),
                (unsigned long)(gfx_cpu_tl() ? s_nsig_regs : s_nsig),
                (unsigned long)(s_sig_path[2] / nf));
+        if (s_subprof > 0) {
+            static const char *nm[7] = {"draw call", "textures", "uniforms", "vertex write",
+                                        "program+frag+scissor", "new batch total", "append"};
+            char line[512];
+            int o = snprintf(line, sizeof line, "[sub] per frame:");
+            for (int k = 0; k < 7; k++)
+                o += snprintf(line + o, sizeof line - o, " %s %.1f ms/%lu", nm[k],
+                              s_sub_us[k] / 1000.0 / nf, (unsigned long)(s_sub_n[k] / nf));
+            rt_log("%s", line);
+            extern uint32_t g_tex_stats[4];
+            rt_log("[sub] textures per frame: %lu lookups, %lu content hashes over %lu KiB, "
+                   "%lu mid-frame invalidations",
+                   (unsigned long)(g_tex_stats[0] / nf), (unsigned long)(g_tex_stats[1] / nf),
+                   (unsigned long)(g_tex_stats[2] / nf >> 10), (unsigned long)(g_tex_stats[3] / nf));
+            memset(g_tex_stats, 0, sizeof g_tex_stats);
+            memset(s_sub_us, 0, sizeof s_sub_us);
+            memset(s_sub_n, 0, sizeof s_sub_n);
+        }
         memset(s_sig_path, 0, sizeof s_sig_path);
         memset(g_gx_tl_stats, 0, sizeof g_gx_tl_stats);
         memset(s_tl_verts, 0, sizeof s_tl_verts);
@@ -2474,6 +3513,7 @@ frame_done:
         s_tl_gentype = 0;
     }
     free_retired(0);
+    rl_free_retired();
     gx_texture_frame();
 }
 #endif

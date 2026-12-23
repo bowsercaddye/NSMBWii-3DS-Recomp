@@ -45,6 +45,11 @@ tools/bin/
 __pycache__/
 *.pyc
 
+# logs and crash dumps copied here from the console
+/log*.txt
+/hang*.txt
+/crash*.txt
+
 # editors and OS
 .vscode/
 .idea/

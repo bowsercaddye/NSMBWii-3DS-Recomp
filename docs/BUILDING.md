@@ -7,6 +7,27 @@ Every command runs from the project folder.
 > Everything this guide produces (extracted files, generated code, builds, CIAs) comes
 > from your ISO and **must not be shared**.
 
+## The short way
+
+Install the tools (step 1), put the disc image in the project folder as
+`nsmbwii.iso`, and double-click **`build.bat`**. It does everything below, and the
+next time only what changed. No devkitPro shell needed. From a terminal in the
+project folder (in PowerShell write `.\build`):
+
+| Command | You get |
+|---|---|
+| `build` | `nsmbw3ds.cia` and `nsmbw3ds_full.cia` |
+| `build quick` | `nsmbw3ds.cia` only |
+| `build install` | `nsmbw3ds.cia`, installed in Azahar |
+| `build trace` | `nsmbw3ds_trace.cia`, for readable crash reports |
+| `build pc` | `build\pc\nsmbw_pc.exe` |
+
+To send your changes to GitHub, double-click **`push.bat`**: it lists them, asks what
+you changed, then commits and pushes the current branch. `push fixed the map` does it
+without asking. Game files, builds and logs are left out.
+
+The rest of this guide is the same thing by hand.
+
 **Contents**
 1. [Install the tools](#1-install-the-tools)
 2. [Prepare the game](#2-prepare-the-game) (both platforms)

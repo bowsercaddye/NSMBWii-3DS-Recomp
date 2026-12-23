@@ -25,8 +25,8 @@ SOURCES     := runtime/src build/gen
 DATA        :=
 INCLUDES    := runtime/include build/gen
 
-APP_TITLE       := NSMBW 3DS
-APP_DESCRIPTION := New Super Mario Bros. Wii static recompilation
+APP_TITLE       := New Super Mario Bros. Wii
+APP_DESCRIPTION := Nintendo 3DS port
 APP_AUTHOR      := nsmbw3ds
 
 #---------------------------------------------------------------------------------
@@ -44,6 +44,12 @@ endif
 # hard to act on. Turn it off to measure, or once the build is stable.
 ifeq ($(TRACE),0)
 CFLAGS  += -DRT_NO_TRACE
+endif
+# GXPROF=1: entry/exit hooks on the renderer's sources, sampled by gx_profile
+# to say which C function core 2 is in. Slows it by about a third.
+ifeq ($(GXPROF),1)
+CFLAGS  += -DRT_GXPROF
+gfx_c3d.o gx_vertex.o gx.o gx_texture.o: CFLAGS += -finstrument-functions
 endif
 # Per-primitive profiling timestamps. plat_time_us() is an SVC, so dropping
 # them (-DRT_PROF_EVERY=0, via NOPROF=1) looks like free speed -- and measured
@@ -81,7 +87,7 @@ export HFILES   := $(PICAFILES:.v.pica=_shbin.h)
 export INCLUDE  := $(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
                    $(foreach dir,$(LIBDIRS),-I$(dir)/include) -I$(CURDIR)/$(BUILD)
 export LIBPATHS := $(foreach dir,$(LIBDIRS),-L$(dir)/lib)
-export APP_ICON := $(CTRULIB)/default_icon.png
+export APP_ICON := $(CURDIR)/assets/icon.png
 export _3DSXFLAGS += --smdh=$(CURDIR)/$(TARGET).smdh
 
 .PHONY: all clean recomp cxi cia cia-full

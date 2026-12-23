@@ -36,19 +36,6 @@ def crbit(n):
     return f"c->cr[{n >> 2}].{CRB[n & 3]}"
 
 
-# Statements whose emitted code hands the whole context to something that may
-# read or write the condition register.  A function holding CR fields in locals
-# flushes them before such a statement and re-reads them after it.
-CR_BOUNDARY = (
-    "ppc_call_indirect(", "rt_poll(", "ppc_trap(", "ppc_syscall(", "ppc_rfi(",
-    "ppc_unimplemented(", "ppc_fell_off(", "ppc_mtspr(", "ppc_mfspr(",
-    "ppc_mftb(", "ppc_lswi(", "ppc_stswi(", "ppc_psq_l(", "ppc_psq_st(",
-    "ppc_mtfsf(", "ppc_mtmsr(", "ppc_mcrfs(", "ppc_get_cr(", "ppc_set_cr(",
-    "rt_save_context(", "setjmp(",
-)
-CALL_RE = re.compile(r"\bf_[0-9A-F]{8}\(c\)")
-
-
 def h32(v):
     return f"0x{v & 0xFFFFFFFF:08X}u"
 
@@ -63,8 +50,12 @@ class Unhandled(Exception):
 SDK_RANGE = (0x8019F000, 0x80230000)
 
 
+FIFO_STORE = {"st8": "wg_st8", "st16": "wg_st16", "st32": "wg_st32", "stf32": "wg_stf32"}
+
+
 class FunctionLifter:
-    def __init__(self, prog, fn, func_starts, overrides, returns_twice=()):
+    def __init__(self, prog, fn, func_starts, overrides, returns_twice=(), hooks=None):
+        self.hook = (hooks or {}).get(fn.start)
         self.prog = prog
         self.fn = fn
         self.starts = func_starts
@@ -72,7 +63,7 @@ class FunctionLifter:
         self.returns_twice = returns_twice
         self.out = []
         self.has_setjmp = False
-        self.cr_used = set()
+        self.skip = None
         self.hw_func = (SDK_RANGE[0] <= fn.start < SDK_RANGE[1] or
                         any(i.opcd == 15 and ((i.simm << 16) & 0xFE000000) == 0xCC000000
                             for i in fn.insns))
@@ -82,76 +73,13 @@ class FunctionLifter:
         self.out.append("\t" + s)
 
     def crf(self, n):
-        """Lvalue for CR field n. The function holds it in a local; cr_fix()
-        either wires that up or substitutes the context back."""
-        self.cr_used.add(n)
-        return f"cr_{n}"
+        return f"c->cr[{n}]"
 
     def crbit(self, n):
         return f"{self.crf(n >> 2)}.{CRB[n & 3]}"
 
     def cr_set(self, f, expr):
         self.emit(f"{self.crf(f)} = {expr};")
-
-    def cr_fix(self):
-        """Wire the CR locals up: flush them where the context becomes
-        observable and re-read them after. Returns the declarations."""
-        fields = sorted(self.cr_used)
-        if not fields:
-            return []
-        # Each boundary costs a flush and a re-read of every held field, so a
-        # function that calls out more often than it touches the condition
-        # register comes out worse: measured on tools/cg kernels, a
-        # compare-heavy leaf drops 26% of its instructions while a function
-        # that interleaves compares with calls grows 15%. Keep the locals only
-        # where they pay.
-        bound = [bool(CALL_RE.search(l) or any(t in l for t in CR_BOUNDARY))
-                 for l in self.out]
-        bounds = sum(bound)
-        # A write whose field is overwritten again before the next boundary or
-        # return never has to be materialized at all: that is what the local
-        # buys. A boundary costs one materialization back, because the field
-        # has to be packed into a word to be stored. This walks the statements
-        # in order rather than following the branches, so it can overcount the
-        # savings; it decides a heuristic, never correctness.
-        savable = 0
-        for n in fields:
-            live = False
-            for k, line in enumerate(self.out):
-                if bound[k] or line.strip().endswith("return;"):
-                    live = False
-                if f"cr_{n} = " in line:
-                    savable += live
-                    live = True
-        if self.has_setjmp or savable < bounds:
-            # Also: a local changed between setjmp and longjmp has an
-            # indeterminate value, so those functions always keep it in memory.
-            for k in range(len(self.out)):
-                for n in fields:
-                    self.out[k] = self.out[k].replace(f"cr_{n}", f"c->cr[{n}]")
-            return []
-        flush = " ".join(f"c->cr[{n}] = cr_{n};" for n in fields)
-        back = " ".join(f"cr_{n} = c->cr[{n}];" for n in fields)
-        out = []
-        for line in self.out:
-            body = line.strip()
-            if CALL_RE.search(body) or any(t in body for t in CR_BOUNDARY):
-                # a conditional boundary -- "if (cond) { f_X(c); return; }" --
-                # takes the flush inside the braces, so the path that does not
-                # branch pays nothing and keeps using the local
-                if body.startswith("if (") and body.endswith("}"):
-                    k = body.index("{") + 1
-                    out.append("\t" + body[:k] + " " + flush + " " +
-                               body[k:-1].strip() + " " + back + " }")
-                else:
-                    out += ["\t" + flush, line, "\t" + back]
-            elif body.endswith("return;"):
-                out += ["\t" + flush, line]
-            else:
-                out.append(line)
-        self.out = out
-        decl = ", ".join(f"cr_{n} = c->cr[{n}]" for n in fields)
-        return [f"\tcrf_t {decl};"]
 
     def rc0(self, i, reg_expr):
         if i.rc:
@@ -176,6 +104,21 @@ class FunctionLifter:
         v = resolve_const(stream, idx, i.rA, stop_at_return=True)
         return v is not None and 0xCC000000 <= v < 0xCE000000
 
+    def callee(self, target):
+        """The name to use for a direct call to the function at `target`.
+
+        An HLE override is called straight rather than through the generated
+        wrapper. The wrapper body is nothing but that one call, and without
+        link-time optimisation the compiler cannot see through it across a
+        translation unit, so every HLE'd call was paying a second call for
+        nothing. It matters most for the register save/restore helpers, which
+        between them have 5504 call sites.
+
+        The wrapper stays defined: an indirect call through a jump table still
+        has to find the function by address.
+        """
+        return self.overrides.get(target) or f"f_{target:08X}"
+
     def call(self, target, ret_addr):
         self.emit(f"c->lr = {h32(ret_addr)};")
         if target in self.returns_twice:
@@ -184,7 +127,7 @@ class FunctionLifter:
             self.has_setjmp = True
             self.emit("if (setjmp(*rt_save_context(c))) {}")
         elif target in self.starts:
-            self.emit(f"f_{target:08X}(c);")
+            self.emit(f"{self.callee(target)}(c);")
         else:
             self.emit(f"ppc_call_indirect(c, {h32(target)});")
 
@@ -211,7 +154,7 @@ class FunctionLifter:
         if self.fn.contains(target) and target in self.fn.labels:
             jump = f"goto L_{target:08X};"
         elif target in self.starts:
-            jump = f"{{ f_{target:08X}(c); return; }}"
+            jump = f"{{ {self.callee(target)}(c); return; }}"
         else:
             jump = f"{{ ppc_call_indirect(c, {h32(target)}); return; }}"
         self.emit(jump if cond is None else f"if ({cond}) {jump}")
@@ -242,6 +185,8 @@ class FunctionLifter:
             return [self.header(), f"\tRT_TRACE({h32(fn.start)});",
                     f"\t{self.overrides[fn.start]}(c);", "}", ""]
         self.emit(f"RT_TRACE({h32(fn.start)});")
+        if self.hook:
+            self.emit(f"if ({self.hook}(c)) return;" if self.hook.startswith("skip_") else f"{self.hook}(c);")
         # trim trailing padding after the last block-ending instruction
         insns = fn.insns
         last = len(insns)
@@ -256,13 +201,15 @@ class FunctionLifter:
                 self.emit(f"ppc_unimplemented(c, {h32(i.addr)}, {h32(i.w)});")
         if last == 0 or not insns[last - 1].ends_block:
             if fn.end in self.starts:
-                self.emit(f"f_{fn.end:08X}(c);")
+                self.emit(f"{self.callee(fn.end)}(c);")
             else:
                 self.emit(f"ppc_fell_off(c, {h32(fn.end)});")
-        decls = self.cr_fix()
-        return [self.header()] + decls + self.out + ["}", ""]
+        return [self.header()] + self.out + ["}", ""]
 
     def insn(self, i):
+        self.cur = i
+        if i.addr == self.skip:
+            return
         op = i.opcd
         self.emit(f"/* {i.addr:08X} {i.w:08X} */")
         h = getattr(self, f"op{op}", None)
@@ -323,6 +270,11 @@ class FunctionLifter:
         elif xo == 0:           # mcrf
             self.emit(f"{self.crf(i.crfD)} = {self.crf(i.crfS)};")
         elif xo in (33, 129, 193, 225, 257, 289, 417, 449):
+            if i.rA == i.rB == i.rD == 6 and xo in (193, 289):
+                # crclr/crset 6 before a variadic call: "float arguments".
+                # Written as a whole field, since nothing reads the other bits
+                self.emit(f"{self.crf(1)} = ppc_cr_v(0, 0, {int(xo == 289)}, 0);")
+                return
             a, b, d = self.crbit(i.rA), self.crbit(i.rB), self.crbit(i.rD)
             expr = {33: f"!({a} | {b})", 129: f"{a} & !{b}", 193: f"{a} ^ {b}",
                     225: f"!({a} & {b})", 257: f"{a} & {b}", 289: f"!({a} ^ {b})",
@@ -440,7 +392,21 @@ class FunctionLifter:
         else:
             self.emit(f"{R(i.rD)} = {sign_cast}{fn}({ea});")
 
+    def fifo_store(self, i):
+        """True for a D-form store whose address looks like the write-gather
+        pipe, 0xCC008000. The search for the constant does not follow
+        branches, so this can be wrong; the accessors test the address, which
+        the compiler folds away wherever it really is constant."""
+        if i.rA in (0, 1, 2, 13):
+            return False
+        stream, idx = self.prog.stream_at(i.addr)
+        v = resolve_const(stream, idx, i.rA, stop_at_return=True)
+        return v is not None and (v + i.d) & 0xFFFFFFFF == 0xCC008000
+
     def _store(self, i, fn, val, update=False, ea=None):
+        if not (update or ea) and fn in FIFO_STORE and self.fifo_store(i):
+            self.emit(f"{FIFO_STORE[fn]}({self.ea(i)}, {val});")
+            return
         fn = self.acc(fn, i)
         args = None if (update or ea) else self.dform(i)
         if args:
@@ -467,11 +433,20 @@ class FunctionLifter:
     def op44(self, i): self._store(i, "st16", f"(uint16_t){R(i.rS)}")
     def op45(self, i): self._store(i, "st16", f"(uint16_t){R(i.rS)}", True)
 
+    def _multi(self, i, first, text):
+        """lmw/stmw. The scratch registers are named one by one so that the
+        lanes pass can see them; the rest stay a loop."""
+        ea, n = self.ea(i), first
+        self.emit(f"{{ uint32_t ea = {ea}; " +
+                  "".join(text(k, f"ea + {4 * (k - first)}") + " " for k in range(n, min(13, 32))) +
+                  (f"for (int k = {max(n, 13)}; k < 32; k++) " +
+                   text("k", f"ea + 4 * (k - {first})")) + " }")
+
     def op46(self, i):          # lmw
-        self.emit(f"{{ uint32_t ea = {self.ea(i)}; for (int k = {i.rD}; k < 32; k++, ea += 4) c->r[k] = ld32(ea); }}")
+        self._multi(i, i.rD, lambda k, ea: f"c->r[{k}] = ld32({ea});")
 
     def op47(self, i):          # stmw
-        self.emit(f"{{ uint32_t ea = {self.ea(i)}; for (int k = {i.rS}; k < 32; k++, ea += 4) st32(ea, c->r[k]); }}")
+        self._multi(i, i.rS, lambda k, ea: f"st32({ea}, c->r[{k}]);")
 
     def _lfs(self, i, ea, update, indexed=False):
         # indexed (lfsx/lfsux): the address needs rB, so it cannot be split
@@ -486,9 +461,9 @@ class FunctionLifter:
     def _lfd(self, i, ea, update, indexed=False):
         args = None if (update or indexed) else self.dform(i)
         if args:
-            self.emit(f"{FU(i.rD)} = ld64_o({args});")
+            self.emit(f"{F(i.rD)} = ldf64_o({args});")
             return
-        self.emit(f"{{ uint32_t ea = {ea}; {FU(i.rD)} = ld64(ea);"
+        self.emit(f"{{ uint32_t ea = {ea}; {F(i.rD)} = ldf64_o(ea, 0);"
                   + (f" c->r[{i.rA}] = ea;" if update else "") + " }")
 
     def op48(self, i): self._lfs(i, self.ea(i), False)
@@ -507,15 +482,22 @@ class FunctionLifter:
         upd = f" c->r[{update_ra}] = ea;" if update_ra is not None else ""
         if store:
             # checked: GX matrix uploads psq_st into the write-gather pipe
-            second = "" if w else f" chk_stf32(ea + 4, {P1(frn)});"
-            fast = f"chk_stf32(ea, {F(frn)});{second}"
+            st = "chk_stf32" if self.hw_func or self.mmio_base(self.cur) else "stf32"
+            second = "" if w else f" {st}(ea + 4, {P1(frn)});"
+            fast = f"{st}(ea, {F(frn)});{second}"
             cond = f"!(c->gqr[{gqr}] & 4u)"
-            slow = f"ppc_psq_st(c, ea, {w}, {gqr}, {frn});"
+            slow = f"ppc_psq_st(c->gqr[{gqr}], ea, {w}, {F(frn)}, {P1(frn)});"
         else:
             fast = f"{F(frn)} = ldf32(ea); {P1(frn)} = {'1.0' if w else 'ldf32(ea + 4)'};"
             cond = f"!(c->gqr[{gqr}] & 0x40000u)"
-            slow = f"ppc_psq_l(c, ea, {w}, {gqr}, {frn});"
-        self.emit(f"{{ uint32_t ea = {ea}; if ({cond}) {{ {fast} }} else {slow}{upd} }}")
+            slow = (f"ps_pair_t t = ppc_psq_l(c->gqr[{gqr}], ea, {w}); "
+                    f"{F(frn)} = t.p0; {P1(frn)} = t.p1;")
+        if gqr == 0:
+            # GQR0 is the plain-float format: the SDK sets it to zero at start
+            # up and compilers rely on it, so there is nothing to test
+            self.emit(f"{{ uint32_t ea = {ea}; {fast}{upd} }}")
+            return
+        self.emit(f"{{ uint32_t ea = {ea}; if ({cond}) {{ {fast} }} else {{ {slow} }}{upd} }}")
 
     def op56(self, i):
         self._psq(False, f"({RA0(i.rA)} + {i.ps_d})", i.ps_w, i.ps_i, i.rD)
@@ -548,8 +530,8 @@ class FunctionLifter:
             26: f"{R(a)} = ppc_clz({R(s)});",
             922: f"{R(a)} = (uint32_t)(int16_t){R(s)};",
             954: f"{R(a)} = (uint32_t)(int8_t){R(s)};",
-            792: f"{R(a)} = ppc_sraw(c, {R(s)}, {R(b)});",
-            824: f"{R(a)} = ppc_sraw(c, {R(s)}, {i.sh});",
+            792: f"{{ uint32_t s = {R(s)}, n = {R(b)}; {R(a)} = ppc_sraw(s, n); c->ca = ppc_sraw_ca(s, n); }}",
+            824: f"{{ uint32_t s = {R(s)}; {R(a)} = ppc_sraw(s, {i.sh}); c->ca = ppc_sraw_ca(s, {i.sh}); }}",
         }
         arith_ops = {
             266: f"{R(d)} = {R(a)} + {R(b)};",
@@ -623,6 +605,16 @@ class FunctionLifter:
         elif xo == 371:
             self.emit(f"{R(d)} = ppc_mftb(c, {i.spr});")
         elif xo == 19:
+            # mfcr then a one-bit rlwinm is how the compiler turns a compare
+            # into a bool; take the bit rather than packing all 32 of them
+            k = (i.addr - self.fn.start) // 4 + 1
+            j = self.fn.insns[k] if k < len(self.fn.insns) else None
+            if (j is not None and j.addr not in self.fn.labels and j.opcd == 21 and
+                    j.rS == j.rA == d and j.mb == j.me == 31):
+                self.emit(f"{R(d)} = {self.crbit((j.sh - 1) & 31)};")
+                self.rc0(j, R(d))
+                self.skip = j.addr
+                return
             self.emit(f"{R(d)} = ppc_get_cr(c);")
         elif xo == 144:
             self.emit(f"ppc_set_cr(c, {R(s)}, 0x{(i.w >> 12) & 0xFF:02X});")
@@ -711,13 +703,13 @@ class FunctionLifter:
         elif xo in (14, 15):
             self.emit(f"{FU(d)} = ppc_fctiw(c, {F(b)}, {1 if xo == 15 else 0});")
         elif xo == 40:
-            self.emit(f"{FU(d)} = {FU(b)} ^ 0x8000000000000000ull;")
+            self.emit(f"{F(d)} = -{F(b)};")
         elif xo == 72:
-            self.emit(f"{FU(d)} = {FU(b)};")
+            self.emit(f"{F(d)} = {F(b)};")
         elif xo == 136:
-            self.emit(f"{FU(d)} = {FU(b)} | 0x8000000000000000ull;")
+            self.emit(f"{F(d)} = -fabs({F(b)});")
         elif xo == 264:
-            self.emit(f"{FU(d)} = {FU(b)} & 0x7FFFFFFFFFFFFFFFull;")
+            self.emit(f"{F(d)} = fabs({F(b)});")
         elif xo == 583:
             self.emit(f"{FU(d)} = c->fpscr;")
         elif xo == 711:
@@ -801,5 +793,7 @@ class FunctionLifter:
             self.cr_set(1, "ppc_cr_bits_v(c->fpscr >> 28)")
 
 
-def lift_function(prog, fn, starts, overrides, returns_twice=()):
-    return FunctionLifter(prog, fn, starts, overrides, returns_twice).lift()
+def lift_function(prog, fn, starts, overrides, returns_twice=(), hooks=None):
+    """(lines, whether the lanes pass must leave the function alone)"""
+    l = FunctionLifter(prog, fn, starts, overrides, returns_twice, hooks)
+    return l.lift(), l.has_setjmp or fn.start in overrides

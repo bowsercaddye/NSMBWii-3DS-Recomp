@@ -1,4 +1,6 @@
 #pragma once
+#include <stdint.h>
+uint32_t rt_guest_sp(void);          /* the running guest thread's r1, for profiling */
 #include "ppc_context.h"
 
 #define REL_BASE 0x93400000u
@@ -55,9 +57,26 @@ uint64_t rt_guest_to_real_us(uint64_t guest);
 void rt_time_adapt(void);
 /* coarse time accounting per subsystem (3DS builds; logged every 120 frames) */
 /* PROF_RINGFULL and PROF_GXSYNC are the two places the guest thread blocks on
- * the GX thread. Without them that time falls into the "game+rest" residual,
+ * the GX thread. Without them that time falls into the guest's residual,
  * which makes the game look expensive when it is only waiting -- and they are
- * what says whether core 0 or core 2 is the critical path. */
+ * what says whether core 0 or core 2 is the critical path.
+ *
+ * Which thread each bucket is charged to matters, because the two run at the
+ * same time and a percentage only means anything against one thread's wall
+ * clock:
+ *   core 0, the guest:    PROF_AUDIO, PROF_IDLE, PROF_RINGFULL, PROF_GXSYNC
+ *   core 2, the renderer: PROF_TL, PROF_SUBMIT, PROF_TEX, PROF_GPUWAIT
+ * PROF_TEX is a part of PROF_SUBMIT, not a bucket beside it.
+ *
+ * There is deliberately no bucket for the write-gather pipe. One was tried:
+ * plat_time_us is an SVC and costs more than the few dozen instructions of
+ * fifo_put, so sampling one call in 256 and scaling reported that path as
+ * 93% of core 0 where game code was 87%, with one window at 481%. A section
+ * too short to bracket has to be weighed by cutting it and watching the
+ * frame rate, not by timing it from the inside. rt_prof_frame
+ * reports the two threads on two lines for this reason; the single line it
+ * used to print subtracted core 2's time from core 0's wall clock and
+ * reported a "game+rest" of -31%. */
 enum { PROF_TL, PROF_SUBMIT, PROF_TEX, PROF_AUDIO, PROF_GPUWAIT, PROF_IDLE,
        PROF_RINGFULL, PROF_GXSYNC, PROF_SLOTS };
 #ifdef __3DS__
@@ -98,12 +117,20 @@ int rt_debug_num(const char *name, int def);
 void rt_crash_report(void (*out)(const char *line));
 /* 3DS hang/crash reports: where the graphics backend is, and frames shown */
 extern volatile uint32_t g_gfx_stage, g_progress;
+/* g_progress counts logical frames, drawn or skipped. g_frames_drawn counts
+ * only those a picture was actually produced for, which is what the player
+ * sees. Reporting g_progress alone overstates the visible frame rate by the
+ * reciprocal of the drawn fraction -- threefold under the default pacing,
+ * which draws one frame in three. */
+extern volatile uint32_t g_frames_drawn;
 void rt_raise(void);               /* something became deliverable */
 
 /* hw.c: hardware registers */
 void hw_init(void);
 void hw_update(void);              /* time-driven devices (VI retrace) */
 int hw_external_pending(void);     /* PI cause & mask */
+void hw_state_log(void);           /* PE/PI/ring state, for a stall report */
+void rt_irq_log(void);             /* interrupt delivery state and counts */
 void gx_fifo_write8(uint8_t v);
 void gx_fifo_write16(uint16_t v);
 void gx_fifo_write32(uint32_t v);

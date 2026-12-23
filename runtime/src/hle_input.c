@@ -4,6 +4,8 @@
  * NSMBW holds the remote sideways (D-pad on the left), so a physical
  * direction maps to the rotated WPAD bit: left=UP, right=DOWN, up=RIGHT,
  * down=LEFT. Jump is 2, run/fire is 1, spin is a shake. */
+#include <stdio.h>
+#include <string.h>
 #include "runtime.h"
 #include "platform.h"
 #include "gx_state.h"
@@ -39,6 +41,7 @@
 #define KS_DATA_FORMAT 0x5F
 #define KS_SIZE        0x84
 
+extern uint32_t g_gfx_prims_offered;     /* gfx_c3d.c: last frame, drawn or not */
 static uint32_t s_prev_hold;
 static uint32_t s_frame;
 
@@ -85,9 +88,10 @@ static uint32_t wpad_buttons(uint32_t in)
  * 4,200 and the world map sits near 2,500, so an earlier 4,000 threshold let
  * the cake cutscene itself look like gameplay: the auto-advance switched off
  * mid-movie and the intro then played out in full. Sit well above the movie,
- * and require the level to hold for a while so one spike cannot latch it. */
+ * and count the primitives the game offers, not those drawn: thinning and
+ * culling both used to hide the map from this test. */
 #define INTRO_GAMEPLAY_PRIMS 9000u
-#define INTRO_GAMEPLAY_HOLD  15u
+#define INTRO_GAMEPLAY_HOLD  2u          /* each press past here toggles the map's free look */
 
 static uint32_t intro_skip(uint32_t frame)
 {
@@ -111,18 +115,23 @@ static uint32_t intro_skip(uint32_t frame)
         return (frame % 10) >= 3 ? 0
                : (WPAD_A | WPAD_2 | (frame < INTRO_PLUS_UNTIL ? WPAD_PLUS : 0));
     static uint32_t high;
-    if (g_gfx_prims_last > INTRO_GAMEPLAY_PRIMS) {
+    if (g_gfx_prims_offered > INTRO_GAMEPLAY_PRIMS) {
         if (++high >= INTRO_GAMEPLAY_HOLD) {
             done = 1;
             rt_log("[intro] gameplay reached at poll %lu (%lu primitives), "
                    "auto-advance off", (unsigned long)frame,
-                   (unsigned long)g_gfx_prims_last);
+                   (unsigned long)g_gfx_prims_offered);
             return 0;
         }
     } else {
         high = 0;
     }
-    if ((frame % 10) >= 3)               /* 3 frames down, 7 up: one clean edge */
+    /* 2 polls down, 2 up: one clean edge every four, where it used to be
+     * one every ten. Each poll is a read by the game, so two is already
+     * margin on the press edge, and the opening is paced in presses, not
+     * seconds -- at four frames a second the old cadence left the cake
+     * movie on screen for the best part of a minute. */
+    if ((frame % 4) >= 2)
         return 0;
     return WPAD_A | WPAD_2 | (frame < INTRO_PLUS_UNTIL ? WPAD_PLUS : 0);
 }
@@ -152,6 +161,78 @@ static uint32_t autoplay(uint32_t frame)
         b |= WPAD_1;                             /* hold run most of the time */
     if ((frame % 150) < 4)
         b |= WPAD_A;                             /* confirm / enter a level */
+    return b;
+}
+
+/* Scripted pad, for driving a measurement into a level. The file "pad_script"
+ * in sdmc:/3ds/nsmbw/ holds steps "poll:keys:polls", separated by spaces,
+ * counted from when the world map has settled: keys are the port's own
+ * directions L R U D, J jump, Y run, A, B, + and -, S shake. The opening's
+ * presses stop there too. A last step with 0 polls holds for good, pulsing
+ * jump. Steps may overlap. */
+#define PAD_STEPS 48
+static int s_script_live;            /* 1 once the map is up */
+static uint32_t pad_script(void)
+{
+    static struct { uint32_t at, len, keys; } st[PAD_STEPS];
+    static int n = -1;
+    static uint32_t t, settled;
+    if (n < 0) {
+        char path[128], buf[1024];
+        n = 0;
+        snprintf(path, sizeof path, "%spad_script", plat_data_dir());
+        FILE *f = fopen(path, "rb");
+        if (!f)
+            return 0;
+        size_t len = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[len] = 0;
+        for (char *tok = strtok(buf, " \r\n"); tok && n < PAD_STEPS; tok = strtok(NULL, " \r\n")) {
+            unsigned at, dur;
+            char k[16];
+            if (sscanf(tok, "%u:%15[^:]:%u", &at, k, &dur) != 3)
+                continue;
+            st[n].at = at;
+            st[n].len = dur;
+            for (char *c = k; *c; c++)
+                switch (*c) {
+                case 'L': st[n].keys |= WPAD_UP; break;
+                case 'R': st[n].keys |= WPAD_DOWN; break;
+                case 'U': st[n].keys |= WPAD_RIGHT; break;
+                case 'D': st[n].keys |= WPAD_LEFT; break;
+                case 'J': st[n].keys |= WPAD_2; break;
+                case 'Y': st[n].keys |= WPAD_1; break;
+                case 'A': st[n].keys |= WPAD_A; break;
+                case 'B': st[n].keys |= WPAD_B; break;
+                case '+': st[n].keys |= WPAD_PLUS; break;
+                case '-': st[n].keys |= WPAD_MINUS; break;
+                }
+            n++;
+        }
+        rt_log("[pad] %d scripted steps", n);
+    }
+    if (!n)
+        return 0;
+    if (!s_script_live) {
+        settled = g_gfx_prims_offered > INTRO_GAMEPLAY_PRIMS ? settled + 1 : 0;
+        if (settled < 60)
+            return 0;
+        s_script_live = 1;
+        rt_log("[pad] world map up at poll %lu", (unsigned long)s_frame);
+    }
+    t++;
+    uint32_t b = 0;
+    for (int i = 0; i < n; i++) {
+        if (t < st[i].at || (st[i].len && t >= st[i].at + st[i].len))
+            continue;
+        if (t == st[i].at)
+            rt_log("[pad] step %d at poll %lu, %lu primitives drawn", i, (unsigned long)t,
+                   (unsigned long)g_gfx_prims_last);
+        uint32_t k = st[i].keys;
+        if (!st[i].len && (t % 40) >= 22)
+            k &= ~WPAD_2;
+        b |= k;
+    }
     return b;
 }
 
@@ -198,7 +279,7 @@ void hle_KPADRead(PPCContext *c)
         return;
     }
     uint32_t in = plat_input();
-    uint32_t hold = wpad_buttons(in) | intro_skip(s_frame) | autoplay(s_frame);
+    uint32_t hold = wpad_buttons(in) | (s_script_live ? 0 : intro_skip(s_frame)) | autoplay(s_frame) | pad_script();
     memset(guest_ptr(out), 0, KS_SIZE);
     st32(out + KS_HOLD, hold);
     st32(out + KS_TRIG, hold & ~s_prev_hold);

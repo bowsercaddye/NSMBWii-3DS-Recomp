@@ -1,0 +1,7 @@
+# Stored with LF whichever git is used and however it is set up: devkitPro's
+# git has no core.autocrlf, and without this it commits CRLF for every file.
+* text=auto
+# cmd.exe wants CRLF whatever the clone's settings
+*.bat text eol=crlf
+# bash wants LF
+*.sh text eol=lf

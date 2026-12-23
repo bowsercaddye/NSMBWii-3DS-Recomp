@@ -94,6 +94,8 @@ void rt_guest_threads_dump(void)
     static const char *states[] = {"?", "ready", "running", "?", "waiting", "?", "?", "?", "moribund"};
     uint32_t th = ld32(0x800000DC), cur = ld32(0x800000E4);
     rt_log("guest threads (current %08lX):", (unsigned long)cur);
+    hw_state_log();
+    rt_irq_log();
     PPCContext *c = (PPCContext *)s_cur_for_dump();
     if (c) {
         uint32_t off, sp = c->r[1];
@@ -218,19 +220,59 @@ uint32_t rt_dec_read(void)
 /* poor man's sampling profiler (trace builds): the timer thread counts the
  * guest function entered last, and the counts are logged every ~10 s */
 #define SAMPLE_SLOTS 4096
-static struct { uint32_t addr, hits; } s_samples[SAMPLE_SLOTS];
-static uint32_t s_nsamples;
+struct sample_slot { uint32_t addr, hits; };
+static struct sample_slot s_samples[SAMPLE_SLOTS], s_inc[SAMPLE_SLOTS];
+static uint32_t s_nsamples, s_idle_samples;
 static volatile int s_sample_report;
+
+static void bump(struct sample_slot *tab, uint32_t a)
+{
+    uint32_t h = (a * 2654435761u) >> 20;
+    for (int i = 0; i < SAMPLE_SLOTS; i++, h = (h + 1) & (SAMPLE_SLOTS - 1)) {
+        if (tab[h].addr == a || !tab[h].addr) {
+            tab[h].addr = a;
+            tab[h].hits++;
+            return;
+        }
+    }
+}
+
+/* how far back the inclusive histogram looks; the ring records entries only,
+ * so this stands in for a call stack */
+#define SAMPLE_DEPTH 12
 
 static void take_sample(void)
 {
-    uint32_t a = g_trace_ring[(g_trace_pos - 1) & 1023];
-    uint32_t h = (a * 2654435761u) >> 20;
-    for (int i = 0; i < SAMPLE_SLOTS; i++, h = (h + 1) & (SAMPLE_SLOTS - 1)) {
-        if (s_samples[h].addr == a || !s_samples[h].addr) {
-            s_samples[h].addr = a;
-            s_samples[h].hits++;
-            break;
+    /* A sample taken while the guest OS has no runnable thread measures the
+     * scheduler's idle spin, not the game. Over half the wall clock is that
+     * spin -- the main thread is asleep in GXDrawDone waiting for the GX
+     * thread to drain the frame -- and counting it buries every real hotspot
+     * under SelectThread. Charge only the time the game is actually running. */
+    if (!ld32(0x800000E4)) {
+        s_idle_samples++;
+        return;
+    }
+    uint32_t pos = g_trace_pos;
+    /* Two histograms over the same samples. The exact one credits the newest
+     * entry, which is badly biased: a leaf that has already returned stays
+     * newest for the whole rest of its caller's body, so straight-line time
+     * in the caller lands on the callee. The inclusive one credits the newest
+     * SAMPLE_DEPTH distinct entries, so a caller keeps credit for its own body
+     * and the answer names a subsystem instead of whichever helper happened to
+     * return last. Neither is a true stack profile -- read them together. */
+    bump(s_samples, g_trace_ring[(pos - 1) & 1023]);
+    {
+        uint32_t seen[SAMPLE_DEPTH];
+        int n = 0;
+        for (uint32_t k = 1; k <= SAMPLE_DEPTH; k++) {
+            uint32_t e = g_trace_ring[(pos - k) & 1023];
+            int dup = 0;
+            for (int i = 0; i < n; i++)
+                if (seen[i] == e) { dup = 1; break; }
+            if (dup)
+                continue;
+            seen[n++] = e;
+            bump(s_inc, e);
         }
     }
     if (++s_nsamples == 10000)
@@ -240,21 +282,30 @@ static void take_sample(void)
 static void sample_report(void)
 {
     s_sample_report = 0;
-    rt_log("[samples] last guest function entered, %lu samples:", (unsigned long)s_nsamples);
-    for (int k = 0; k < 30; k++) {
-        int best = -1;
-        for (int i = 0; i < SAMPLE_SLOTS; i++)
-            if (s_samples[i].hits && (best < 0 || s_samples[i].hits > s_samples[best].hits))
-                best = i;
-        if (best < 0)
-            break;
-        uint32_t off;
-        rt_log("  %5.1f%%  %08lX %s", 100.0 * s_samples[best].hits / s_nsamples, (unsigned long)s_samples[best].addr,
-               symbol_name(s_samples[best].addr, &off));
-        s_samples[best].hits = 0;
+    rt_log("[samples] %lu running samples, %lu idle (%.0f%% of the wall clock had no runnable guest thread)",
+           (unsigned long)s_nsamples, (unsigned long)s_idle_samples,
+           100.0 * s_idle_samples / (s_idle_samples + s_nsamples ? s_idle_samples + s_nsamples : 1));
+    for (int pass = 0; pass < 2; pass++) {
+        struct sample_slot *tab = pass ? s_inc : s_samples;
+        rt_log("[samples] %s, excluding idle:",
+               pass ? "inclusive: anywhere in the newest 12 entries" : "exact: last guest function entered");
+        for (int k = 0; k < 24; k++) {
+            int best = -1;
+            for (int i = 0; i < SAMPLE_SLOTS; i++)
+                if (tab[i].hits && (best < 0 || tab[i].hits > tab[best].hits))
+                    best = i;
+            if (best < 0)
+                break;
+            uint32_t off;
+            rt_log("  %5.1f%%  %08lX %s", 100.0 * tab[best].hits / s_nsamples, (unsigned long)tab[best].addr,
+                   symbol_name(tab[best].addr, &off));
+            tab[best].hits = 0;
+        }
     }
     memset(s_samples, 0, sizeof s_samples);
+    memset(s_inc, 0, sizeof s_inc);
     s_nsamples = 0;
+    s_idle_samples = 0;
 }
 #endif
 
@@ -295,8 +346,13 @@ uint32_t rt_prof_frame(void)
     static uint32_t n;
     uint64_t now = plat_time_us();
     if (!t0) {
+        /* This call opens the window; it is not a frame inside it. Counting it
+         * gave n frames for n-1 intervals, overstating the first window's
+         * rate, and its dt of zero put a phantom sample in the "over 60 fps"
+         * bucket. */
         t0 = now;
         tprev = now;
+        return 0;
     }
     uint64_t dt = now - tprev;
     tprev = now;
@@ -314,18 +370,30 @@ uint32_t rt_prof_frame(void)
         return 0;
     if (total <= 0)
         return 0;
-    rt_log("[prof] %.1f fps: T&L %.0f%%, draw submit %.0f%% (textures %.0f%%), audio %.0f%%, GPU wait %.0f%%, idle %.0f%%, game+rest %.0f%%",
-           n * 1e6 / total, 100 * g_prof_us[PROF_TL] / total, 100 * g_prof_us[PROF_SUBMIT] / total,
-           100 * g_prof_us[PROF_TEX] / total, 100 * g_prof_us[PROF_AUDIO] / total,
-           100 * g_prof_us[PROF_GPUWAIT] / total, 100 * g_prof_us[PROF_IDLE] / total,
-           100 * (total - g_prof_us[PROF_TL] - g_prof_us[PROF_SUBMIT] - g_prof_us[PROF_AUDIO] -
-                  g_prof_us[PROF_GPUWAIT] - g_prof_us[PROF_IDLE] - g_prof_us[PROF_RINGFULL] -
-                  g_prof_us[PROF_GXSYNC]) / total);
-    /* How much of "game+rest" was the guest thread waiting on the GX thread.
-     * High here means core 2 is the critical path and guest-code work buys
+    /* Two threads, two lines. The guest runs on core 0 and the renderer on
+     * core 2 at the same time, so their buckets share a wall clock but not a
+     * budget: each line is a share of the same window on its own thread and
+     * sums to at most 100%. The single line this replaced divided core 2's
+     * T&L, submit and GPU-wait time by core 0's wall clock and then subtracted
+     * all of it to form "game+rest", which is why that figure was -31%.
+     *
+     * "blocked on the GX thread" is the number that says which core is the
+     * critical path: high means core 2 is, and making guest code faster buys
      * nothing; near zero means the reverse. */
-    rt_log("[prof] guest thread blocked on the GX thread: %.0f%% ring full, %.0f%% GXDrawDone",
+    rt_log("[prof] %.1f fps logical: guest core 0 -- game code %.0f%%, audio %.0f%%, "
+           "idle %.0f%%, blocked on the GX thread %.0f%% (ring full %.0f%%, GXDrawDone %.0f%%)",
+           n * 1e6 / total,
+           100 * (total - g_prof_us[PROF_AUDIO] - g_prof_us[PROF_IDLE] -
+                  g_prof_us[PROF_RINGFULL] - g_prof_us[PROF_GXSYNC]) / total,
+           100 * g_prof_us[PROF_AUDIO] / total, 100 * g_prof_us[PROF_IDLE] / total,
+           100 * (g_prof_us[PROF_RINGFULL] + g_prof_us[PROF_GXSYNC]) / total,
            100 * g_prof_us[PROF_RINGFULL] / total, 100 * g_prof_us[PROF_GXSYNC] / total);
+    /* PROF_TEX is a part of submit, shown inside it rather than added to it. */
+    rt_log("[prof] renderer core 2 -- T&L %.0f%%, draw submit %.0f%% (textures %.0f%%), "
+           "GPU wait %.0f%%; busy %.0f%% of wall clock",
+           100 * g_prof_us[PROF_TL] / total, 100 * g_prof_us[PROF_SUBMIT] / total,
+           100 * g_prof_us[PROF_TEX] / total, 100 * g_prof_us[PROF_GPUWAIT] / total,
+           100 * (g_prof_us[PROF_TL] + g_prof_us[PROF_SUBMIT] + g_prof_us[PROF_GPUWAIT]) / total);
     rt_log("[frame] %lu frames, worst %lu ms; over 60/30/20/15/10/5/2 fps: "
            "%lu %lu %lu %lu %lu %lu %lu, slower %lu",
            (unsigned long)n, (unsigned long)(s_worst / 1000),
@@ -405,6 +473,13 @@ uint64_t rt_guest_to_real_us(uint64_t guest)
  * the guest idles again, as on a slower console. */
 void rt_time_adapt(void)
 {
+    /* This slows the guest clock so a machine that cannot keep up takes fewer
+     * retrace interrupts. The main loop paces itself by real time now, and
+     * having no idle time to spare is its normal state, not a sign of falling
+     * behind. */
+    extern int g_step_pacing;
+    if (g_step_pacing)
+        return;
     static uint64_t t0;
     uint64_t now = plat_time_us();
     if (!t0 || now <= t0) {
@@ -464,6 +539,7 @@ static HostThread *s_cur;        /* baton holder */
 
 /* cpu is the first member: the baton holder's guest registers */
 static HostThread *s_cur_for_dump(void) { return s_cur; }
+uint32_t rt_guest_sp(void) { return s_cur ? ((PPCContext *)s_cur)->r[1] : 0; }
 
 /* for a host crash handler: the guest thread running and the last guest
  * functions entered, oldest first */
@@ -804,6 +880,22 @@ void hle_OSSaveContext_indirect(PPCContext *c)
 
 static int s_in_irq;
 static uint32_t s_resched_fn;
+static uint32_t s_n_external, s_n_decrementer, s_n_callbacks, s_n_blocked;
+
+/* A guest that stops making progress while the VI keeps ticking is either not
+ * being handed its interrupts or is being handed them and ignoring them. The
+ * counts below tell those apart: s_n_blocked rising with the others flat means
+ * check_interrupts is bailing out at the top (interrupts masked, or s_in_irq
+ * left set by a handler that switched context instead of returning). */
+void rt_irq_log(void)
+{
+    PPCContext *c = (PPCContext *)s_cur_for_dump();
+    rt_log("[irq] pending %lu, in_irq %d, live msr %08lX (EE %s)", (unsigned long)g_rt_pending, s_in_irq,
+           c ? (unsigned long)c->msr : 0ul, c ? ((c->msr & MSR_EE) ? "on" : "OFF") : "?");
+    rt_log("[irq] delivered: %lu external, %lu decrementer, %lu callbacks; %lu polls declined",
+           (unsigned long)s_n_external, (unsigned long)s_n_decrementer, (unsigned long)s_n_callbacks,
+           (unsigned long)s_n_blocked);
+}
 
 static void reschedule(PPCContext *c)
 {
@@ -922,10 +1014,33 @@ static void check_interrupts(PPCContext *c)
         }
         was_idle = ld32(0x800000E4) == 0;
         last = now;
+        /* With no runnable thread the guest OS does not stop: it spins in
+         * SelectThread waiting for an interrupt, and that spin is recompiled
+         * PowerPC -- 46% of the sampler once the audio fix stopped masking
+         * it. The spin is on the application core and the renderer is on
+         * core 2, so the wasted cycles cost nothing by themselves, but the
+         * two cores share L2 on a New 3DS and a spin that walks the thread
+         * queues every pass takes memory bandwidth the GX thread wants.
+         * Yielding instead should hand that bandwidth over. Kept short, and
+         * behind a flag, because sleeping here delays interrupt delivery and
+         * so the start of the next frame. */
+        if (was_idle) {
+            static int us = -1;
+            if (us < 0) {
+                us = rt_debug_num("idle_sleep", 0);
+                if (us > 2000)
+                    us = 2000;
+            }
+            if (us > 0)
+                plat_sleep_us((uint32_t)us);
+        }
     }
-    if (!(c->msr & MSR_EE) || s_in_irq)
+    if (!(c->msr & MSR_EE) || s_in_irq) {
+        s_n_blocked++;
         return;
-    g_rt_pending = 0;
+    }
+    extern volatile int g_vi_hurry;
+    g_rt_pending = g_vi_hurry;       /* waiting only for the display: do not wait for the tick */
     hw_update();
     int delivered = 0;
     /* IOS replies first: requests complete when they are made (disc reads
@@ -934,15 +1049,18 @@ static void check_interrupts(PPCContext *c)
      * and it shows its fatal "An error has occurred" screen. */
     if (s_cbq_head != s_cbq_tail) {
         run_callbacks(c);
+        s_n_callbacks++;
         delivered = 1;
     }
     if (s_dec_armed && (int64_t)(rt_ticks() - s_dec_deadline) >= 0) {
         s_dec_armed = 0;
         dispatch_exception(c, EXC_DECREMENTER);
+        s_n_decrementer++;
         delivered = 1;
     }
     for (int n = 0; n < 8 && hw_external_pending(); n++) {
         dispatch_exception(c, EXC_EXTERNAL);
+        s_n_external++;
         delivered = 1;
     }
     if (delivered)
