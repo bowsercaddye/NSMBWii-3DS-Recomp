@@ -7,6 +7,10 @@ Set-Location $root
 
 function Stop-Push($text) { Write-Host "`nNOT PUSHED: $text" -ForegroundColor Red; exit 1 }
 
+# Git for Windows knows the GitHub login. devkitPro's own git, which its
+# installer can put first in PATH, does not and cannot push.
+$gfw = @("$env:ProgramFiles\Git\cmd", "$env:LOCALAPPDATA\Programs\Git\cmd") | Where-Object { Test-Path "$_\git.exe" } | Select-Object -First 1
+if ($gfw) { $env:PATH = "$gfw;$env:PATH" }
 if (!(Get-Command git -ErrorAction SilentlyContinue)) { Stop-Push 'git is not installed: https://git-scm.com/' }
 $branch = git branch --show-current
 if (!$branch) { Stop-Push 'no branch is checked out (git switch <branch>)' }
