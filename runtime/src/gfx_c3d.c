@@ -14,6 +14,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <malloc.h>
 #include "runtime.h"
 #include "platform.h"
@@ -1827,6 +1828,9 @@ static void rows_of(const GXRawVertex *v, uint32_t n, uint64_t *m)
 }
 
 /* GPU transform vertices: position, unlit color, matrix row, texgen sources */
+static int s_tl_fast = -1, s_tl_verify;
+static uint32_t s_tl_mismatch, s_tl_checked;
+
 static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
 {
     const Batch *b = &s_batch;
@@ -1856,6 +1860,79 @@ static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
     s_tl_verts[0] += nverts;
     if (b->mode[0] == 2 || b->mode[1] == 2 || b->mode[2] == 2)
         s_tl_verts[1] += nverts;
+    /* The common case, decided once for the primitive instead of once per
+     * vertex: one matrix for every vertex, no CPU lighting, and each unit
+     * either constant or a regular texgen. The general loop below re-tests
+     * the colour mode and the matrix mode and switches on the texgen's
+     * source row for every vertex of every unit; here the row becomes an
+     * offset into the vertex and a component count up front, and the loop
+     * only copies. Same bytes out -- "tl_verify" runs both and counts any
+     * difference, "tl_general" turns this off. */
+    const TLVert *verify = NULL;
+    if (s_tl_fast < 0) {
+        s_tl_fast = !rt_debug_flag("tl_general");
+        s_tl_verify = rt_debug_flag("tl_verify");
+    }
+    if (s_tl_fast && const_mtx && nu == 3 && !(b->crgb && b->lit && !EXP_CPULIGHT)) {
+        int kind[3] = {0, 0, 0}, ok = 1;
+        size_t off[3] = {0, 0, 0};
+        static const size_t k_rowoff[5] = {
+            offsetof(GXRawVertex, pos), offsetof(GXRawVertex, nrm[0]), offsetof(GXRawVertex, col[0]),
+            offsetof(GXRawVertex, nrm[1]), offsetof(GXRawVertex, nrm[2])};
+        for (int u = 0; u < 3 && ok; u++) {
+            if (b->mode[u] == 0)
+                continue;                               /* (0, 0, 1) */
+            if (b->mode[u] != 1) {
+                ok = 0;
+                break;
+            }
+            uint32_t row = rowof[u];
+            if (row <= 4) {
+                off[u] = k_rowoff[row];
+                kind[u] = BITS(b->gen[u], 2, 1) ? 2 : 1;  /* three components, or two and 1 */
+            } else if (row <= 12) {
+                off[u] = offsetof(GXRawVertex, tex) + (row - 5) * sizeof(float[2]);
+                kind[u] = 1;
+            }
+        }
+        if (ok) {
+            TLVert *dst = out;
+            if (s_tl_verify) {
+                static TLVert *scratch;
+                static uint32_t cap;
+                if (nverts > cap) {
+                    cap = nverts + 256;
+                    scratch = realloc(scratch, cap * sizeof *scratch);
+                }
+                dst = scratch;
+            }
+            const int chan = b->chan, crgb = b->crgb, vrgb = b->vrgb, va = b->va;
+            for (uint32_t i = 0; i < nverts; i++) {
+                const GXRawVertex *in = &v[i];
+                TLVert *o = &dst[i];
+                memcpy(o->pos, in->pos, sizeof o->pos);
+                if (!crgb) {
+                    o->col[0] = o->col[1] = o->col[2] = o->col[3] = 0;
+                } else {
+                    const u8 *vc = in->col8[chan];
+                    if (vrgb) { o->col[0] = vc[0]; o->col[1] = vc[1]; o->col[2] = vc[2]; }
+                    else { o->col[0] = b->mcol[0]; o->col[1] = b->mcol[1]; o->col[2] = b->mcol[2]; }
+                    o->col[3] = va ? vc[3] : b->mcol[3];
+                }
+                memcpy(o->mtx, cmtx, 4);
+                for (int u = 0; u < 3; u++) {
+                    float *d = o->src[u];
+                    const float *src = (const float *)((const char *)in + off[u]);
+                    if (kind[u] == 0) { d[0] = 0; d[1] = 0; d[2] = 1.0f; }
+                    else if (kind[u] == 1) { d[0] = src[0]; d[1] = src[1]; d[2] = 1.0f; }
+                    else { d[0] = src[0]; d[1] = src[1]; d[2] = src[2]; }
+                }
+            }
+            if (!s_tl_verify)
+                return;
+            verify = dst;          /* the general loop below writes out; compared after it */
+        }
+    }
     for (uint32_t i = 0; i < nverts; i++) {
         const GXRawVertex *in = &v[i];
         TLVert *o = &out[i];
@@ -1911,6 +1988,13 @@ static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
                 s[0] = s[1] = 0;
                 s[2] = 1.0f;
             }
+        }
+    }
+    if (verify) {
+        for (uint32_t i = 0; i < nverts; i++) {
+            if (memcmp(&verify[i], &out[i], sizeof out[i]))
+                s_tl_mismatch++;
+            s_tl_checked++;
         }
     }
 }
@@ -2683,6 +2767,11 @@ frame_done:
                    (s_tl_gentype & 0xC) ? " colour" : "");
         rt_log("[tl] %lu vertices per frame, %lu with an indirect lookup", (unsigned long)(s_tl_verts[0] / nf),
                (unsigned long)(s_tl_verts[1] / nf));
+        if (s_tl_verify > 0) {
+            rt_log("[tl] verify: %lu of %lu vertices differ between the fast and general writers",
+                   (unsigned long)s_tl_mismatch, (unsigned long)s_tl_checked);
+            s_tl_mismatch = s_tl_checked = 0;
+        }
         if (s_drawn + s_skipped) {
             rt_log("[skip] %lu of %lu frames drawn (%lu%%); geometry %d/16",
                    (unsigned long)s_drawn, (unsigned long)(s_drawn + s_skipped),
