@@ -245,3 +245,61 @@ void ppc_stswi(PPCContext *c, uint32_t ea, int rs, int n)
     for (int i = 0; i < n; i++, ea++)
         st8(ea, c->r[(rs + i / 4) & 31] >> (24 - 8 * (i & 3)));
 }
+
+/* _savegpr_14 ... _savegpr_31 and _restgpr_14 ... _restgpr_31: the compiler's
+ * own helpers, called on the way in and out of every function that keeps more
+ * than a few registers. rN to r31 go below the address in r11. */
+#ifdef __3DS__
+__asm__(
+"   .macro gpr_entry name, n\n"
+"   .section .text.\\name\\n,\"ax\",%progbits\n"
+"   .arm\n"
+"   .align 2\n"
+"   .global \\name\\n\n"
+"   .type \\name\\n, %function\n"
+"\\name\\n:\n"
+"   ldr r3, [r0, #44]\n"                    /* c->r[11] */
+"   ldr r2, =g_membias\n"
+"   lsr r1, r3, #16\n"
+"   ldr r2, [r2, r1, lsl #2]\n"
+"   add r0, r0, #4*\\n\n"
+"   add r3, r3, r2\n"
+"   sub r3, r3, #4*(32-\\n)\n"
+"   .endm\n"
+"   .macro gpr_move from, to, n\n"
+"   .rept (32-\\n)/3\n"
+"   ldmia \\from!, {r1, r2, r12}\n"
+"   rev r1, r1\n"
+"   rev r2, r2\n"
+"   rev r12, r12\n"
+"   stmia \\to!, {r1, r2, r12}\n"
+"   .endr\n"
+"   .if (32-\\n)%3 == 2\n"
+"   ldmia \\from, {r1, r2}\n"
+"   rev r1, r1\n"
+"   rev r2, r2\n"
+"   stmia \\to, {r1, r2}\n"
+"   .endif\n"
+"   .if (32-\\n)%3 == 1\n"
+"   ldr r1, [\\from]\n"
+"   rev r1, r1\n"
+"   str r1, [\\to]\n"
+"   .endif\n"
+"   bx lr\n"
+"   .ltorg\n"
+"   .endm\n"
+"   .irp n, 14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
+"   gpr_entry hle_savegpr_, \\n\n"
+"   gpr_move r0, r3, \\n\n"
+"   gpr_entry hle_restgpr_, \\n\n"
+"   gpr_move r3, r0, \\n\n"
+"   .endr\n"
+"   .text\n");
+#else
+#define GPR_HELPERS(n) \
+    void hle_savegpr_##n(PPCContext *c) { for (int k = n; k < 32; k++) st32_o(c->r[11], (k - 32) * 4, c->r[k]); } \
+    void hle_restgpr_##n(PPCContext *c) { for (int k = n; k < 32; k++) c->r[k] = ld32_o(c->r[11], (k - 32) * 4); }
+GPR_HELPERS(14) GPR_HELPERS(15) GPR_HELPERS(16) GPR_HELPERS(17) GPR_HELPERS(18) GPR_HELPERS(19)
+GPR_HELPERS(20) GPR_HELPERS(21) GPR_HELPERS(22) GPR_HELPERS(23) GPR_HELPERS(24) GPR_HELPERS(25)
+GPR_HELPERS(26) GPR_HELPERS(27) GPR_HELPERS(28) GPR_HELPERS(29) GPR_HELPERS(30) GPR_HELPERS(31)
+#endif

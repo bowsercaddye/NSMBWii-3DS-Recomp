@@ -224,15 +224,10 @@ static void dlp_note(uint32_t addr, uint32_t size)
     s_dlh[k].hash = h;
 }
 
-/* One parser and one staging buffer per nesting depth, kept between calls.
- * A heavy frame makes 641 of these calls, and the old code did a malloc and a
- * free of the list for each one, plus -- because the parser was a fresh
- * {0} -- a realloc of the payload buffer for every draw command inside it.
- * Reusing them keeps the payload capacity already grown and leaves the
- * allocator out of the frame entirely. */
+/* One parser per nesting depth, kept between calls. A heavy frame makes 641 of
+ * these calls, and with a fresh one each every draw command inside grew the
+ * payload buffer again. */
 static Parser s_dl_parser[6];
-static uint8_t *s_dl_buf[6];
-static uint32_t s_dl_cap[6];
 
 static void call_display_list(uint32_t addr, uint32_t size)
 {
@@ -250,35 +245,34 @@ static void call_display_list(uint32_t addr, uint32_t size)
         rt_log("GX: display list %08lX size %lX ignored", (unsigned long)addr, (unsigned long)size);
         return;
     }
-    int d = s_depth;
-    const uint8_t *src;
-    if (((addr & 0xFFFFu) + size) <= 0x10000u) {
-        /* Wholly inside one 64 KiB page, so the host bytes are contiguous and
-         * the parser can read them where they lie: no copy at all. Most lists
-         * take this path -- they average about a kilobyte. */
-        src = (const uint8_t *)host_ptr(addr | 0x80000000u);
-    } else {
-        if (size > s_dl_cap[d]) {              /* spans pages: stage a copy */
-            uint8_t *n = realloc(s_dl_buf[d], size);
-            if (!n)
-                return;
-            s_dl_buf[d] = n;
-            s_dl_cap[d] = size;
-        }
-        guest_read(s_dl_buf[d], addr | 0x80000000u, size);
-        src = s_dl_buf[d];
-    }
+    /* Pages of guest memory are not next to each other in the host's. A list
+     * over several is read a page at a time, and the parser puts together the
+     * command split between two. It used to be copied to the heap first, and
+     * dropped if there was no room: on an Old 3DS, whose heap soon has no
+     * 31 KiB in one piece, that was the grass of the world 1 map. */
+    uint32_t n = 0x10000 - (addr & 0xFFFF);
+    if (n > size)
+        n = size;
+    const uint8_t *src = (const uint8_t *)host_ptr(addr | 0x80000000u);
 #ifdef __3DS__
-    if (gfx_draw_list(addr, src, size))
+    if (gfx_draw_list(addr, src, size, n))
         return;
 #endif
-    Parser *dl = &s_dl_parser[d];
+    Parser *dl = &s_dl_parser[s_depth];
     dl->len = 0;                 /* reset the stream state, keep the payload buffer */
     dl->payload_len = 0;
     dl->payload_need = 0;
     dl->skip = 0;
     s_depth++;
-    parse_bytes(dl, src, size);
+    for (;;) {
+        parse_bytes(dl, src, n);
+        addr += n;
+        size -= n;
+        if (!size)
+            break;
+        n = size < 0x10000 ? size : 0x10000;
+        src = (const uint8_t *)host_ptr(addr | 0x80000000u);
+    }
     s_depth--;
 }
 
@@ -367,8 +361,18 @@ static void parse_bytes(Parser *p, const uint8_t *data, uint32_t n)
                 continue;
             }
             if (p->payload_need > p->payload_cap) {
+                free(p->payload);             /* nothing in it yet */
                 p->payload_cap = p->payload_need + 4096;
-                p->payload = realloc(p->payload, p->payload_cap);
+                p->payload = malloc(p->payload_cap);
+                if (!p->payload) {
+                    static int told;
+                    if (!told++)
+                        rt_log("GX: no memory for %lu bytes of a command, skipped", (unsigned long)p->payload_need);
+                    p->payload_cap = 0;
+                    p->skip = p->payload_need;
+                    p->payload_need = 0;
+                    continue;
+                }
             }
             if (k > n)
                 k = n;

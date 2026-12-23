@@ -27,6 +27,7 @@ static uint16_t s_vi_di[4][2];      /* display interrupt registers */
 static uint64_t s_next_retrace_us;
 static uint32_t s_retrace_count;
 static uint32_t s_fifo_base, s_fifo_end, s_fifo_wptr;
+static uint32_t s_wg_room;      /* FIFO bytes that can go straight to the ring, see wg_refill() */
 static uint32_t s_unknown_logged;
 static uint32_t s_stat_gx_bytes, s_stat_draw_done, s_stat_tokens, s_stat_vi_irq;
 
@@ -355,18 +356,61 @@ static void fifo_put(const uint8_t *b, uint32_t n)
         gx_put(b, n);
 }
 
-void gx_fifo_write8(uint8_t v) { fifo_put(&v, 1); }
+/* Nearly every write the game makes goes to the GPU's own FIFO, a few bytes
+ * at a time and some ten thousand times a frame. Those need no copy in guest
+ * memory, which nobody reads back: they go straight to the ring. s_wg_room is
+ * how many more bytes can do so before the end of the guest's FIFO, the end of
+ * the ring, its reader or a publish has to be looked at. fifo_put() handles
+ * the write that runs into one of those, and this measures the room again. */
+static void wg_refill(void)
+{
+    s_wg_room = 0;
+    if (s_gx_threaded <= 0 || !s_ring || !s_cp_base || !gp_linked() || !s_fifo_end)
+        return;
+    uint32_t w = s_fifo_wptr & 0x1BFFFFFFu, base = s_fifo_base & 0x1BFFFFFFu;
+    uint32_t end = s_fifo_end & 0x1BFFFFFFu;
+    if (w < base || w >= end)
+        return;
+    uint32_t room = end - w, used = s_ring_wl - s_ring_w, k;
+    if ((k = RING_SIZE - s_ring_wl % RING_SIZE) < room) room = k;
+    if ((k = RING_SIZE - (s_ring_wl - s_ring_r)) < room) room = k;
+    if ((k = used < PUBLISH_CHUNK ? PUBLISH_CHUNK - used : 0) < room) room = k;
+    s_wg_room = room;
+}
+
+/* n is 1, 2 or 4 and p the value as big-endian bytes */
+#define WG_FAST(n, T, be) \
+    if (s_wg_room >= (n)) { \
+        T v_ = (be); \
+        memcpy(s_ring + s_ring_wl % RING_SIZE, &v_, (n)); \
+        s_ring_wl += (n); \
+        s_fifo_wptr += (n); \
+        s_stat_gx_bytes += (n); \
+        s_wg_room -= (n); \
+        return; \
+    }
+
+void gx_fifo_write8(uint8_t v)
+{
+    WG_FAST(1, uint8_t, v)
+    fifo_put(&v, 1);
+    wg_refill();
+}
 
 void gx_fifo_write16(uint16_t v)
 {
+    WG_FAST(2, uint16_t, bswap16(v))
     uint8_t b[2] = {(uint8_t)(v >> 8), (uint8_t)v};
     fifo_put(b, 2);
+    wg_refill();
 }
 
 void gx_fifo_write32(uint32_t v)
 {
+    WG_FAST(4, uint32_t, bswap32(v))
     uint8_t b[4] = {(uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v};
     fifo_put(b, 4);
+    wg_refill();
 }
 
 /* ---------------------------------------------------------- register I/O */
@@ -452,9 +496,9 @@ static void reg_write32(uint32_t a, uint32_t v)
     if (is_pi(a)) {
         switch (reg_off(a) & 0xFFF) {
         case 0x004: s_pi_mask = v; rt_raise(); return;
-        case 0x00C: s_fifo_base = v; return;
-        case 0x010: s_fifo_end = v; return;
-        case 0x014: s_fifo_wptr = v & 0x3FFFFFFF; return;
+        case 0x00C: s_fifo_base = v; s_wg_room = 0; return;
+        case 0x010: s_fifo_end = v; s_wg_room = 0; return;
+        case 0x014: s_fifo_wptr = v & 0x3FFFFFFF; s_wg_room = 0; return;
         }
         return;
     }
@@ -518,6 +562,7 @@ static void reg_write16(uint32_t a, uint16_t v)
         uint32_t o = (reg_off(a) & 0x7F) >> 1;
         s_cp_regs[o] = v;
         s_cp_base = (uint32_t)s_cp_regs[0x22 >> 1] << 16 | s_cp_regs[0x20 >> 1];
+        s_wg_room = 0;
         s_cp_end = (uint32_t)s_cp_regs[0x26 >> 1] << 16 | s_cp_regs[0x24 >> 1];
         st16(a, v);
         return;
@@ -585,4 +630,15 @@ void mmio_stf32(uint32_t a, double v)
     uint32_t u;
     memcpy(&u, &f, 4);
     mmio_st32(a, u);
+}
+
+/* the same, where the translator knows the address is the FIFO's */
+void wg_st8(uint8_t v)   { gx_fifo_write8(v); }
+void wg_st16(uint16_t v) { gx_fifo_write16(v); }
+void wg_st32(uint32_t v) { gx_fifo_write32(v); }
+void wg_stf32(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    gx_fifo_write32(u);
 }

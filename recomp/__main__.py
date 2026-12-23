@@ -16,7 +16,8 @@ import struct
 import time
 
 from .analyze import REL_BASE, Program, discover
-from .lift import lift_function
+from . import crflow
+from .lift import FunctionLifter
 from .sigdb import load_dsy, match_functions
 from .symbols import build_symbols
 
@@ -108,13 +109,24 @@ def main():
                       else f"void {n}(PPCContext *c);" for n in hle.values()})
     write_if_changed(os.path.join(args.out_dir, "ppc_funcs.h"), "\n".join(protos) + "\n")
 
+    lifters = [FunctionLifter(prog, f, starts, hle, returns_twice) for f in funcs]
+    bodies = {}
+    for f in lifters:
+        body = f.lift()
+        if body:
+            bodies[f.fn.start] = body
+    crflow.solve(bodies)
+    odd = [b for b in bodies.values() if b.livein & crflow.LOCAL & ~crflow.VARARGS or b.ret_need]
+    print(f"condition register: {len(odd)} functions pass bits to or from their caller, "
+          f"{sum(1 for b in bodies.values() if b.lost)} read bits after an indirect call")
+
     unimpl = 0
     for k in range(0, len(funcs), CHUNK):
         lines = ['#include "ppc_funcs.h"', ""]
-        for fn in funcs[k:k + CHUNK]:
-            if fn.start in names:
-                lines.append(f"/* {names[fn.start]} */")
-            body = lift_function(prog, fn, starts, hle, returns_twice)
+        for f in lifters[k:k + CHUNK]:
+            if f.fn.start in names:
+                lines.append(f"/* {names[f.fn.start]} */")
+            body = f.text(bodies.get(f.fn.start), bodies)
             unimpl += sum("ppc_unimplemented" in l for l in body)
             lines += body
         write_if_changed(os.path.join(args.out_dir, f"ppc_recomp_{k // CHUNK:03d}.c"),

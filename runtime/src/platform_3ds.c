@@ -30,8 +30,8 @@ void __real___system_allocateHeaps(void);
 void __wrap___system_allocateHeaps(void)
 {
     g_old3ds = OS_KernelConfig->app_memtype < 6;   /* 6, 7: 124 and 178 MiB, New 3DS only */
-    __ctru_heap_size = (g_old3ds ? 11 : 28) * 512 * 1024;
-    __ctru_linear_heap_size = (g_old3ds ? 20 : 80) * 512 * 1024;
+    __ctru_heap_size = (g_old3ds ? 9 : 28) * 512 * 1024;
+    __ctru_linear_heap_size = (g_old3ds ? 25 : 80) * 512 * 1024;
     __real___system_allocateHeaps();
 }
 

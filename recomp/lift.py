@@ -4,12 +4,9 @@ Every guest function becomes `void f_XXXXXXXX(PPCContext *c)`. Guest state lives
 in the context struct; memory goes through the big-endian accessors defined in
 runtime/include/ppc_context.h.
 """
-import re
-
+from . import crflow
 from .analyze import resolve_const
 from .ppc import mask
-
-CRB = ("lt", "gt", "eq", "so")
 
 
 def R(n):
@@ -30,23 +27,6 @@ def FU(n):
 
 def P1(n):
     return f"c->ps1[{n}]"
-
-
-def crbit(n):
-    return f"c->cr[{n >> 2}].{CRB[n & 3]}"
-
-
-# Statements whose emitted code hands the whole context to something that may
-# read or write the condition register.  A function holding CR fields in locals
-# flushes them before such a statement and re-reads them after it.
-CR_BOUNDARY = (
-    "ppc_call_indirect(", "rt_poll(", "ppc_trap(", "ppc_syscall(", "ppc_rfi(",
-    "ppc_unimplemented(", "ppc_fell_off(", "ppc_mtspr(", "ppc_mfspr(",
-    "ppc_mftb(", "ppc_lswi(", "ppc_stswi(", "ppc_psq_l(", "ppc_psq_st(",
-    "ppc_mtfsf(", "ppc_mtmsr(", "ppc_mcrfs(", "ppc_get_cr(", "ppc_set_cr(",
-    "rt_save_context(", "setjmp(",
-)
-CALL_RE = re.compile(r"\bf_[0-9A-F]{8}\(c\)")
 
 
 def h32(v):
@@ -70,92 +50,45 @@ class FunctionLifter:
         self.starts = func_starts
         self.overrides = overrides
         self.returns_twice = returns_twice
-        self.out = []
+        self.items = []             # see crflow.py
         self.has_setjmp = False
-        self.cr_used = set()
+        self.sum_temps = False      # needs t0, t1, t2
+        self.const_at = None, None  # last answer of const_base()
         self.hw_func = (SDK_RANGE[0] <= fn.start < SDK_RANGE[1] or
                         any(i.opcd == 15 and ((i.simm << 16) & 0xFE000000) == 0xCC000000
                             for i in fn.insns))
 
     # ------------------------------------------------------------------ utils
-    def emit(self, s):
-        self.out.append("\t" + s)
-
-    def crf(self, n):
-        """Lvalue for CR field n. The function holds it in a local; cr_fix()
-        either wires that up or substitutes the context back."""
-        self.cr_used.add(n)
-        return f"cr_{n}"
+    def emit(self, s, flow=None, arg=None):
+        self.items.append(("code", s, flow, arg))
 
     def crbit(self, n):
-        return f"{self.crf(n >> 2)}.{CRB[n & 3]}"
+        """Bit n of the condition register, in a text that crflow finishes."""
+        return f"@{n}@"
 
-    def cr_set(self, f, expr):
-        self.emit(f"{self.crf(f)} = {expr};")
+    def cr_set(self, f, lt, gt, eq, so="c->so"):
+        """Condition register field f; crflow drops the bits nothing reads."""
+        self.items.append(("set", tuple((4 * f + k, e) for k, e in enumerate((lt, gt, eq, so)))))
 
-    def cr_fix(self):
-        """Wire the CR locals up: flush them where the context becomes
-        observable and re-read them after. Returns the declarations."""
-        fields = sorted(self.cr_used)
-        if not fields:
-            return []
-        # Each boundary costs a flush and a re-read of every held field, so a
-        # function that calls out more often than it touches the condition
-        # register comes out worse: measured on tools/cg kernels, a
-        # compare-heavy leaf drops 26% of its instructions while a function
-        # that interleaves compares with calls grows 15%. Keep the locals only
-        # where they pay.
-        bound = [bool(CALL_RE.search(l) or any(t in l for t in CR_BOUNDARY))
-                 for l in self.out]
-        bounds = sum(bound)
-        # A write whose field is overwritten again before the next boundary or
-        # return never has to be materialized at all: that is what the local
-        # buys. A boundary costs one materialization back, because the field
-        # has to be packed into a word to be stored. This walks the statements
-        # in order rather than following the branches, so it can overcount the
-        # savings; it decides a heuristic, never correctness.
-        savable = 0
-        for n in fields:
-            live = False
-            for k, line in enumerate(self.out):
-                if bound[k] or line.strip().endswith("return;"):
-                    live = False
-                if f"cr_{n} = " in line:
-                    savable += live
-                    live = True
-        if self.has_setjmp or savable < bounds:
-            # Also: a local changed between setjmp and longjmp has an
-            # indeterminate value, so those functions always keep it in memory.
-            for k in range(len(self.out)):
-                for n in fields:
-                    self.out[k] = self.out[k].replace(f"cr_{n}", f"c->cr[{n}]")
-            return []
-        flush = " ".join(f"c->cr[{n}] = cr_{n};" for n in fields)
-        back = " ".join(f"cr_{n} = c->cr[{n}];" for n in fields)
-        out = []
-        for line in self.out:
-            body = line.strip()
-            if CALL_RE.search(body) or any(t in body for t in CR_BOUNDARY):
-                # a conditional boundary -- "if (cond) { f_X(c); return; }" --
-                # takes the flush inside the braces, so the path that does not
-                # branch pays nothing and keeps using the local
-                if body.startswith("if (") and body.endswith("}"):
-                    k = body.index("{") + 1
-                    out.append("\t" + body[:k] + " " + flush + " " +
-                               body[k:-1].strip() + " " + back + " }")
-                else:
-                    out += ["\t" + flush, line, "\t" + back]
-            elif body.endswith("return;"):
-                out += ["\t" + flush, line]
-            else:
-                out.append(line)
-        self.out = out
-        decl = ", ".join(f"cr_{n} = c->cr[{n}]" for n in fields)
-        return [f"\tcrf_t {decl};"]
+    def cr_cmp(self, f, a, b):
+        self.cr_set(f, f"{a} < {b}", f"{a} > {b}", f"{a} == {b}")
+
+    def cr_fcmp(self, f, a, b):
+        self.cr_set(f, f"{a} < {b}", f"{a} > {b}", f"{a} == {b}", f"isnan({a}) || isnan({b})")
+
+    def cr0(self, reg_expr):
+        self.cr_cmp(0, f"(int32_t){reg_expr}", "0")
+
+    def cr1(self):
+        self.cr_set(1, *(f"c->fpscr >> {n} & 1" for n in (31, 30, 29, 28)))
+
+    def carry(self, expr):
+        """XER.CA, dropped like the condition bits when nothing reads it."""
+        self.items.append(("set", ((crflow.CARRY, expr),)))
 
     def rc0(self, i, reg_expr):
         if i.rc:
-            self.cr_set(0, f"ppc_set_cr0_v({reg_expr}, c->so)")
+            self.cr0(reg_expr)
 
     def ea(self, i, update=False):
         if update:
@@ -165,28 +98,47 @@ class FunctionLifter:
     def eax(self, i):
         return f"({RA0(i.rA)} + c->r[{i.rB}])"
 
-    def mmio_base(self, i):
-        """True if the base register is a constant pointing at hardware regs
-        (e.g. GX inline writes to WGPIPE at 0xCC008000)."""
+    def const_base(self, i):
+        """Value of the base register, if it is a constant."""
         if i.rA == 0:
-            return False
+            return None
         # walk the section, not just this function: a split function keeps
         # its `lis rX,0xCC01` in the previous piece
-        stream, idx = self.prog.stream_at(i.addr)
-        v = resolve_const(stream, idx, i.rA, stop_at_return=True)
+        if i.addr != self.const_at[0]:
+            stream, idx = self.prog.stream_at(i.addr)
+            self.const_at = i.addr, resolve_const(stream, idx, i.rA, stop_at_return=True)
+        return self.const_at[1]
+
+    def mmio_base(self, i):
+        """True if the base register is a constant pointing at hardware regs."""
+        v = self.const_base(i)
         return v is not None and 0xCC000000 <= v < 0xCE000000
 
+    def wgpipe(self, i):
+        """True for a D-form access to the GX FIFO, 0xCC008000."""
+        v = self.const_base(i)
+        return v is not None and (v + i.d) & 0xFFFFFFF8 == 0xCC008000
+
     def call(self, target, ret_addr):
-        self.emit(f"c->lr = {h32(ret_addr)};")
+        if target in self.starts and target not in self.overrides and target not in self.returns_twice:
+            # nothing but reports reads it: see RT_LR in ppc_context.h
+            self.emit(f"RT_LR(c, {h32(ret_addr)});")
+        else:
+            self.emit(f"c->lr = {h32(ret_addr)};")
         if target in self.returns_twice:
             # OSSaveContext: the setjmp must live in this (caller's) frame so a
             # later OSLoadContext can resume here with r3 = 1.
             self.has_setjmp = True
             self.emit("if (setjmp(*rt_save_context(c))) {}")
         elif target in self.starts:
-            self.emit(f"f_{target:08X}(c);")
+            self.emit(f"{self.fname(target)}(c);", "call", target)
         else:
-            self.emit(f"ppc_call_indirect(c, {h32(target)});")
+            self.emit(f"ppc_call_indirect(c, {h32(target)});", "call")
+
+    def fname(self, target):
+        """C name to call a function by: its replacement, if it has one."""
+        o = self.overrides.get(target, "")
+        return o if o and not o.startswith("wrap:") else f"f_{target:08X}"
 
     def is_spin_loop(self, i):
         """Backward branch over a body without stores or calls: a busy-wait on
@@ -208,13 +160,14 @@ class FunctionLifter:
         return True
 
     def tail(self, target, cond=None):
+        some = cond is not None
         if self.fn.contains(target) and target in self.fn.labels:
-            jump = f"goto L_{target:08X};"
+            jump, flow, arg = f"goto L_{target:08X};", "goto", (target, some)
         elif target in self.starts:
-            jump = f"{{ f_{target:08X}(c); return; }}"
+            jump, flow, arg = f"{{ {self.fname(target)}(c); return; }}", "tail", (target, some)
         else:
-            jump = f"{{ ppc_call_indirect(c, {h32(target)}); return; }}"
-        self.emit(jump if cond is None else f"if ({cond}) {jump}")
+            jump, flow, arg = f"{{ ppc_call_indirect(c, {h32(target)}); return; }}", "tail", (None, some)
+        self.emit(f"if ({cond}) {jump}" if some else jump, flow, arg)
 
     def bcond(self, i):
         """C expression for the BO/BI condition (decrements CTR if needed)."""
@@ -237,12 +190,12 @@ class FunctionLifter:
         return f"void f_{self.fn.start:08X}({q}) {{"
 
     def lift(self):
+        """First half: the function as items, or None if it is replaced."""
         fn = self.fn
-        override = self.overrides.get(fn.start, "")
-        wrap = override[5:] if override.startswith("wrap:") else None
-        if override and not wrap:
-            return [self.header(), f"\tRT_TRACE({h32(fn.start)});",
-                    f"\t{override}(c);", "}", ""]
+        self.override = self.overrides.get(fn.start, "")
+        self.wrap = self.override[5:] if self.override.startswith("wrap:") else None
+        if self.override and not self.wrap:
+            return None
         self.emit(f"RT_TRACE({h32(fn.start)});")
         # trim trailing padding after the last block-ending instruction
         insns = fn.insns
@@ -251,24 +204,35 @@ class FunctionLifter:
             last -= 1
         for i in insns[:last]:
             if i.addr in fn.labels:
-                self.out.append(f"L_{i.addr:08X}:;")
+                self.items.append(("label", i.addr))
             try:
                 self.insn(i)
             except Unhandled:
                 self.emit(f"ppc_unimplemented(c, {h32(i.addr)}, {h32(i.w)});")
         if last == 0 or not insns[last - 1].ends_block:
             if fn.end in self.starts:
-                self.emit(f"f_{fn.end:08X}(c);")
+                self.emit(f"{self.fname(fn.end)}(c);", "tail", (fn.end, False))
             else:
                 self.emit(f"ppc_fell_off(c, {h32(fn.end)});")
-        decls = self.cr_fix()
-        body = [self.header()] + decls + self.out + ["}", ""]
-        if wrap:
+        # labels in the padding that was cut off
+        self.items += [("label", i.addr) for i in insns[last:] if i.addr in fn.labels]
+        return crflow.Body(self.items, self.has_setjmp)
+
+    def text(self, body, bodies):
+        """Second half, once crflow.solve() knows every function."""
+        name = f"f_{self.fn.start:08X}"
+        if body is None:
+            return [self.header(), f"\tRT_TRACE({h32(self.fn.start)});",
+                    f"\t{self.override}(c);", "}", ""]
+        decls, lines = crflow.render(body, bodies)
+        if self.sum_temps:
+            decls.append("\tuint32_t t0, t1, t2;")
+        out = [self.header()] + decls + lines + ["}", ""]
+        if self.wrap:
             # the recompiled body moves to g_XXXXXXXX; the hook decides when to run it
-            name = f"f_{fn.start:08X}"
-            body[0] = "static " + body[0].replace(name, "g" + name[1:], 1)
-            body += [f"void {name}(PPCContext *c) {{", f"\t{wrap}(c, (void (*)(PPCContext *))g{name[1:]});", "}", ""]
-        return body
+            out[0] = "static " + out[0].replace(name, "g" + name[1:], 1)
+            out += [f"void {name}(PPCContext *c) {{", f"\t{self.wrap}(c, (void (*)(PPCContext *))g{name[1:]});", "}", ""]
+        return out
 
     def insn(self, i):
         op = i.opcd
@@ -306,40 +270,39 @@ class FunctionLifter:
         if xo == 16:            # bclr
             cond = self.bcond(i)
             if i.lk:
-                self.emit(f"if ({cond or '1'}) {{ uint32_t t = c->lr; c->lr = {h32(i.addr + 4)}; ppc_call_indirect(c, t); }}")
+                self.emit(f"if ({cond or '1'}) {{ uint32_t t = c->lr; c->lr = {h32(i.addr + 4)}; ppc_call_indirect(c, t); }}", "call")
             else:
-                self.emit("return;" if cond is None else f"if ({cond}) return;")
+                self.emit("return;" if cond is None else f"if ({cond}) return;", "ret", cond is not None)
         elif xo == 528:         # bcctr
             cond = None if i.BO & 0x10 else self.bcond(i)
             if i.lk:
-                self.emit(f"if ({cond or '1'}) {{ c->lr = {h32(i.addr + 4)}; ppc_call_indirect(c, c->ctr); }}")
+                self.emit(f"if ({cond or '1'}) {{ c->lr = {h32(i.addr + 4)}; ppc_call_indirect(c, c->ctr); }}", "call")
                 return
             jt = self.fn.jump_tables.get(i.addr)
-            body = []
-            if jt:
-                body.append("switch (c->ctr) {")
-                for t in sorted(set(jt)):
-                    body.append(f"case {h32(t)}: goto L_{t:08X};")
-                body.append("}")
-            body.append("ppc_call_indirect(c, c->ctr); return;")
             if cond:
                 self.emit(f"if ({cond}) {{")
-            for b in body:
-                self.emit(b)
+            if jt:
+                self.emit("switch (c->ctr) {")
+                for t in sorted(set(jt)):
+                    self.emit(f"case {h32(t)}: goto L_{t:08X};", "goto", (t, True))
+                self.emit("}")
+            self.emit("ppc_call_indirect(c, c->ctr); return;", "tail", (None, bool(cond)))
             if cond:
                 self.emit("}")
         elif xo == 0:           # mcrf
-            self.emit(f"{self.crf(i.crfD)} = {self.crf(i.crfS)};")
+            self.cr_set(i.crfD, *(self.crbit(4 * i.crfS + k) for k in range(4)))
         elif xo in (33, 129, 193, 225, 257, 289, 417, 449):
-            a, b, d = self.crbit(i.rA), self.crbit(i.rB), self.crbit(i.rD)
+            a, b = self.crbit(i.rA), self.crbit(i.rB)
             expr = {33: f"!({a} | {b})", 129: f"{a} & !{b}", 193: f"{a} ^ {b}",
                     225: f"!({a} & {b})", 257: f"{a} & {b}", 289: f"!({a} ^ {b})",
                     417: f"{a} | !{b}", 449: f"{a} | {b}"}[xo]
-            self.emit(f"{d} = {expr};")
+            if i.rA == i.rB and xo in (193, 289):       # crclr, crset
+                expr = "0" if xo == 193 else "1"
+            self.items.append(("set", ((i.rD, expr),)))
         elif xo == 150:         # isync
             pass
         elif xo == 50:          # rfi
-            self.emit("ppc_rfi(c); return;")
+            self.emit("ppc_rfi(c); return;", "ret", False)
         else:
             raise Unhandled
 
@@ -354,19 +317,21 @@ class FunctionLifter:
         self.emit(f"{R(i.rD)} = (uint32_t)((int32_t){R(i.rA)} * {i.simm});")
 
     def op8(self, i):
-        self.emit(f"{{ uint32_t a = {R(i.rA)}; {R(i.rD)} = {h32(i.simm)} - a; "
-                  f"c->ca = ((uint64_t)(uint32_t)~a + {h32(i.simm)} + 1) >> 32; }}")
+        # no borrow: read before rD, which can be the same register
+        self.carry(f"{R(i.rA)} <= {h32(i.simm)}")
+        self.emit(f"{R(i.rD)} = {h32(i.simm)} - {R(i.rA)};")
 
     def op10(self, i):
-        self.cr_set(i.crfD, f"ppc_cmpl_v({R(i.rA)}, {h32(i.uimm)}, c->so)")
+        self.cr_cmp(i.crfD, R(i.rA), h32(i.uimm))
 
     def op11(self, i):
-        self.cr_set(i.crfD, f"ppc_cmp_v((int32_t){R(i.rA)}, {i.simm}, c->so)")
+        self.cr_cmp(i.crfD, f"(int32_t){R(i.rA)}", i.simm)
 
     def op12(self, i, rec=False):
-        self.emit(f"{{ uint32_t a = {R(i.rA)}; {R(i.rD)} = a + {h32(i.simm)}; c->ca = {R(i.rD)} < a; }}")
+        self.emit(f"{R(i.rD)} = {R(i.rA)} + {h32(i.simm)};")
+        self.carry(f"{R(i.rD)} < {h32(i.simm)}")
         if rec:
-            self.cr_set(0, f"ppc_set_cr0_v({R(i.rD)}, c->so)")
+            self.cr0(R(i.rD))
 
     def op13(self, i):
         self.op12(i, True)
@@ -409,11 +374,11 @@ class FunctionLifter:
 
     def op28(self, i):
         self.emit(f"{R(i.rA)} = {R(i.rS)} & {h32(i.uimm)};")
-        self.cr_set(0, f"ppc_set_cr0_v({R(i.rA)}, c->so)")
+        self.cr0(R(i.rA))
 
     def op29(self, i):
         self.emit(f"{R(i.rA)} = {R(i.rS)} & {h32(i.uimm << 16)};")
-        self.cr_set(0, f"ppc_set_cr0_v({R(i.rA)}, c->so)")
+        self.cr0(R(i.rA))
 
     # ---- loads / stores (D-form)
     def acc(self, fn, i=None):
@@ -449,6 +414,9 @@ class FunctionLifter:
             self.emit(f"{R(i.rD)} = {sign_cast}{fn}({ea});")
 
     def _store(self, i, fn, val, update=False, ea=None):
+        if not update and not ea and fn in ("st8", "st16", "st32", "stf32") and self.wgpipe(i):
+            self.emit(f"wg_{fn}({'(float)' if fn == 'stf32' else ''}{val});")
+            return
         fn = self.acc(fn, i)
         args = None if (update or ea) else self.dform(i)
         if args:
@@ -515,15 +483,18 @@ class FunctionLifter:
         upd = f" c->r[{update_ra}] = ea;" if update_ra is not None else ""
         if store:
             # checked: GX matrix uploads psq_st into the write-gather pipe
-            second = "" if w else f" chk_stf32(ea + 4, {P1(frn)});"
-            fast = f"chk_stf32(ea, {F(frn)});{second}"
+            fast = (f"chk_stf32(ea, {F(frn)});" if w else
+                    f"chk_stf32x2(ea, {F(frn)}, {P1(frn)});")
             cond = f"!(c->gqr[{gqr}] & 4u)"
             slow = f"ppc_psq_st(c, ea, {w}, {gqr}, {frn});"
         else:
             fast = f"{F(frn)} = ldf32(ea); {P1(frn)} = {'1.0' if w else 'ldf32(ea + 4)'};"
             cond = f"!(c->gqr[{gqr}] & 0x40000u)"
             slow = f"ppc_psq_l(c, ea, {w}, {gqr}, {frn});"
-        self.emit(f"{{ uint32_t ea = {ea}; if ({cond}) {{ {fast} }} else {slow}{upd} }}")
+        if gqr == 0:        # always 0, "float": the SDK sets it once, at start
+            self.emit(f"{{ uint32_t ea = {ea}; {fast}{upd} }}")
+        else:
+            self.emit(f"{{ uint32_t ea = {ea}; if ({cond}) {{ {fast} }} else {slow}{upd} }}")
 
     def op56(self, i):
         self._psq(False, f"({RA0(i.rA)} + {i.ps_d})", i.ps_w, i.ps_i, i.rD)
@@ -556,8 +527,6 @@ class FunctionLifter:
             26: f"{R(a)} = ppc_clz({R(s)});",
             922: f"{R(a)} = (uint32_t)(int16_t){R(s)};",
             954: f"{R(a)} = (uint32_t)(int8_t){R(s)};",
-            792: f"{R(a)} = ppc_sraw(c, {R(s)}, {R(b)});",
-            824: f"{R(a)} = ppc_sraw(c, {R(s)}, {i.sh});",
         }
         arith_ops = {
             266: f"{R(d)} = {R(a)} + {R(b)};",
@@ -568,14 +537,6 @@ class FunctionLifter:
             11: f"{R(d)} = (uint32_t)(((uint64_t){R(a)} * {R(b)}) >> 32);",
             491: f"{R(d)} = ppc_divw({R(a)}, {R(b)});",
             459: f"{R(d)} = {R(b)} ? {R(a)} / {R(b)} : 0;",
-            10: f"{{ uint64_t t = (uint64_t){R(a)} + {R(b)}; {R(d)} = (uint32_t)t; c->ca = t >> 32; }}",
-            8: f"{{ uint64_t t = (uint64_t)(uint32_t)~{R(a)} + {R(b)} + 1; {R(d)} = (uint32_t)t; c->ca = t >> 32; }}",
-            138: f"{{ uint64_t t = (uint64_t){R(a)} + {R(b)} + c->ca; {R(d)} = (uint32_t)t; c->ca = t >> 32; }}",
-            136: f"{{ uint64_t t = (uint64_t)(uint32_t)~{R(a)} + {R(b)} + c->ca; {R(d)} = (uint32_t)t; c->ca = t >> 32; }}",
-            202: f"{{ uint64_t t = (uint64_t){R(a)} + c->ca; {R(d)} = (uint32_t)t; c->ca = t >> 32; }}",
-            200: f"{{ uint64_t t = (uint64_t)(uint32_t)~{R(a)} + c->ca; {R(d)} = (uint32_t)t; c->ca = t >> 32; }}",
-            234: f"{{ uint64_t t = (uint64_t){R(a)} + c->ca + 0xFFFFFFFFu; {R(d)} = (uint32_t)t; c->ca = t >> 32; }}",
-            232: f"{{ uint64_t t = (uint64_t)(uint32_t)~{R(a)} + c->ca + 0xFFFFFFFFu; {R(d)} = (uint32_t)t; c->ca = t >> 32; }}",
         }
         if xo in simple:
             self.emit(simple[xo])
@@ -583,6 +544,28 @@ class FunctionLifter:
             return
         if arith in arith_ops and (arith == xo or arith not in (11, 75)):
             self.emit(arith_ops[arith])
+            self.rc0(i, R(d))
+            return
+        if xo in (792, 824):    # sraw, srawi
+            n = R(b) if xo == 792 else i.sh
+            self.carry(f"ppc_sraw_ca({R(s)}, {n})")
+            self.emit(f"{R(a)} = ppc_sraw({R(s)}, {n});" if xo == 792 else
+                      f"{R(a)} = (uint32_t)((int32_t){R(s)} >> {n});")
+            self.rc0(i, R(a))
+            return
+        # addc, subfc, adde, subfe, addze, subfze, addme, subfme
+        x, y, k = {10: (R(a), R(b), 0), 8: (f"~{R(a)}", R(b), 1),
+                   138: (R(a), R(b), None), 136: (f"~{R(a)}", R(b), None),
+                   202: (R(a), "0u", None), 200: (f"~{R(a)}", "0u", None),
+                   234: (R(a), "0xFFFFFFFFu", None), 232: (f"~{R(a)}", "0xFFFFFFFFu", None),
+                   }.get(arith, (None, None, None))
+        if x:
+            k = self.crbit(crflow.CARRY) if k is None else k
+            # the sum of two registers and a carry, kept until the carry is out
+            self.emit(f"t0 = {x}; t1 = {y}; t2 = {k};")
+            self.emit(f"{R(d)} = t0 + t1 + t2;")
+            self.carry("((uint64_t)t0 + t1 + t2) >> 32")
+            self.sum_temps = True
             self.rc0(i, R(d))
             return
         X = self.eax(i)
@@ -608,7 +591,8 @@ class FunctionLifter:
             fn, val = stores[xo]
             self.emit(f"{self.acc(fn)}({X}, {val});")
         elif xo == 150:         # stwcx.
-            self.emit(f"st32({X}, {R(s)}); {self.crf(0)} = ppc_cr_v(0, 0, 1, c->so);")
+            self.emit(f"st32({X}, {R(s)});")
+            self.cr_set(0, "0", "0", "1")
         elif xo in stores_u:
             fn, val = stores_u[xo]
             self.emit(f"{{ uint32_t ea = {X}; {self.acc(fn)}(ea, {val}); c->r[{a}] = ea; }}")
@@ -621,26 +605,29 @@ class FunctionLifter:
         elif xo == 631:
             self._lfd(i, X, True, indexed=True)
         elif xo == 0:
-            self.cr_set(i.crfD, f"ppc_cmp_v((int32_t){R(a)}, (int32_t){R(b)}, c->so)")
+            self.cr_cmp(i.crfD, f"(int32_t){R(a)}", f"(int32_t){R(b)}")
         elif xo == 32:
-            self.cr_set(i.crfD, f"ppc_cmpl_v({R(a)}, {R(b)}, c->so)")
+            self.cr_cmp(i.crfD, R(a), R(b))
         elif xo == 339:
-            self.emit(self.mfspr(d, i.spr))
+            self.emit(self.mfspr(d, i.spr), "getcr" if i.spr == 1 else None)
         elif xo == 467:
-            self.emit(self.mtspr(s, i.spr))
+            self.emit(self.mtspr(s, i.spr), *(("setcr", 1 << crflow.CARRY) if i.spr == 1 else ()))
         elif xo == 371:
             self.emit(f"{R(d)} = ppc_mftb(c, {i.spr});")
         elif xo == 19:
-            self.emit(f"{R(d)} = ppc_get_cr(c);")
+            self.emit(f"{R(d)} = ppc_get_cr(c);", "getcr")
         elif xo == 144:
-            self.emit(f"ppc_set_cr(c, {R(s)}, 0x{(i.w >> 12) & 0xFF:02X});")
+            fields = (i.w >> 12) & 0xFF
+            self.emit(f"ppc_set_cr(c, {R(s)}, 0x{fields:02X});", "setcr",
+                      sum(0xF << 4 * n for n in range(8) if fields & 0x80 >> n))
         elif xo == 83:
             self.emit(f"{R(d)} = c->msr;")
         elif xo == 146:
             self.emit(f"ppc_mtmsr(c, {R(s)});")
         elif xo == 512:
-            self.emit(f"{self.crf(i.crfD)} = ppc_cr_v(c->so, c->ov, c->ca, 0); "
-                      f"c->so = c->ov = c->ca = 0;")
+            self.cr_set(i.crfD, "c->so", "c->ov", self.crbit(crflow.CARRY), "0")
+            self.emit("c->so = c->ov = 0;")
+            self.carry("0")
         elif xo == 1014:
             self.emit(f"ppc_dcbz({X});")
         elif xo in (54, 86, 246, 278, 470, 982, 598, 854, 306, 566):
@@ -686,7 +673,7 @@ class FunctionLifter:
         else:
             self.emit(f"{F(d)} = {expr};")
         if i.rc:
-            self.cr_set(1, "ppc_cr_bits_v(c->fpscr >> 28)")
+            self.cr1()
 
     def _fp_arith(self, i, single):
         a, b, cc = F(i.rA), F(i.rB), F(i.rC)
@@ -713,7 +700,7 @@ class FunctionLifter:
         if xo & 0x10 and self._fp_arith(i, False):
             return
         if xo in (0, 32):
-            self.cr_set(i.crfD, f"ppc_fcmp_v({F(i.rA)}, {F(b)})")
+            self.cr_fcmp(i.crfD, F(i.rA), F(b))
         elif xo == 12:
             self.emit(f"{F(d)} = {P1(d)} = (double)(float){F(b)};")
         elif xo in (14, 15):
@@ -738,11 +725,11 @@ class FunctionLifter:
             sh = (7 - i.crfD) * 4
             self.emit(f"c->fpscr = (c->fpscr & ~(0xFu << {sh})) | ({(i.w >> 12) & 0xF}u << {sh});")
         elif xo == 64:
-            self.emit(f"ppc_mcrfs(c, {i.crfD}, {i.crfS});")
+            self.emit(f"ppc_mcrfs(c, {i.crfD}, {i.crfS});", "setcr", 0xF << 4 * i.crfD)
         else:
             raise Unhandled
         if i.rc and xo not in (0, 32, 64):
-            self.cr_set(1, "ppc_cr_bits_v(c->fpscr >> 28)")
+            self.cr1()
 
     # ---- paired singles (opcode 4)
     def op4(self, i):
@@ -757,7 +744,7 @@ class FunctionLifter:
         pair = None
         if xo10 in (0, 32, 64, 96):
             v = (A0, B0) if xo10 in (0, 32) else (A1, B1)
-            self.cr_set(i.crfD, f"ppc_fcmp_v({v[0]}, {v[1]})")
+            self.cr_fcmp(i.crfD, *v)
             return
         if xo10 == 40:
             pair = (f"-{B0}", f"-{B1}")
@@ -806,8 +793,13 @@ class FunctionLifter:
         cast = "(double)(float)" if rnd else ""
         self.emit(f"{{ double t0 = {cast}({pair[0]}), t1 = {cast}({pair[1]}); {F(d)} = t0; {P1(d)} = t1; }}")
         if i.rc:
-            self.cr_set(1, "ppc_cr_bits_v(c->fpscr >> 28)")
+            self.cr1()
 
 
 def lift_function(prog, fn, starts, overrides, returns_twice=()):
-    return FunctionLifter(prog, fn, starts, overrides, returns_twice).lift()
+    """One function by itself; nothing is known of the ones it calls."""
+    f = FunctionLifter(prog, fn, starts, overrides, returns_twice)
+    body = f.lift()
+    bodies = {fn.start: body} if body else {}
+    crflow.solve(bodies)
+    return f.text(body, bodies)

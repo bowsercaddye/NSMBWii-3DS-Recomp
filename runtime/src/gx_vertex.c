@@ -92,7 +92,7 @@ static void rd_u16(const uint8_t *p, float scale, int n, float *out)
     for (int i = 0; i < n; i++) {
         uint16_t h;
         memcpy(&h, p + 2 * i, 2);
-        out[i] = __builtin_bswap16(h) * scale;
+        out[i] = bswap16(h) * scale;
     }
 }
 
@@ -101,7 +101,7 @@ static void rd_s16(const uint8_t *p, float scale, int n, float *out)
     for (int i = 0; i < n; i++) {
         uint16_t h;
         memcpy(&h, p + 2 * i, 2);
-        out[i] = (int16_t)__builtin_bswap16(h) * scale;
+        out[i] = (int16_t)bswap16(h) * scale;
     }
 }
 
@@ -111,7 +111,7 @@ static void rd_f32(const uint8_t *p, float scale, int n, float *out)
     for (int i = 0; i < n; i++) {
         uint32_t w;
         memcpy(&w, p + 4 * i, 4);
-        out[i] = gx_xf_float(__builtin_bswap32(w));
+        out[i] = gx_xf_float(bswap32(w));
     }
 }
 

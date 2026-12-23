@@ -92,6 +92,10 @@ extern int g_world_map;                  /* map_still.c */
 
 static uint32_t intro_skip(uint32_t frame, uint32_t in)
 {
+#ifndef __3DS__
+    (void)frame; (void)in;               /* a PC is quick enough to watch it */
+    return 0;
+#else
     static int n = -1, done;
     /* The opening is over once the world map runs, and once somebody is
      * playing. A on the map opens "View Map", so at a few frames a second the
@@ -134,6 +138,7 @@ static uint32_t intro_skip(uint32_t frame, uint32_t in)
     if ((frame % 10) >= 3)               /* 3 frames down, 7 up: one clean edge */
         return 0;
     return WPAD_A | WPAD_2 | (frame < INTRO_PLUS_UNTIL ? WPAD_PLUS : 0);
+#endif
 }
 
 /* Blind autoplay, for testing that levels can be completed at all when no

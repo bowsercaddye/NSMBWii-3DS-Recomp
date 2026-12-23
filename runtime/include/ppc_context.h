@@ -11,6 +11,7 @@
 #define bswap16(x) _byteswap_ushort(x)
 #define bswap32(x) _byteswap_ulong(x)
 #define bswap64(x) _byteswap_uint64(x)
+#define __builtin_popcount(x) ((int)__popcnt(x))
 static __forceinline uint32_t ppc_clz(uint32_t v) { unsigned long i; return _BitScanReverse(&i, v) ? 31 - i : 32; }
 #define RT_INLINE static __forceinline
 #else
@@ -129,6 +130,11 @@ void mmio_st32(uint32_t a, uint32_t v);
 void mmio_st64(uint32_t a, uint64_t v);
 void mmio_stf32(uint32_t a, double v);
 double mmio_ldf32(uint32_t a);
+/* the GX write-gather pipe, 0xCC008000 */
+void wg_st8(uint8_t v);
+void wg_st16(uint16_t v);
+void wg_st32(uint32_t v);
+void wg_stf32(float v);
 
 /* Checked accessors, used in functions that compute hardware addresses at
  * runtime (0xCC000000-0xCDFFFFFF go to the register emulation). */
@@ -147,6 +153,10 @@ CHK_FN void chk_st16(uint32_t a, uint16_t v) { if (IS_HW(a)) mmio_st16(a, v); el
 CHK_FN void chk_st32(uint32_t a, uint32_t v) { if (IS_HW(a)) mmio_st32(a, v); else st32(a, v); }
 CHK_FN void chk_st64(uint32_t a, uint64_t v) { if (IS_HW(a)) mmio_st64(a, v); else st64(a, v); }
 CHK_FN void chk_stf32(uint32_t a, double v)  { if (IS_HW(a)) mmio_stf32(a, v); else stf32(a, v); }
+/* psq_st of an unquantized pair: one check for both halves */
+CHK_FN void chk_stf32x2(uint32_t a, double v, double w) {
+    if (IS_HW(a)) { mmio_stf32(a, v); mmio_stf32(a + 4, w); } else { stf32(a, v); stf32(a + 4, w); }
+}
 /* the same, with the displacement kept apart; see host_ptr_o */
 CHK_FN uint32_t chk_ld8_o(uint32_t b, int32_t o)  { uint32_t a = b + (uint32_t)o; return IS_HW(a) ? mmio_ld8(a)  : ld8_o(b, o); }
 CHK_FN uint32_t chk_ld16_o(uint32_t b, int32_t o) { uint32_t a = b + (uint32_t)o; return IS_HW(a) ? mmio_ld16(a) : ld16_o(b, o); }
@@ -221,12 +231,13 @@ static inline void ppc_set_cr(PPCContext *c, uint32_t v, uint32_t fxm) {
 static inline uint32_t ppc_get_xer(PPCContext *c) { return c->so << 31 | c->ov << 30 | c->ca << 29; }
 static inline void ppc_set_xer(PPCContext *c, uint32_t v) { c->so = v >> 31 & 1; c->ov = v >> 30 & 1; c->ca = v >> 29 & 1; }
 
-static inline uint32_t ppc_sraw(PPCContext *c, uint32_t s, uint32_t n) {
-    int32_t v = (int32_t)s;
-    if (n & 0x20) { c->ca = v < 0; return v < 0 ? 0xFFFFFFFFu : 0; }
-    n &= 31;
-    c->ca = v < 0 && n && (s & ((1u << n) - 1));
-    return (uint32_t)(v >> n);
+/* shift right algebraic, and the carry it leaves: ones shifted out of a
+ * negative number */
+RT_INLINE uint32_t ppc_sraw(uint32_t s, uint32_t n) {
+    return (uint32_t)((int32_t)s >> (n & 0x20 ? 31 : n & 31));
+}
+RT_INLINE uint32_t ppc_sraw_ca(uint32_t s, uint32_t n) {
+    return (int32_t)s < 0 && (n & 0x20 || (s & ((1u << (n & 31)) - 1)));
 }
 static inline uint32_t ppc_divw(uint32_t a, uint32_t b) {
     if (b == 0 || (a == 0x80000000u && b == 0xFFFFFFFFu)) return ((int32_t)a < 0 && b == 0) ? 0xFFFFFFFFu : 0;
@@ -269,6 +280,17 @@ extern uint32_t g_trace_pos;
 #define RT_TRACE(a) (g_trace_ring[g_trace_pos++ & 1023] = (a))
 #else
 #define RT_TRACE(a) ((void)0)
+#endif
+
+/* The return address of a call from one recompiled function to another. The C
+ * return does the returning; what is left of it is a guest stack that names
+ * the callers in a crash report, for a dozen bytes of code at each of 100,000
+ * calls. So it goes with the trace. Calls into the runtime (config/hle.txt)
+ * and indirect ones always set it. */
+#ifdef RT_NO_TRACE
+#define RT_LR(c, a) ((void)0)
+#else
+#define RT_LR(c, a) ((c)->lr = (a))
 #endif
 
 /* Implemented by the runtime. */

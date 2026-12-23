@@ -89,3 +89,46 @@ memset               wrap:ram_memset
 0x80169D90           wrap:map_MdlSetup       # m3d::mdl_c::setup
 0x80167A00           wrap:map_TexSrt         # m3d::anmTexSrt_c::process
 0x9350CEE0           wrap:flower_Exec        # course flowers and grass: execute
+
+# --- The game's sound effects, skipped while the sound is off (runtime/src/dsp.c)
+0x801A3880           wrap:snd_ReverbHi    # AXFX reverb
+0x801A48F0           wrap:snd_ReverbStd   # AXFX reverb, the other kind
+0x801A5C10           wrap:snd_Delay       # AXFX delay
+
+# --- _savegpr_N, _restgpr_N (runtime/src/cpu.c)
+0x802DCD40           hle_savegpr_14
+0x802DCD44           hle_savegpr_15
+0x802DCD48           hle_savegpr_16
+0x802DCD4C           hle_savegpr_17
+0x802DCD50           hle_savegpr_18
+0x802DCD54           hle_savegpr_19
+0x802DCD58           hle_savegpr_20
+0x802DCD5C           hle_savegpr_21
+0x802DCD60           hle_savegpr_22
+0x802DCD64           hle_savegpr_23
+0x802DCD68           hle_savegpr_24
+0x802DCD6C           hle_savegpr_25
+0x802DCD70           hle_savegpr_26
+0x802DCD74           hle_savegpr_27
+0x802DCD78           hle_savegpr_28
+0x802DCD7C           hle_savegpr_29
+0x802DCD80           hle_savegpr_30
+0x802DCD84           hle_savegpr_31
+0x802DCD8C           hle_restgpr_14
+0x802DCD90           hle_restgpr_15
+0x802DCD94           hle_restgpr_16
+0x802DCD98           hle_restgpr_17
+0x802DCD9C           hle_restgpr_18
+0x802DCDA0           hle_restgpr_19
+0x802DCDA4           hle_restgpr_20
+0x802DCDA8           hle_restgpr_21
+0x802DCDAC           hle_restgpr_22
+0x802DCDB0           hle_restgpr_23
+0x802DCDB4           hle_restgpr_24
+0x802DCDB8           hle_restgpr_25
+0x802DCDBC           hle_restgpr_26
+0x802DCDC0           hle_restgpr_27
+0x802DCDC4           hle_restgpr_28
+0x802DCDC8           hle_restgpr_29
+0x802DCDCC           hle_restgpr_30
+0x802DCDD0           hle_restgpr_31

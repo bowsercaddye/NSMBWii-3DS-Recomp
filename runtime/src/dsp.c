@@ -226,6 +226,25 @@ static int audio_off(void)
     return v;
 }
 
+/* The game's reverb, chorus and delay: three effects over every 3 ms of sound,
+ * computed by the CPU. With the sound off that was a sixth of an Old 3DS's
+ * time on the title screen and more in the menus, for something nobody hears.
+ * All that is left of them is what they do when told to restart: they clear a
+ * request bit and return. `at` is where each keeps those bits. */
+static void aux_effect(PPCContext *c, void (*orig)(PPCContext *), uint32_t at)
+{
+    if (!audio_off()) {
+        orig(c);
+        return;
+    }
+    uint32_t busy = ld32(c->r[4] + at);
+    if (busy)
+        st32(c->r[4] + at, busy & ~2u);
+}
+void snd_ReverbHi(PPCContext *c, void (*orig)(PPCContext *))  { aux_effect(c, orig, 268); }
+void snd_ReverbStd(PPCContext *c, void (*orig)(PPCContext *)) { aux_effect(c, orig, 316); }
+void snd_Delay(PPCContext *c, void (*orig)(PPCContext *))     { aux_effect(c, orig, 52); }
+
 void dsp_update(void)
 {
     if (!(s_dma_ctrl & 0x8000))

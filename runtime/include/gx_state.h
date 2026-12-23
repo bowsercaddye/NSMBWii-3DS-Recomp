@@ -223,7 +223,7 @@ int gx_plan_own_mtx(const struct VtxPlan *pl);
 float gx_plan_src_scale(const struct VtxPlan *pl, int row);   /* of a fixed point texgen source; 0: floats */
 int gx_plan_has_color(const struct VtxPlan *pl, int ch);
 uint32_t gx_tl_mtx(const TLSpec *sp);     /* the vertices' matrix rows, as TLVert::mtx */
-int gfx_draw_list(uint32_t addr, const uint8_t *src, uint32_t size);
+int gfx_draw_list(uint32_t addr, const uint8_t *src, uint32_t size, uint32_t have);
 /* gx_texture.c: written since `seen`? and hashes of texture or vertex data */
 uint32_t gx_wr_gen(void);
 int gx_written_since(uint32_t addr, uint32_t len, uint32_t seen);

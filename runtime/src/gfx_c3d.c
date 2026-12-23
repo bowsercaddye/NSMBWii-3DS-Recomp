@@ -2457,6 +2457,8 @@ int gfx_draw_direct(const struct VtxPlan *pl, const uint8_t *data, uint32_t coun
  * compared when something was written near it, or now and then regardless. */
 #define MODEL_SETS 128
 #define MODEL_WAYS 4
+/* Old 3DS: 4 MB kept every model of the opening, but from the world map on the
+ * scene was covered in coloured noise. Why is not known; 2 MB draws clean. */
 #define MODEL_BUDGET (g_old3ds ? 2u << 20 : 10u << 20)
 
 typedef struct {
@@ -2592,11 +2594,21 @@ static void *work(uint32_t n)
     return s_work - n;
 }
 
-static int model_build(Model *m, const uint8_t *src, const TLSpec *want, int has_color, int own)
+static int model_build(Model *m, const uint8_t *src, uint32_t have, const TLSpec *want, int has_color, int own)
 {
     GXList li;
     uint32_t seen = gx_wr_gen();
     m->nparts = 0;
+    s_work = (uint8_t *)&s_vbuf[s_vpos];
+    s_workend = (uint8_t *)&s_vbuf[VBUF_VERTS];
+    if (have < m->size) {                 /* over several pages: put it together */
+        uint32_t n = (m->size + 7) & ~7u;
+        if ((uint32_t)(s_workend - s_work) < n)
+            return 0;
+        s_workend -= n;
+        guest_read(s_workend, m->addr | 0x80000000u, m->size);
+        src = s_workend;
+    }
     if (!gx_list_scan(m->addr, src, m->size, &li, 1) || li.nverts > 0xFFFF)
         return 0;
     /* only the vertices' own part of the color: the rest is a uniform */
@@ -2620,8 +2632,6 @@ static int model_build(Model *m, const uint8_t *src, const TLSpec *want, int has
     uint32_t nw = stride / 4;
     TLVert *tl = NULL;
     uint32_t tlcap = 0, nv = 0, ni = 0;
-    s_work = (uint8_t *)&s_vbuf[s_vpos];
-    s_workend = (uint8_t *)&s_vbuf[VBUF_VERTS];
     ModelPart *part = work((li.nparts + 1) * sizeof *part), *pt = part;
     uint32_t *load = work((li.nloads + 1) * 8), nl = 0, np = 0;
     uint32_t *pack = work((li.nverts + 1) * stride);
@@ -2835,17 +2845,18 @@ static int model_valid(Model *m)
     return 1;
 }
 
-int gfx_draw_list(uint32_t addr, const uint8_t *src, uint32_t size)
+/* 1: drawn. Only the first `have` bytes are at src, up to the end of the page. */
+int gfx_draw_list(uint32_t addr, const uint8_t *src, uint32_t size, uint32_t have)
 {
     static int allowed = -1;
     if (allowed < 0)
         allowed = !rt_debug_flag("no_models") && !rt_debug_flag("no_direct_verts") && !gfx_cpu_tl();
     int vat;
-    if (!allowed || size < 128 || g_gfx_keep < 16 || (vat = gx_list_vat(src, size)) < 0)
+    if (!allowed || size < 128 || g_gfx_keep < 16 || (vat = gx_list_vat(src, have)) < 0)
         return 0;
     if (g_gfx_skip_frame) {                /* nothing is drawn: only step over it */
         GXList li;
-        if (!gx_list_scan(addr, src, size, &li, 0))
+        if (have < size || !gx_list_scan(addr, src, size, &li, 0))
             return 0;
         const uint8_t *p = src;
         GXListItem it;
@@ -2913,7 +2924,7 @@ int gfx_draw_list(uint32_t addr, const uint8_t *src, uint32_t size)
     }
     if (!m->data) {
         m->last_use = s_frame;
-        if (s_frame < m->retry || !model_build(m, src, &b->sp, has_color, own)) {
+        if (s_frame < m->retry || !model_build(m, src, have, &b->sp, has_color, own)) {
             if (s_frame >= m->retry)
                 m->retry = s_frame + 60;
             s_mstat[3]++;
@@ -3417,10 +3428,11 @@ frame_done:
          * empty texture. Draw the next frame whatever the clock says, so it
          * is filled in rather than left black. */
         /* Once there is evidence, stop skipping in a scene where a skipped
-         * frame costs nearly as much as a drawn one: the drawing is not what
-         * is holding it back, so dropping the picture gains nothing. */
-        if (behind && s_n_skip >= 8 && s_n_drawn >= 8 &&
-            (s_dur_skip / s_n_skip) * 4 > (s_dur_drawn / s_n_drawn) * 3)
+         * frame does not cost much less than a drawn one: the drawing is not
+         * what is holding it back. An Old 3DS showed every third picture of
+         * the opening to run the game 15% faster. */
+        if (behind && s_n_skip >= 4 && s_n_drawn >= 4 &&
+            (s_dur_skip / s_n_skip) * 5 > (s_dur_drawn / s_n_drawn) * 3)
             behind = 0;
         if (behind && s_rtt_missed) {
             behind = 0;

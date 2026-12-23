@@ -2,12 +2,12 @@
 
 # NSMBWii-3DS-Recomp
 
-**New Super Mario Bros. Wii, running natively on the New Nintendo 3DS and on Windows**
+**New Super Mario Bros. Wii, running natively on the Nintendo 3DS and on Windows**
 
 *A static recompilation: the game's PowerPC code is translated to C ahead of time
-and compiled for the 3DS's ARM11, no emulator involved.*
+and compiled for the console's own processor, no emulator involved.*
 
-![New 3DS](https://img.shields.io/badge/New%203DS-in%20progress-orange)
+![3DS](https://img.shields.io/badge/New%203DS%20%2F%20Old%203DS-in%20progress-orange)
 ![Windows](https://img.shields.io/badge/Windows-playable-brightgreen)
 ![Status](https://img.shields.io/badge/status-experimental-yellow)
 
@@ -23,40 +23,66 @@ and compiled for the 3DS's ARM11, no emulator involved.*
 
 ## What works
 
-| | 🖥️ Windows | 🎮 New 3DS |
-|---|---|---|
-| Menus, title screen, file select | ✅ 60 fps | ✅ |
-| World map and levels | ✅ 60 fps | ⚠️ runs, slow |
-| Graphics (lighting, water, animated blocks) | ✅ | ✅ mostly |
-| Audio | ✅ | ⚠️ needs `dspfirm.cdc`, untested |
-| Save data | ✅ | ✅ |
-| Old 3DS / 2DS | — | 🧪 same `.cia`, very slow, no sound (see the FAQ) |
+| | 🖥️ Windows | 🎮 New 3DS | 🎮 Old 3DS / 2DS |
+|---|---|---|---|
+| Menus, title screen, file select | ✅ 60 fps | ✅ | 🐢 very slow |
+| World map and levels | ✅ 60 fps | ⚠️ slow | 🐢 very slow |
+| Graphics | ✅ | ✅ mostly | ✅ mostly, smaller textures |
+| 16:9 picture | ✅ | ✅ | ✅ |
+| Sound | ✅ | ⚠️ off by default, untested | ❌ |
+| Save data | ✅ | ✅ | ✅ |
 
-**How fast is the 3DS build?** In the Azahar emulator, in New 3DS mode at 300% CPU: about
-30 fps on the World 1 map and at the start of 1-1; loading and heavier scenes are slower.
-A real console may differ, and it is still far from full speed. The work so far, and what
-comes next, is in the [performance report](docs/3DS_PERFORMANCE_REPORT.md).
+The 3DS version is **one `.cia` for every model**: it sees at start which console it is on.
+
+**How fast is it on a 3DS?**
+
+Not fast enough yet. Frames per second:
+
+| | Title screen | World 1 map | Course 1-1 |
+|---|---|---|---|
+| Old 3DS, in the Azahar emulator | 18 | 10 - 11 | 23 - 29 |
+| New 3DS, in the Azahar emulator | 47 - 57 | 55 - 57 | 55 - 57 |
+
+**A real console is slower than the emulator**, which does not count the time spent waiting
+for memory. The version before this one gave 11 fps on the title screen in Azahar and
+**3.5 on a real Old 3DS**. This version has not been measured on a console yet, and no
+version has been measured on a real New 3DS.
+
+Where the time goes and what comes next is in the
+[performance report](docs/3DS_PERFORMANCE_REPORT.md).
 
 ## Get started
 
 You need:
 - your own *New Super Mario Bros. Wii* disc image, **USA rev 2 (SMNE01)**, unencrypted;
-- **Python 3.10+** and, depending on the target, **Visual Studio** (PC) or
+- **Python 3.10+** and, depending on the target, **Visual Studio** (Windows) or
   **devkitPro** (3DS).
 
-Then it is four steps:
+Then it is three steps:
 
 ```bash
 python tools/extract_disc.py nsmbwii.iso game     # 1. extract the disc
-python -m recomp game build/gen                   # 2. recompile the game code
-python tools/build_pc.py                          # 3a. build for Windows
-make cia-full                                     # 3b. or for the 3DS (devkitPro shell)
+python -m recomp game build/gen                   # 2. translate the game code
+python tools/build_pc.py                          # 3. build for Windows...
+make cia                                          #    ...or for the 3DS (devkitPro shell)
 ```
 
-👉 **Step-by-step guide, with every tool and where each file goes:
+👉 **Step by step, with every tool and where each file goes:
 [docs/BUILDING.md](docs/BUILDING.md)**
 
 ## Where the files go
+
+**3DS**: install `nsmbw3ds.cia` with FBI, and put the game data on the SD card. It stays
+there: after an update only the `.cia` (~23 MB) has to be installed again.
+
+```
+SD:/3ds/nsmbw/
+├── game.iso          your disc image (FAT32: must be under 4 GB)
+└── rel_image.bin     from build/gen/
+```
+
+Saves go to `SD:/3ds/nsmbw/save/`, the log to `SD:/3ds/nsmbw/log.txt`. With
+`make cia-full` the game data is inside the `.cia` instead, and there is nothing to copy.
 
 **Windows**: next to the project, in `pcdata/`:
 
@@ -66,20 +92,7 @@ pcdata/
 └── rel_image.bin     from build/gen/
 ```
 
-Save data is kept in `%LOCALAPPDATA%\NSMBWii\`.
-
-**3DS**: with `nsmbw3ds_full.cia` the game data is already inside, nothing else to
-copy. With the plain `nsmbw3ds.cia`, put this on the SD card:
-
-```
-SD:/3ds/
-├── dspfirm.cdc       for audio (dump it from your console with DSP1)
-└── nsmbw/
-    ├── game.iso      your disc image (FAT32: must be under 4 GB)
-    └── rel_image.bin from build/gen/
-```
-
-Save data goes to `SD:/3ds/nsmbw/save/`, the log to `SD:/3ds/nsmbw/log.txt`.
+Saves go to `%LOCALAPPDATA%\NSMBWii\`.
 
 ## Controls
 
@@ -96,41 +109,49 @@ The Wii Remote is held sideways, as the game expects.
 | A / B (menus) | `A` / `B` | — |
 | Quit | close the window | START + SELECT |
 
+## Options on the 3DS
+
+An empty file with one of these names in `SD:/3ds/nsmbw/`:
+
+| File | Effect |
+|---|---|
+| `map_anim` | moving bushes, water and flowers (slower) |
+| `aspect_4_3` | the old 4:3 layout |
+| `no_skip_intro` | watch the opening instead of skipping it |
+| `enable_audio` | sound, on a New 3DS with `SD:/3ds/dspfirm.cdc` (slower, untested) |
+
+The full list is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#switches-on-the-3ds).
+
 ## FAQ
 
 <details>
-<summary><b>Does it work on an Old 3DS or 2DS?</b></summary>
+<summary><b>Is it playable on an Old 3DS or 2DS?</b></summary>
 
-Experimentally, yes, with the same `.cia`: it sees at start which console it is on. An
-Old 3DS can give an application 80 MB (with more, the HOME Menu crashes), so there the game only takes the Wii memory
-it really uses (about 36 MB instead of 88) and gives some things up:
-
-- no sound, and large textures at half size and in 16-bit color;
-- it is **slow**: about 11 fps on the title screen in the Azahar emulator at the console's
-  own clock speed. A real console is slower than the emulator (it ran the previous
-  version at 0.7 fps where Azahar said 2.7), and has not been measured with this one yet.
+It starts and draws the game, but it is far too slow to play, and it will stay well under
+full speed. The console gives a program 80 MB (with more, the HOME Menu crashes) and has a
+third of the clock of a New one, so there is no sound, and large textures are at half size
+and in 16-bit color.
 </details>
 
 <details>
 <summary><b>Why do the bushes, the lake and the flowers stand still?</b></summary>
 
-On the 3DS the scenery of the world map and the flowers in the courses are not animated,
-to save CPU time. An empty file `SD:/3ds/nsmbw/map_anim` turns the animations back on.
+To save time on the 3DS, the scenery of the world map and the flowers in the courses are
+not animated. The file `map_anim` turns the animations back on.
 </details>
 
 <details>
 <summary><b>Is it widescreen?</b></summary>
 
 Yes, 16:9 on Windows and on the 3DS, with no bars above and below. The 3DS screen is
-5:3, so there the picture is squeezed sideways by about 6%. For the old 4:3 layout put an
-empty file named `aspect_4_3` in the data folder (`SD:/3ds/nsmbw/` on the console).
+5:3, so there the picture is squeezed sideways by about 6%.
 </details>
 
 <details>
 <summary><b>Why not a <code>.3dsx</code> for the Homebrew Launcher?</b></summary>
 
-A `.3dsx` only gets 64 MB. The `.cia`/`.cxi` ask for 80 MB on an Old 3DS and for the
-extended memory mode (178 MB) on a New one.
+A `.3dsx` only gets 64 MB. The `.cia` asks for 80 MB on an Old 3DS and for the extended
+memory mode (178 MB) on a New one.
 </details>
 
 <details>
@@ -164,8 +185,9 @@ GPU), audio, disc, saves, Wii Remote. Technical details are in
 | | |
 |---|---|
 | [docs/BUILDING.md](docs/BUILDING.md) | building for Windows and 3DS, step by step |
-| [docs/3DS_PERFORMANCE_REPORT.md](docs/3DS_PERFORMANCE_REPORT.md) | where the 3DS time goes, what was optimized, what is next |
-| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | how the recompiler and runtime work, project layout, debug options |
+| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | how it works, project layout, every option and debug switch |
+| [docs/3DS_PERFORMANCE_REPORT.md](docs/3DS_PERFORMANCE_REPORT.md) | where the 3DS time goes, what was done, what does not work, what is next |
+| [tools/lifter/README.md](tools/lifter/README.md) | testing a change to the generated code |
 
 ## Credits
 

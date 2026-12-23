@@ -1,1151 +1,188 @@
-# New 3DS performance and stability report
+# 3DS performance report
 
-Scope: the static recompilation of NSMBW (SMNE01) running on the New 3DS
-through `runtime/` (citro3d backend `gfx_c3d.c`). This report covers the
-working tree as of 2026-10-30, including the then-uncommitted GPU transform path
-(`vshader_tl.v.pica`, `gfx_draw_raw`).
+How fast the 3DS build runs, where the time goes, what was done about it, what was tried
+and does not work, and what is left. State of **2026-12-23**. The day-by-day notes this
+replaces are in the git history of this file.
 
-> **§2.1 is stale.** Its CPU-transform fallback counts were overtaken hours
-> later by commit `1257919`, which took them to zero. See [§9](#9-the-gpu-transform-path-is-already-complete)
-> before planning any GPU-transform work.
-
-Every number is tagged:
-- **[measured]**: from a log in this repository's runs (Azahar `log.txt`,
-  PC `NSMBW_PROFILE` sampling, generated-code statistics);
-- **[estimate]**: an engineering estimate with the reasoning given; not measured.
-
-Azahar numbers are not hardware numbers. Azahar fixes its own emulated CPU
-speed (the log shows `ConfigureNew3DSCPU` unimplemented), and SVCs are
-expensive there. Relative shares are still meaningful; absolute FPS must be
-measured on a console.
+**Contents**
+1. [Where it stands](#1-where-it-stands)
+2. [How far to trust the numbers](#2-how-far-to-trust-the-numbers)
+3. [Where the time goes](#3-where-the-time-goes)
+4. [What made it faster](#4-what-made-it-faster)
+5. [Closed ideas: do not try again](#5-closed-ideas-do-not-try-again)
+6. [Rendering bugs worth remembering](#6-rendering-bugs-worth-remembering)
+7. [Known problems](#7-known-problems)
+8. [What is next](#8-what-is-next)
+9. [How to measure](#9-how-to-measure)
 
 ---
 
-## 1. Architecture assessment
+## 1. Where it stands
 
-```
-game.iso ──► recomp/ (Python)            build/gen/ppc_recomp_*.c   3.48 M lines, 39,007 functions
-              analyze.py: functions,
-              lift.py:   PPC → C, one C function per guest function
+**Old 3DS**, title screen, frames per second:
 
-runtime/
-  cpu.c         SPR/MSR, psq_l/psq_st, indirect calls (binary search), LC DMA
-  memory.c      88 MiB guest RAM, 64 KiB page table g_memmap[65536]
-  hle_os.c      OS threads = host threads with a baton (one runs at a time),
-                interrupts polled (rt_poll), virtual guest clock
-  hw.c / gx.c   MMIO, VI/PI/DSP/AI, GX FIFO parser (BP/CP/XF registers)
-  gx_vertex.c   vertex loader, CPU transform/lighting/texgen (fallback)
-  gx_texture.c  texture decode + cache (half size above 512 on 3DS)
-  gfx_c3d.c     GX → citro3d: TEV → PICA combiners, EFB copies as render
-                targets, GPU transform (vshader_tl.v.pica)
-  ax_hle.c dsp.c  audio
-```
-
-Design decisions that matter for performance:
-
-1. **Guest registers live in memory** (`PPCContext *c`, `c->r[]`, `c->f[]`,
-   `c->cr[]`). Every guest instruction reads and writes that struct.
-2. **All memory accesses go through `host_ptr()`**, which returns `uint8_t *`
-   (`runtime/include/ppc_context.h`). A `char` pointer may alias anything, so
-   after every guest store the C compiler must assume `c->r[]` changed and
-   reload it. This is the single biggest code-quality problem in the
-   generated code (§3, P3).
-3. **One GX primitive = one 3DS draw.** `gx_draw_primitive` (gx_vertex.c) ends
-   in `gfx_draw_raw` / `gfx_draw_indexed`, each doing the full per-draw setup
-   (textures, TEV program, fragment ops, scissor, uniforms, `C3D_DrawElements`).
-   The PC OpenGL backend merges draws; the 3DS backend does not.
-4. **Everything runs on core 0.** `plat_cpu_count()` returns 1 on 3DS
-   (`platform_3ds.c`), so `hw.c` never starts the GX thread: FIFO parsing,
-   vertex work and citro3d submission run inline with the game.
-
-## 2. Measured profile
-
-### 2.1 3DS (Azahar, your session of 2026-10-30 19:00–19:30, heavy scene)
-
-From `sdmc:/3ds/nsmbw/log.txt`, `[prof]` and `[tl]` lines (counters per 120
-presented frames, divided by 120) **[measured]**:
-
-| Per frame | Value |
-|---|---|
-| FPS | 0.6 |
-| draws sent through the GPU transform | ~7,550 |
-| draws falling back to the CPU transform: texture matrix index per vertex | ~4,255 *(now 0, see §9)* |
-| draws falling back to the CPU transform: lit color channel | ~391 *(now 0, see §9)* |
-| **total draws** | **~12,200** |
-| CPU time: draw submission | 38–40 % |
-| CPU time: vertex transform (the CPU fallbacks) | 25–26 % |
-| CPU time: game + everything else | 27–30 % |
-| GPU wait | 0–1 % |
-| guest clock | 9 % of real time |
-
-Lighter scenes in my runs (boot, title): 3–11 FPS, transform 0–1 %,
-submission 5–7 %, game 55–80 %.
-
-### 2.2 PC build, same C code, level 1-1 (sampling profiler, `NSMBW_PROFILE`)
-
-**[measured]**, share of all samples on all threads:
-
-| Share | Function | Meaning |
+| Version | Azahar, 100% clock | Real console |
 |---|---|---|
-| 28–30 % | `f_801B4EA0` `SelectThread` | guest idle loop spinning for the next interrupt |
-| 7–8 % | `f_801A3880` (AX library, near `__AXOutInit`) | guest audio library |
-| 11 % | `QueryPerformanceCounter` + `plat_time_us` | host time queries |
-| 4–6 % each | `texgen_regular`, `mul34`, `read_comps`, `load_vertex`, `transform` | CPU vertex path |
-| 1.6 % | `ppc_call_indirect` | binary search per indirect call |
+| first one that started | 2.7 | 0.6 - 0.7 |
+| model cache and the rest of the graphics work (`251d74c`) | 11.3 | **3.5** |
+| this one: lighter generated code | **about 18** | not measured yet |
 
-### 2.3 Generated code statistics (`build/gen`, **[measured]**)
+Other scenes of this version on an Old 3DS, Azahar at 100%:
 
-| Construct | Occurrences |
+| Scene | fps |
 |---|---|
-| `c->r[...]` references | 2,198,746 |
-| `c->f[...]` / `c->ps1[...]` | 267,395 / 103,848 |
-| compares writing a CR field (`ppc_cmp`/`ppc_cmpl`/`ppc_fcmp`/`set_cr0`) | 83,165 |
-| CR bit reads | 93,423 |
-| guest loads / stores (int) | 245,887 / 222,223 |
-| float loads/stores (`ldf32`/`stf32`) | 124,190 |
-| `ppc_psq_l` / `ppc_psq_st` (out-of-line) | 11,244 |
-| `chk_*` checked accessors | 44,365 |
-| `ppc_call_indirect` sites | 20,826 |
-| `c->lr = ...` stores (one per call) | 145,374 |
+| opening, first and heaviest scene | 8 - 10 |
+| opening, the rest | 14 - 29 |
+| world 1 map | 10 - 11 |
+| the "World 1-1" card | 58 |
+| course 1-1 | 23 - 29 |
 
----
+**New 3DS**, Azahar at 300% clock: 47 - 57 on the title screen, 55 - 57 on the
+world 1 map and in course 1-1, with stops of up to two seconds while a scene loads. It has
+not been measured on a console.
 
-## 3. Bottlenecks, ranked by expected impact
+## 2. How far to trust the numbers
 
-### P1. Draw-call explosion on 3DS (**measured**: ~12,200 draws/frame, submission 38–40 %)
+Azahar counts instructions, not cache misses. The Old 3DS has 16 KiB of data cache,
+16 KiB of instruction cache and nothing behind them, so on a console every miss waits for
+main memory and the game runs about **3.3 times slower** than Azahar says (11.5 against 3.5
+on the same scene of the same version).
 
-- **Where:** `gx_draw_primitive` (`runtime/src/gx_vertex.c`), `gfx_draw_raw`
-  and `gfx_draw_indexed` (`runtime/src/gfx_c3d.c`).
-- **Why it costs:** every primitive repeats:
-  - `setup_textures` (texture cache lookups);
-  - `cached_program` (hash of ~90 words);
-  - `apply_program`: 6 combiners marked dirty;
-  - `apply_fragment_ops`, `set_scissor`;
-  - uniform uploads;
-  - a `C3D_DrawElements`, which emits a full GPU command sequence.
+- Azahar is good for comparing two versions, and for finding which thread is waiting.
+- Only the console says how fast the game is.
+- Whatever makes code or data *smaller* should help the console more than Azahar shows.
 
-  At 12k draws the command buffer fills several times per frame, and
-  `ensure_space` then flushes and waits on the GPU in the middle of the frame.
-  The primitives are mostly tiny: tile quads, model strips.
-- **Fix:** batch consecutive primitives while the state is unchanged.
-  - `gx.c` already funnels every BP/CP/XF register write through
-    `bp`/`cp_write`/`xf_write`; add a state generation counter bumped there
-    (and on texture changes and XF matrix-memory writes).
-  - In the backend, keep an open batch (vertex range, index range, state
-    generation). Append when the generation matches; flush on mismatch, EFB
-    copy, present, or buffer full.
-  - The GPU transform path complicates this: matrix rows are uniforms. Either
-    flush when a referenced matrix row changes, or (better) include the
-    position-matrix row index per vertex, which the shader already supports
-    (`inidx`). Then draws that only change `pnmtx` still batch.
-  - The OpenGL backend (`gfx_gl.c`, draw merging) is the reference.
-- **Impact [estimate]:** the PC backend reduces the same scenes to 100–225
-  draws/frame **[measured on PC]**. A 20–50× reduction in 3DS draws should
-  remove most of the 38–40 % submission share, and with it the mid-frame GPU
-  waits. This is the largest single win available.
-- **Risk:** low, provided the state key is complete. A missed state bit shows
-  up as wrong textures or blending on part of the frame, so it is easy to see.
-  Verify with the PC build: compare frame dumps with batching on and off.
+## 3. Where the time goes
 
-### P2. CPU transform fallbacks (**measured**: 25 % in heavy scenes)
+Two threads matter: the game on core 0, and graphics (reading the GX commands, decoding
+vertices, talking to the GPU) on core 1, or core 2 of a New 3DS. A frame takes as long as
+the slower one, plus the times they wait for each other.
 
-- **Where:** `gfx_draw_raw` returns 0 for `texmtx_direct` (4,255 draws/frame)
-  and for lit channels (391/frame), so `transform()` / `light_channel()` /
-  `texgen_regular()` in `gx_vertex.c` run on the CPU.
-- **Fix:**
-  - **Per-vertex texture matrices:** the matrix mirror `mtx[66]` in
-    `vshader_tl.v.pica` already holds the texture matrix rows (GX keeps
-    position and texture matrices in the same memory). Pass each unit's
-    texture matrix row as a vertex attribute and address it with `a0.y` /
-    a second `mova`, as is already done for positions. PICA has `a0.x`,
-    `a0.y` and the loop register; three units need sequential `mova`s.
-  - **Lighting:** GX vertex lighting (ambient + diffuse, distance/angle
-    attenuation) fits a vertex shader: light parameters as uniforms (each GX
-    light is about 4 vec4), loop over at most 8 lights with `loop`. NSMBW
-    lights mostly through light textures, so 1–2 hardware lights per lit draw
-    is the expected case **[estimate]**; check with a counter first.
-- **Impact [estimate]:** removes most of the 25 %. Each fallback draw also
-  costs a `transform()` per vertex (~62 ns/vertex on PC **[measured]**, about
-  10–20× that on the ARM11 **[estimate]**).
-- **Risk:** medium, because the shader has 96 float uniforms and the matrix
-  mirror uses 66. Lighting uniforms must fit (8 lights × 4 = 32 is too many
-  with everything else). Upload only the enabled lights, or a reduced form
-  (colour, position/direction, 2 attenuation vectors), and fall back for
-  more than ~4 lights.
+Title screen, Old 3DS, one frame of about 58 ms in Azahar:
 
-### P3. Recompiled code keeps guest state in memory and defeats the optimizer (**measured** structure, impact **[estimate]**)
-
-- **Where:** `recomp/lift.py` (every emitter uses `c->r[n]`, `c->f[n]`,
-  `c->cr[n].x`); `ppc_context.h` (`host_ptr` returns `uint8_t *`; `RD`/`WR`
-  use `memcpy`).
-- **Why it costs on ARM11:**
-  1. **Aliasing.** A store through `uint8_t *` (or `memcpy` to it) can alias
-     `*c`, so GCC must write back every dirty `c->r[]` before each guest
-     store and reload after it. There are ~468k guest loads/stores among 2.2M
-     register references: in practice almost every register access is a real
-     load/store to the context. The ARM11 has a 16 KiB L1 D-cache and an
-     in-order pipeline with a load-use stall.
-  2. **CR as 4 separate bytes.** Each of the 83k compares writes 4 bytes
-     (`lt`, `gt`, `eq`, `so`), even when the next branch reads one of them.
-     The compiler cannot remove dead flag stores because they are memory
-     stores into `*c`.
-  3. **Every call stores `c->lr`** (145k sites) and goes through `c`. The
-     callee reloads every argument from memory.
-- **Fix: register caching in the lifter.**
-  - Hold the GPRs, FPRs and CR fields a function uses in C local variables
-    (`uint32_t r3`, …; CR as one `uint32_t` or separate locals).
-  - **Write back** to `c` before every call, indirect call, `rt_poll`,
-    `setjmp` site, return, and any runtime helper that reads `c`
-    (`ppc_psq_*`, `ppc_mfspr`/`mtspr`, `ppc_lswi`…).
-  - **Reload after** each call. Volatile registers must be reloaded; the
-    non-volatile ones too, because `_restgpr_*`/`_restfpr_*` helpers and the
-    runtime's context switches (`OSLoadContext` via `longjmp`) can change
-    them.
-  - Locals whose address is never taken cannot alias memory, so GCC keeps
-    them in ARM registers and removes dead CR stores on its own.
-  - This is the approach of XenonRecomp's "non-volatile registers as locals"
-    option and of N64Recomp, which uses locals throughout.
-- **Impact [estimate]:**
-  - **Leaf functions:** matrix math (`PSMTX*`), collision, the actor update
-    code that is not call-heavy, 1.5–3× faster.
-  - **Call-heavy code** (C++ virtual dispatch everywhere in NSMBW) gains less,
-    because every call forces a flush and reload.
-  - The game share is 27–80 % of the frame **[measured]**, so this is the
-    main lever once P1/P2 are done.
-- **Risk:** the highest of this list.
-  - `OSSaveContext` call sites (`returns_twice`): the `setjmp` already lives
-    in the caller's frame, so locals must be flushed before it and reloaded
-    after.
-  - Interrupt dispatch from `rt_poll` reads and writes the whole context.
-  - Functions split across `goto`/tail calls.
-  - **Mitigation:** an A/B check needs a deterministic mode, see §6.3.
-
-### P4. Single-core execution (**measured**: `plat_cpu_count() == 1`, GX inline)
-
-- **Where:** `plat_cpu_count` (`platform_3ds.c`); `gx_put` in `hw.c` falls
-  back to `gx_feed` inline; all `threadCreate(..., -2, ...)` calls run on the
-  default core.
-- **What the New 3DS supports:**
-  - in New 3DS mode (`CpuSpeed: 804MHz`, `SystemModeExt`, already in
-    `config/nsmbw3ds.rsf`) applications can create threads on **core 2**,
-    which is dedicated to the application;
-  - **core 1** is shared with the system: usable up to the limit set with
-    `APT_SetAppCpuTimeLimit` (max 80 %), which suits audio;
-  - core 3 is reserved for the system.
-- **Fix:** run the existing GX ring consumer (`gx_thread` in `hw.c`) on core 2
-  (`threadCreate(gx_thread, NULL, stack, prio, 2, false)`), so FIFO parsing,
-  vertex decode and citro3d submission overlap with game logic. Conditions:
-  - all citro3d calls must stay on that thread: present, EFB copies and the
-    texture uploads that `gx_get_texture` triggers;
-  - `gx_texture.c` must stay safe (it already defers frees with `retire()`);
-  - draw-done/token interrupts already go through `hw.c` state.
-- **Impact [estimate]:** in heavy scenes rendering is ~65 % of the frame
-  **[measured]** and the game ~30 %. Running them in parallel bounds the frame
-  by the larger of the two, up to ~1.5× once P1/P2 shrink rendering. It
-  matters more after P3, when the game and the renderer are closer in cost.
-- **Risk:** medium (races). The PC build already runs this exact split (GX
-  thread + render thread) **[measured: stable at 60 FPS]**, so most
-  synchronization is proven; citro3d on a non-main thread is the new part.
-
-### P5. Time queries and per-draw profiling (**measured** on PC: 11 % of samples)
-
-- **Where:**
-  - `PROF_BEGIN`/`PROF_END` (`runtime.h`) around every primitive's transform
-    and submission (`gx_vertex.c`) and every texture upload (`gfx_c3d.c`);
-  - `check_interrupts` and `hw_update` (`hle_os.c`, `hw.c`) call
-    `plat_time_us()` / `rt_time_us()` on every poll.
-- **Why it costs on 3DS:**
-  - `plat_time_us` = `svcGetSystemTick()` (an SVC: a kernel entry, several
-    hundred cycles **[estimate]**, very expensive under Azahar);
-  - followed by a 64-bit division (`__aeabi_uldivmod`, a software routine
-    on ARM11);
-  - at 12k draws × 2–4 timestamps, that is tens of thousands of SVCs per
-    frame.
-- **Fix:**
-  - replace the per-draw timing with counters and a few timestamps per frame
-    (`[prof]` only needs per-frame totals);
-  - convert ticks to µs with a multiply-shift instead of a division;
-  - make `PROF_*` a build option;
-  - in `check_interrupts`, read the clock only when a deadline could have
-    passed (cache the next deadline in ticks).
-- **Impact [estimate]:** small on hardware once P1 cuts the draw count. On
-  Azahar it is visible: SVCs are slow there and Azahar is where this game is
-  tested.
-- **Risk:** none for game logic.
-
-### P6. Indirect calls by binary search (**measured**: 1.6 % on PC, 20,826 sites)
-
-- **Where:** `lookup_function` / `ppc_call_indirect` (`runtime/src/cpu.c`):
-  a binary search over 39,007 entries (≈16 dependent loads, scattered over
-  ~300 KiB) on every virtual call or function pointer, and on every call to a
-  target that is not a known function start.
-- **Fix:** a direct-mapped cache in front of the search (e.g. 4096 entries
-  indexed by `(addr >> 2) & 4095`, 32 KiB). Or emit a perfect-hash or
-  sorted-by-hotness table from the recompiler.
-- **Impact [estimate]:** a few % of game time. NSMBW calls virtual
-  `execute`/`draw` on every actor every frame.
-- **Risk:** none.
-
-### P7. Paired-single loads/stores out of line (**measured**: 11,244 sites; hot in nw4r math)
-
-- **Where:** `ppc_psq_l` / `ppc_psq_st` (`runtime/src/cpu.c`). Each call
-  reads `c->gqr[n]`, decodes the type/scale, calls `ps_load_one` twice and
-  writes `c->f`/`c->ps1`. `PSMTXConcat` (`f_801C0540`) alone does 12 of them.
-- **Fix:** in `lift.py`, emit an inline fast path for the common case,
-  float type with scale 0 (`if (c->gqr[n] == 0) { f = ldf32(ea); ps1 = ldf32(ea+4); } else ppc_psq_l(...)`).
-  Better still, HLE the hottest SDK math routines (`PSMTXConcat`,
-  `PSMTXMultVec`, `PSVECNormalize`, …) as native C, as `hle_*` overrides
-  already do for OS functions. They are pure functions of memory.
-- **Impact [estimate]:** significant for the scene graph (`CalcWorld`,
-  `CalcView` call `PSMTXConcat` per node); a few % overall.
-- **Risk:** low; GQR values are architectural state and easy to check.
-
-### P8. Checked memory accessors in whole functions (**measured**: 44,365 sites)
-
-- **Where:** `Lifter.acc()` in `recomp/lift.py`. When a function computes any
-  hardware address (`hw_func`), every access in it becomes `chk_*`, a compare
-  and branch per access, including stack accesses (`r1`) and small-data
-  accesses (`r2`/`r13`).
-- **Fix:** keep plain accessors for `r1`, `r2` and `r13` bases: they can never
-  point into `0xCC000000`.
-- **Impact [estimate]:** small (1–2 % of game time).
-- **Risk:** none.
-
-### P9. Single-precision math done in double
-
-- **Where:** paired-single and `fadds`-type ops are emitted as `double` math
-  followed by a `(float)` round (example in `f_801C0540`).
-- **Why it might matter on ARM11:** VFP11 double multiply/add have lower
-  throughput than single, and double divide/sqrt take about twice as long
-  **[estimate from the ARM11 VFP11 timings; not measured here]**.
-- **Fix (careful):** for `ps_add/sub/mul/div` and `fadds/fsubs/fmuls/fdivs`
-  whose inputs are known single-rounded (results of other single ops or of
-  `lfs`/`psq_l`), compute in `float`. For these operations, rounding the
-  exact result to double and then to single gives the same value as rounding
-  straight to single, so the result is identical. `ps_madd`/`fmadds` are NOT
-  equivalent (fused vs. unfused) and must stay in double.
-- **Impact:** unknown. Measure first: run a microbenchmark of the generated
-  `PSMTXConcat` on hardware in both forms.
-- **Risk:** medium (float semantics). Do it last.
-
-### P10. Memory and textures (the "crunch the textures" idea)
-
-- **Measured:** texture work is 0–1 % of CPU time and GPU wait is 0–6 %, so
-  texture size is not a frame-rate bottleneck today.
-- **Where it does matter:** linear memory (`GPU_TEX_BUDGET` 14 MiB in
-  `gfx_c3d.c`) and VRAM. All textures are uploaded as `GPU_RGBA8`
-  (4 bytes/texel). Converting at upload to `RGB565` (opaque), `RGBA5551`
-  (1-bit alpha) or `RGBA4` would halve memory and texture bandwidth, and PICA
-  supports all three.
-- **Recommendation:** do it after P1–P4, when the GPU may become the
-  limiter; then measure with `C3D_GetDrawingTime`. The real memory
-  constraint is the Old 3DS (not a target, because guest RAM alone is
-  88 MiB).
-
-### P11. Guest idle spin and thread switches
-
-- **Measured on PC:** `SelectThread` spins for 30 % of samples.
-- **On 3DS:** idle is 5–20 %, which costs nothing while everything is on one
-  core. With P4 it would steal time only from core 0, which then has nothing
-  else to do, so it is not urgent.
-- **Thread switches:** guest thread switches go through host semaphores
-  (`hle_os.c`, a baton). Count them per frame before changing anything; each
-  is an SVC pair on 3DS.
-
----
-
-## 4. Crash diagnosis
-
-**Evidence available [measured]:**
-- your last Azahar session ran 31 minutes and ended normally;
-- there is no `FATAL` line and no `[stack]` peak warning in `log.txt`;
-- Azahar's own log shows no exception.
-
-So the crashes cannot be attributed from the current logs. The candidates
-below are ranked by how likely they are given the code; each comes with a way
-to confirm it.
-
-1. **Host stack overflow in guest threads.**
-   - `HOST_STACK` is 512 KiB on 3DS (`hle_os.c`) and the main thread has
-     1 MiB (`__stacksize__`). Recompiled C frames are larger than PPC frames,
-     and the call depth equals the guest's (nw4r scene-graph recursion, plus
-     interrupt handlers nested on top through `rt_poll`).
-   - `threadCreate` stacks have **no guard page**, so an overflow silently
-     corrupts the heap and crashes later somewhere unrelated.
-   - *Confirm:* put a canary word at the bottom of each host stack and check
-     it in `check_interrupts`; log the deepest `note_stack_depth` per thread
-     at exit.
-2. **Command buffer and linear/VRAM exhaustion from 12k draws per frame.**
-   - `ensure_space` flushes when the buffer is ¾ full, but a single EFB copy
-     or present sequence emitted right at the limit can still overflow;
-     citro3d then asserts (`svcBreak`).
-   - EFB-copy render targets are created per destination address/size and
-     only freed through the LRU (`gtex_alloc`), so VRAM fragments over long
-     sessions.
-   - *Confirm:* log `vramSpaceFree()` / `linearSpaceFree()` with `[prof]`;
-     P1 removes most of the pressure anyway.
-3. **Alignment faults.**
-   - ARMv6 handles unaligned `LDR`/`STR`/`LDRH`, but **not** `LDRD`/`STRD`,
-     `LDM`/`STM` or VFP loads (alignment fault → data abort).
-   - `ld64`/`st64` (`RD`/`WR` via `memcpy`) and `stf32`/`ldf32` on guest
-     addresses that are not naturally aligned are the risk. GCC may combine
-     adjacent loads into `LDRD`.
-   - *Confirm:* disassemble the hot users (`arm-none-eabi-objdump -d
-     nsmbw3ds.elf | grep -c ldrd`) and check data-abort addresses in crash
-     dumps.
-4. **Unimplemented or unknown targets** (`ppc_unimplemented`,
-   `ppc_call_indirect` to an unknown address, `ppc_fell_off`). These are
-   deterministic and already reported with `rt_fatal` and the guest `lr`, so
-   any such crash would appear in `log.txt` as `FATAL`.
-5. **Races between host threads on core 0.** The timer thread
-   (`timer_thread`, every 1 ms) and the service threads preempt the guest
-   thread. Shared state includes `g_rt_pending` and the DSP/AI state in
-   `hw.c`. This becomes more relevant with P4.
-
-**Systematic strategy (instead of guessing):**
-1. **Crash capture on every thread.** Install an exception handler (libctru
-   `threadOnException`, one per created thread) that writes
-   `sdmc:/3ds/nsmbw/crash_<n>.txt` with:
-   - the fault type, address and the ARM registers;
-   - the host PC and LR (resolve offline with
-     `arm-none-eabi-addr2line -e nsmbw3ds.elf`);
-   - the guest `c->lr`, `c->r[1]`, and the last 64 guest function entries.
-2. **A cheap always-on guest trace.** A ring of the last 64 function entries
-   (one store per call) is affordable. The trace build's 1024-entry
-   `RT_TRACE` is the same idea and already exists.
-3. **On hardware**, Luma3DS writes ARM11 exception dumps to `/luma/dumps/arm11`
-   on its own. Pair them with the `.elf` of the same build.
-4. **Classify crashes** by host PC + guest function, count frequency, and fix
-   the top signature first.
-5. **Under Azahar**, enable the GDB stub for host backtraces on the
-   reproducible ones.
-
----
-
-## 5. New 3DS specifics: supported vs. theoretical
-
-| Item | Status |
+| | ms |
 |---|---|
-| 804 MHz + 2 MiB L2 | **Supported**, already requested (`CpuSpeed: 804MHz`, `EnableL2Cache: true` in the rsf) and `osSetSpeedupEnable(true)` in `main`. Azahar ignores it (`ConfigureNew3DSCPU` unimplemented in its log). |
-| Core 2 for application threads | **Supported** in New 3DS mode. Basis of P4. |
-| Core 1 for application work | **Supported, limited** (`APT_SetAppCpuTimeLimit`, max 80 %, shared with system services). Good for audio mixing (`ax_hle.c`). |
-| NEON / float SIMD | **Not available.** ARM11 has VFPv2 only; ARMv6 SIMD is integer 8/16-bit and useless for the float paths. |
-| Thumb to shrink code | **Not useful.** ARMv6K has only Thumb-1 (no Thumb-2): code would be slower. |
-| Instruction cache | **Real concern, unmeasured.** 16 KiB L1 I-cache vs ~15 MiB of generated code; the L2 helps. Grouping hot functions (link order from a profile) is theoretical until measured. |
-| PICA vertex shader for T&L | **Supported, done** (`vshader_tl.v.pica`); P2 extends it. |
-| PICA fragment lighting | Exists, but it is per-pixel lighting with LUTs, not GX vertex lighting. Not a match; use the vertex shader (P2). |
-| GPU timing (`C3D_GetDrawingTime`, `C3D_GetProcessingTime`) | **Supported**, cheap; use it in the profiling plan. |
+| the game computes | 33 |
+| the game waits for graphics to finish | 20 |
+| wait for the display | 6 |
+| graphics thread busy, at the same time as the above | 50 |
 
-## 6. Profiling and benchmarking plan
+So on the title screen **graphics is the limit**. The GPU itself is nearly idle (under 1 ms
+of drawing per frame in Azahar): the cost is the CPU work of feeding it. Lowering the
+resolution would not help.
 
-### 6.1 Always-on, near-zero cost
+The game's own 33 ms are spread over thousands of small functions with no hot spot, which
+is why the last round worked on the code the recompiler writes and not on single functions.
 
-Per 120 frames, logged as now:
-- frame-time histogram (bucket the present-to-present interval, one
-  timestamp per frame);
-- draws, vertices and fallback reasons (the `[tl]` line, already there);
-- GPU drawing/processing time (`C3D_GetDrawingTime`);
-- `linearSpaceFree`, `vramSpaceFree`, texture cache bytes, command-buffer
-  flushes per frame (`ensure_space` mid-frame flushes);
-- guest thread switches per frame;
-- CPU split by subsystem from **one timestamp per subsystem per frame**,
-  not per draw (P5).
+## 4. What made it faster
 
-### 6.2 Sampling profiler for guest functions
+### Graphics, on the Old 3DS title screen (Azahar, 100%)
 
-On a thread on core 1:
-- wake every 1 ms and read the last entry of the guest function-entry ring
-  (§4.2); count hits in a hash table;
-- dump the top 40 to the log every N seconds with symbols
-  (`g_ppc_symbols`).
-
-The trace build already does this (`take_sample` in `hle_os.c`); the cost is
-the per-call store only.
-
-### 6.3 Deterministic A/B benchmark (needed for P3 and P1)
-
-The PC runs are not deterministic: the virtual guest clock adapts to idle
-time (`rt_time_adapt`), so two runs reach scenes at different frames
-**[measured: present counts differ run to run]**. Add a mode where:
-- guest time advances by a fixed amount per guest VI frame;
-- scripted input (`NSMBW_INPUT`) drives the run;
-- RAM is hashed every 60 VI frames.
-
-Two builds that must behave identically (register caching on/off, batching
-on/off) can then be compared by hash, and the first divergent frame
-localises a bug.
-
-### 6.4 Fixed benchmark scenes
-
-On hardware and in Azahar:
-1. the title demo;
-2. 1-1 start;
-3. the intro cutscene;
-4. a busy level section.
-
-Record the median and 99th-percentile frame time per scene for every stage
-below.
-
-## 7. Implementation roadmap
-
-Each stage is independent, testable alone, and benchmarked against the
-previous one with §6.4.
-
-| Stage | Change | Files | Pass criterion |
-|---|---|---|---|
-| S0 | Instrumentation: per-frame timing instead of per-draw (P5), GPU time, memory counters, crash handler + trace ring (§4) | `runtime.h`, `gfx_c3d.c`, `gx_vertex.c`, `hle_os.c`, `platform_3ds.c` | Same FPS or better; a crash writes a usable report |
-| S1 | Draw batching (P1) | `gx.c` (state generation), `gfx_c3d.c` | Draws/frame down ≥10×; frame dumps identical on PC with batching on/off |
-| S2 | Per-vertex texture matrices + vertex lighting in the shader (P2) | `vshader_tl.v.pica`, `gfx_c3d.c` | `[tl]` CPU fallbacks ≈ 0; T&L share < 2 % |
-| S3 | Indirect-call cache (P6), inline `psq_l`/`psq_st` fast path and SDK math HLE (P7), plain accessors for `r1`/`r2`/`r13` (P8) | `cpu.c`, `recomp/lift.py`, HLE table | Bit-identical RAM hashes (§6.3); game share down |
-| S4 | GX + citro3d on core 2 (P4) | `hw.c`, `platform_3ds.c`, `gfx_c3d.c` | No new crashes over a 30-minute run; FPS up in heavy scenes |
-| S5 | Register caching in the lifter (P3), behind a recompiler flag, enabled per function set | `recomp/lift.py` | Identical RAM hashes over the deterministic run; game share ↓ |
-| S6 | Optional: single-precision math (P9), 16-bit texture formats (P10) | `lift.py`, `gfx_c3d.c` | Microbenchmark gain on hardware; no visual change |
-
-Ordering rationale:
-- S1 and S2 attack the 64–66 % of the frame that rendering takes in heavy
-  scenes **[measured]**, with low risk.
-- S3 is cheap and safe.
-- S4 only pays off fully once the game and the renderer are of similar
-  cost.
-- S5 is the biggest remaining CPU win but needs the S0/§6.3 tooling to be done
-  safely.
-
-**What to expect, honestly [estimate]:**
-- S1 + S2 should take heavy scenes from fully render-bound to game-bound
-  (several× FPS in those scenes).
-- After that, the frame rate is set by the recompiled game code, and only S5
-  (with S4's parallelism) moves it substantially.
-- A steady 60 FPS on a New 3DS is not something this plan can promise.
-  30 FPS in most scenes is a realistic target to aim and measure for.
-
----
-
-## 8. Round of 2026-12-17: the CPU transform path (`cpu_tl`)
-
-Aimed at the mode where `sdmc:/3ds/nsmbw/cpu_tl` exists and every draw takes
-the CPU transform, so the GPU transform of §5 does not apply. **None of this has
-been run on a console or in Azahar yet** — it is verified by a cross-compile for
-ARMv6k, a property test, and a microbenchmark under qemu, which models no cache
-and no SVC cost. Treat the frame-rate consequence as unknown until `log.txt`
-says otherwise.
-
-### 8.1 What changed
-
-| Change | Where | Verified by |
-|---|---|---|
-| The transform computes only the texgens and the colour channel a draw is sampled with (`gfx_cpu_need`), expanding the set for texgens that read another output | `gfx_c3d.c`, `gx_vertex.c` | `tools/test_transform.c` |
-| An unlit channel's colour is taken at the call site instead of through two calls per vertex | `gx_vertex.c` | same test, against the original `light_channel` |
-| A channel's colour and alpha are lit in one pass over its lights when both are configured alike | `gx_vertex.c` | same test, 35,190 combined-pass colours bit-identical |
-| A CPU batch is no longer compared against the XF memory generation; the state signature is split into registers and post matrices | `gfx_c3d.c` | reasoning only — see 8.3 |
-| Generation counters bump only when a register value actually changes | `gx.c` | reasoning only |
-| The guest context is a `restrict` pointer, so guest stores no longer force `c->r[]` to be reloaded | `ppc_context.h`, `recomp/lift.py` | ARM codegen; `setjmp` frames excluded |
-| `plat_time_us` converts ticks with a multiply instead of `__aeabi_uldivmod` | `platform_3ds.c` | ARM codegen |
-| Per-primitive profiling samples 1 primitive in 64, not 1 in 8 | `runtime.h` | — |
-| `[prof]`/`[tl]`/`[mem]` report every 10 s as well as every 120 frames, plus a `[frame]` histogram | `hle_os.c`, `gfx_c3d.c` | — |
-| Vertex loader narrowed to what the CPU transform reads: the texture coordinate slots and the normal nothing samples are left unwritten, and only `texmtx[0..ngen)` is copied. Only in `cpu_tl`, where `gfx_draw_raw` never takes a draw, so the GPU path is untouched. | 166 -> 131 ns per vertex at `ngen=1` on ARMv6k (qemu), about 7% of an unlit vertex | `tools/test_transform.c`: 2.36 M raw fields poisoned outside the read set without changing a single transform output, plus three deliberate breakages of the read set, each caught |
-
-### 8.2 Per-vertex cost after the change
-
-ARMv6k under qemu, three texgens set up, one channel sampled **[measured, but
-not on hardware]**:
-
-| Configuration | ns/vertex | vs unlit |
-|---|---|---|
-| unlit, no dual texgen | 333 | 1.00x |
-| unlit, dual texgen | 508 | 1.53x |
-| lit (1 light), no dual texgen | 739 | 2.22x |
-| lit (1 light), dual texgen | 921 | 2.77x |
-| unlit, 2 channels declared, 1 sampled | 329 | 0.99x |
-| unlit, 8 texgens set up, 3 sampled | 344 | 1.03x |
-| `load_vertex` alone (direct float attributes) | 127 | 0.38x |
-
-What this says:
-
-- **Lighting dominates.** One light more than doubles a vertex. It was 851 ns
-  before the combined pass, so that change is worth 13% on lit vertices and
-  more with several lights.
-- **The needed-output mask only pays where there is something to skip.** Eight
-  texgens set up now cost 1.03x three, where before the mask the same draw cost
-  about 2x **[measured]**. On draws that set up three or fewer it saves nothing.
-  How many NSMBW actually sets up is **still unmeasured**, and it decides
-  whether this change is worth anything in practice. The `[tl]` line now counts
-  it: "CPU transform: N primitives per frame, X texgens set up and Y computed
-  each". If X is at most 3, the mask's texgen half buys nothing on this game and
-  step 3 below matters more than it looks.
-- **`load_vertex` is 38% of an unlit vertex**, mostly clearing attribute slots
-  nothing reads. Narrowing it to the slots some texgen references is the
-  obvious next step and was deliberately not taken yet (8.4).
-
-The vertex loader itself now costs 131 ns instead of 166 at `ngen=1`. It is
-still about a third of an unlit vertex: what remains is the stream reads
-themselves, which cannot be skipped, because the pointer has to advance past
-every attribute the stream carries whether or not anything samples it.
-
-### 8.3 What is not verified
-
-The two changes that could show up as wrong textures or blending rather than a
-crash are reachable at run time, so one build can bisect them. Each is an empty
-file next to `log.txt`:
-
-| File | Effect |
+| Step | fps after it |
 |---|---|
-| `no_need_mask` | the transform computes all eight texgens and both channels again |
-| `no_sig_split` | a CPU batch is compared against the full signature and the XF memory generation again |
-| `no_narrow_load` | the vertex loader fills in every texture coordinate slot, the whole normal and all eight matrix indices again |
+| start | 2.7 |
+| the guest's clock follows the frames drawn, so the game does not spend its time catching up | 4.5 |
+| vertices go straight from the guest's arrays to the GPU's format | 5.8 |
+| textures are read again only when something wrote near them; light grids are kept | 8.7 |
+| compact model vertices (48 → 32 bytes), large textures checked by the page | 11.5 |
 
-`-DRT_NO_RESTRICT` likewise reverts the lifter change, though that one would
-show as a crash or wrong behaviour, not wrong pixels.
+Between the last two, the **model cache**: a display list that comes round again becomes a
+buffer the GPU reads by itself. It took the opening scene from 7.0 to 9.9.
 
-The batch signature split rests on an argument rather than a test: a CPU
-transform batch bakes its matrices into the vertices already written, and
-nothing in its GPU setup — TEV program, fragment ops, scissor, textures — is
-derived from XF memory. If that is wrong somewhere, `no_sig_split` says so
-immediately.
+Before those, still in place: draws batched by state (about 12,200 primitives in the
+heaviest scene), all vertex transforms and most lighting on the GPU, the graphics thread on
+its own core.
 
-### 8.4 Reading the log
+### Generated code (this version)
 
-One run in `cpu_tl` mode writes everything the next round needs. The lines to
-look at, in the order they decide things:
-
-- `[frame] ... worst N us` — the frame time histogram. 15 fps means every frame
-  under 67 ms, so the bucket counts above 67000 are the answer to the actual
-  question, not the average.
-- `[prof]` — where the time goes: submission, transform, and the recompiled
-  game. If the game's own slot dominates, no amount of renderer work gets to
-  15 fps and the next round belongs in the recompiler (P3, P8).
-- `[tl] batch state per frame: A matched by generation, B by comparing N
-  words, C real state changes` — whether the generation counters and the
-  signature split did anything. B is the cost they exist to remove: if B is
-  still large next to A, the game is writing GX state between primitives that
-  the split does not cover, and widening it is the cheapest win left.
-- `[tl] per frame: D GPU draws for P primitives` — the batching rate. D close
-  to P means batching is failing and each draw carries its own setup.
-- `[tl] CPU transform: ... X texgens set up and Y computed each` — if X is at
-  most 3, the need mask's texgen half buys nothing on this game.
-- `[tl] V vertices per frame` — with the per-vertex costs in §8.2 this says how
-  much of the frame the transform can possibly account for.
-
-### 8.5 Round of 2026-12-18: the generated code
-
-With no way to run the game, this round worked against two new tools in
-`tools/lifter/` (see its README): `codegen_cost.py`, which lifts representative
-PowerPC kernels and counts the ARMv6k instructions GCC emits, and
-`difftest.py`, which checks that two versions of the recompiler produce
-programs that behave identically on random inputs.
-
-| Change | Measured | Verified by |
-|---|---|---|
-| P3.2: the condition register held in a local where that pays, flushed where the context becomes observable | compare-heavy leaf 85 -> 63 instructions, 13 -> 5 stores; no kernel regresses | 400 random programs x 5 starting states; six deliberate breakages each caught |
-| The guest page table biased by its page number, so a guest access needs no mask: `g_membias[a >> 16] + a` | all six kernels smaller, 545 -> 504 instructions (-7.5%) across them | 20 M addresses over every mapped region agree with the old formula (`tools/lifter/biascheck.c`); 200 random programs |
-| A D-form access keeps its base register and displacement apart, so the page lookup comes from the base alone and accesses off one base share it | 504 -> 452 instructions; cumulatively 567 -> 452 (-20%) over the six kernels, with the compare kernel -38% and the matrix kernel -28% | 400 random programs x 5 starting states against a harness that models real regions; `biascheck.c` checks every displacement stays inside an allocation; two deliberate breakages caught |
-
-Three items of the list above turned out to need nothing:
-
-- **P8** (plain accessors for `r1`/`r2`/`r13` bases) is implemented already, in
-  `Lifter.acc()`.
-- **P7** (paired-single loads and stores out of line) is implemented already:
-  `Lifter._psq` emits the inline float fast path and falls back to
-  `ppc_psq_l`/`ppc_psq_st` only for the quantized types. What P7 still suggests
-  beyond that -- HLE for `PSMTXConcat` and friends -- is untouched.
-- **P3.1** (the GPRs held in locals) is **measured not to pay**, which is worth
-  recording because it is the riskiest change the list proposes. Rewriting the
-  boundary-free kernels so every GPR they touch is a local, loaded at entry and
-  written back at each return, moves the six kernels from 452 instructions to
-  450: nothing. The aliasing that P3.1 was for is already gone, because the
-  context pointer is `restrict`-qualified (round of 2026-12-17), so GCC keeps
-  the guest registers in host registers by itself and explicit locals add
-  only the entry loads. P3.2, the condition register, was a separate matter
-  and did pay, because those writes are four bytes the compiler must keep
-  because something outside the function might read them.
-
-`-O3` produces byte-identical code to `-O2` on these kernels and `-Os` trades
-12 fewer instructions for 7 more stores, so the `-O2` in the Makefile stays.
-
-Also measured and dropped: interleaving `f[]` and `ps1[]` into one array of
-pairs, so a float op writes 16 contiguous bytes instead of two places 256 bytes
-apart. GCC emits the same instructions either way, and the two arrays together
-are 16 cache lines, so there was no locality argument left to test.
-
-Two leads this round measured but did **not** act on, both recorded here with
-their ceiling so the next round can judge them:
-
-- **The paired-single mirror.** Every scalar float op and every `lfs` writes
-  both `c->f[n].d` and `c->ps1[n]`, 16 bytes where 8 would do. Dropping the
-  mirror entirely takes the matrix kernel from 159 to 149 instructions and from
-  23 stores to 13, so it is worth about 40% of that kernel's store traffic. It
-  was not done because whether the Gekko duplicates a single-precision result
-  into `ps1` or leaves it undefined decides whether this is sound, and that
-  could not be checked here. `lfs` does duplicate, so a sound version needs to
-  know which FPRs any paired-single instruction in the program reads.
-This leaves one behavioural difference, and it is worth stating plainly. A
-D-form access now takes its page from the base register, so for a base within
-32 KiB of a region edge -- or in unmapped space next to one -- the displacement
-can land in a different place than before. Guest code with valid pointers never
-does this. What makes it safe rather than merely unlikely is that every region
-and the scratch page now carry `MEM_SLACK` (36 KiB) at each end, so such an
-address is still inside its own allocation and cannot reach the host heap.
-`biascheck.c` checks that for every page and the widest displacements. Writing
-it is what caught the one real bug in this round: adding the displacement to
-the guest address in 32 bits makes a base near zero with a negative
-displacement wrap to the top of the guest space and escape every allocation --
-a null pointer read at a negative offset, which C++ downcasts do produce. The
-displacement is applied to the host address instead, sign-extended to pointer
-width.
-
-### 8.6 Next, in order
-
-1. **Measure.** `[prof]`, `[frame]` and `[tl]` in `cpu_tl` mode over the four
-   scenes of §6.4, with Azahar at 300% CPU and New 3DS mode on. Everything
-   below is guesswork until then, including whether the renderer or the
-   recompiled game is the limit.
-2. **Confirm correctness** with the two switches above before building on any
-   of it.
-3. **Fuse `transform` and `to_rt`**, which currently write and re-read a
-   144-byte `GXVertex` per vertex.
-4. **Lighting** is the largest remaining per-vertex cost and has no cheap fix
-   left on the CPU; on the GPU transform path P2 moves it to the vertex shader,
-   which `cpu_tl` by definition cannot use.
-
----
-
-## 9. The GPU transform path is already complete
-
-Written 2026-12-18, after a request to "add a working GPU transform path".
-There is one, it is the default, and it already takes **every** draw in the
-heaviest scene measured. This section exists so that finding is not re-derived.
-
-### 9.1 What is actually there
-
-| Piece | Where |
+| Change | Effect |
 |---|---|
-| PICA200 vertex shader, per-vertex matrix indexing via `mova a0.x, inidx.x` | `runtime/src/vshader_tl.v.pica` |
-| Draw entry, batching, uniform setup, fallback accounting | `gfx_draw_raw` in `runtime/src/gfx_c3d.c` |
-| XF matrix memory mirrored into the `mtx[69]` uniform bank | `rows_of` / `rows_upload` |
+| condition register bits and the carry are followed through the whole program (`crflow.py`) and only computed where something reads them | program code 26.6 → 22.5 MB, together with the lines below |
+| writes to the graphics FIFO go straight into its buffer | |
+| calls to native replacements are direct | |
+| the compiler's register save/restore helpers are ARM assembly | |
+| quantized loads take a fast path for plain floats | |
+| reverb, chorus and delay are not computed while the sound is off | a sixth of the game's time on the title screen |
+| skipping frames stops when a skipped frame costs over 60% of a drawn one | steadier picture |
 
-`cpu_tl` is a **debug switch that turns this off**. Its absence is the normal
-configuration, so an ordinary build is already transforming on the GPU. The
-log line `gfx: vertex transform on the GPU` confirms it at runtime.
+Together: title screen 11.3 → about 18 in Azahar.
 
-### 9.2 It handles every draw, measured
+**How it was checked.** Every function of the game that can be run by itself (38,933; 74
+cannot, such as those with a `setjmp`) was run in the old and the new translation, from the
+same random registers and memory, comparing registers, memory and every access in order. No
+real difference. Three functions were reported and explained: fragments that expect a
+register set by the function before them.
 
-Commit `1257919` ("per-vertex texture matrices and lit draws on the GPU
-transform") closed the only two fallbacks §2.1 recorded, by giving each vertex
-the matrix row of its texture matrix and leaving lit draws on the GPU with only
-`gx_light_color` on the CPU. Its measured result on the heaviest title-demo
-scene in Azahar **[measured]**:
+## 5. Closed ideas: do not try again
 
-| | Before | After |
-|---|---|---|
-| CPU-transform primitives per frame | 4,646 | **0** |
-| FPS | 1.0 | 1.1 |
-
-The only fallbacks still reachable in `gfx_draw_raw` are colour and emboss
-texgens (`s_tl_count[2]`) and a forced fallback (`cpu_tl`, a draw with no
-indices, or more than 65,535 vertices). Neither fired in that scene.
-
-### 9.3 Why finishing it is not the win
-
-Taking 4,646 CPU-transformed primitives per frame to zero — the entire
-remaining gap in the path — moved 1.0 FPS to 1.1. That is the measured yield of
-perfecting the GPU transform, and it is ~10 %.
-
-The same commit recorded where the time then goes **[measured]**: reading GX
-vertices ~25 %, writing GPU vertices plus batching ~26 %, the game ~40 %.
-
-So an upper bound, taking the rendering half to **zero cost** **[estimate]**:
-
-> 1.1 FPS ÷ (1 − 0.51) ≈ **2.2 FPS**
-
-Against a 15 FPS target that needs ~13.6×, and infinitely fast rendering buys
-2×. **The target is not reachable through renderer work.** The ~40 % spent in
-recompiled guest code, with the guest clock at 9 % of real time (§2.1), is the
-wall. That is what makes recompiler-level codegen (§8) the only line of attack
-with the headroom, and it is why `cpu_tl` — which *disables* the path this
-section is about — is a diagnostic mode, not a shipping configuration.
-
-### 9.4 If someone still wants the last fallback closed
-
-Read what these actually compute in `gx_texgen` (`runtime/src/gx_vertex.c`)
-before assuming either is hard — neither is the textbook version:
-
-- **Emboss** (type 1) does no bump mapping here. It copies the output of an
-  earlier texgen (`o = out->tex[s]`, only when `s < i`). The shader already
-  computes those coordinates, so this is a register copy, not new geometry
-  input — no binormal or tangent needed.
-- **Colour** (types 2 and 3) reads vertex colour channel `type - 2`. Channel 0
-  is `inclr`, already a shader input. Channel 1 would need a second colour
-  attribute, since the GPU path passes only one.
-
-**Colour texgen is now implemented** (2026-12-18). It needs no shader change
-and no new attribute: `gfx_draw_raw` gives the unit `mode 3`, the CPU writes
-the channel colour as that unit's texgen source, and the shader passes it
-through the identity matrix it already reserves at rows 66-68 — so the position
-transform stays on the GPU. `no_gpu_color_texgen` sends it back to the CPU
-without a rebuild.
-
-Correctness is held by `gx_chan_color` in `gx_vertex.c` being exactly the
-channel colour `transform()` writes; `tools/test_transform.c` checks that on
-every iteration (400,000 comparisons bit-identical, and two deliberate
-breakages were caught). The glue in `gfx_draw_raw` is not covered by a test.
-
-**Emboss is still a fallback.** It copies an earlier texgen's *output*, which
-the shader computes per unit, so routing it means either mapping the source
-texgen to a PICA unit or recomputing it on the CPU — more machinery than
-colour, for a case measured at zero. Check the `texgen types that forced the
-CPU transform` line from a real run before building it: code that never
-executes cannot be optimized.
-
----
-
-## 10. The `ps1` mirror is required, not overhead
-
-Written 2026-12-18. §8 left one lead open with a measured ceiling: every
-single-precision float op and every `lfs` writes its result to both `f[n]` and
-`ps1[n]`, and dropping the second store took `k_mtx` from 159 to 149
-instructions and its stores from 23 to 13. It was left alone because whether
-the Gekko duplicates a scalar single-precision result into `ps1` decides
-whether that is sound.
-
-**It does. The mirror must stay.** Taking it out would be a correctness bug,
-not an optimization, so this lead is closed.
-
-Dolphin's interpreter is the practical ground truth here, and it splits the two
-cases explicitly — `Fill` writes both halves, `SetPS0` writes only `ps0`
-(`Source/Core/Core/PowerPC/Interpreter/Interpreter_FloatingPoint.cpp`):
-
-| Writes both halves (`Fill`) | Writes `ps0` only (`SetPS0`) |
+| Idea | Why not |
 |---|---|
-| `fadds` `fsubs` `fmuls` `fdivs` | `fadd` `fsub` `fmul` `fdiv` |
-| `fmadds` `fmsubs` `fnmadds` `fnmsubs` | `fmadd` `fmsub` `fnmadd` `fnmsub` |
-| `fres` `frsp` | `frsqrte` `fsel` `fmr` `fabs` `fneg` `fnabs` |
+| guest registers in C variables | 452 → 450 instructions on the test kernels: `restrict` already gives the compiler that |
+| dropping the second half of single-precision results (`ps1`) | the real CPU writes both halves; dropping it is a bug, not a saving |
+| storing the two halves side by side | byte-identical code |
+| `-O3`, `-fno-trapping-math`, `-fno-math-errno`, `-fno-signed-zeros`, `-fipa-pta`, a branch hint on `rt_poll` | identical code |
+| `-funroll-loops` | more instructions |
+| removing the profiling timestamps | 5 times *slower* in Azahar, which switches threads there |
+| rendering at a lower resolution | the GPU is waiting already |
+| doing the last CPU vertex transforms on the GPU | taking 4,646 primitives a frame to zero gave 1.0 → 1.1 fps |
+| letting the game go on while graphics finishes the frame before | no gain on the title screen: graphics is the slower one and the game waits for it anyway |
+| a 4 MB model cache on the Old 3DS | coloured noise over the scene from the world map on, cause unknown; 2 MB is clean |
+| 96 MB of memory on the Old 3DS | the HOME Menu crashes and takes the console with it; no emulator shows it |
 
-Every single-precision operation fills both; every double-precision one does
-not. A web search is not a reliable source for this — the results conflict,
-and one widely-read forum thread contradicts itself within the same post.
+`-Os` for the generated code used to be in this list, on the evidence of small kernels. On
+the whole program it is what the build uses: the Old 3DS needs the memory.
 
-`recomp/lift.py` already matches that table: `op59` lifts with `single=True`
-and writes both, `op63` arithmetic writes `ps0` alone, `frsp` writes both, and
-`fsel` is explicitly forced to the double-precision form (`if xo == 23: single
-= False`) even though it is reached through the same helper. That last one is
-the easy mistake, and it is already right.
+## 6. Rendering bugs worth remembering
 
-Interleaving `f[]` and `ps1[]` into one array of pairs, so the two stores could
-become one `strd`, was tried in §8 and produced byte-identical code. There is
-no cheap win here.
-
----
-
-## 11. What is actually reachable
-
-Written 2026-12-18, to answer "15 FPS consistently" with the numbers that
-exist rather than with optimism. All arithmetic below is **[estimate]** built
-on the **[measured]** split in §9.3.
-
-### 11.1 The heaviest scene
-
-Starting point: 1.1 FPS, with time split rendering ~51 % (reading GX vertices
-~25 %, writing GPU vertices and batching ~26 %), recompiled guest code ~40 %,
-everything else ~9 %.
-
-> **Correction (same day).** The table below treats these costs as additive on
-> one timeline. They are not: on the New 3DS `gx_feed` — and with it the whole
-> vertex path and draw submission — runs on the **GX thread on core 2**
-> (`hw.c`, `plat_gx_thread_start`), in parallel with the guest game on core 0.
-> The percentages are each thread's busy time over wall time, so they may
-> overlap rather than sum, and which core is the critical path is **not known
-> without a fresh measurement**. Read the rows as a rough bound, not a
-> subtraction. What does not depend on the model: 1.1 → 15 FPS is 13.6×, and
-> no single lever below is near that.
-
-| Scenario | Remaining time | FPS |
-|---|---|---|
-| Today | 100 % | 1.1 |
-| Rendering free | 49 % | 2.2 |
-| Rendering free **and** guest code 2× faster | 29 % | 3.8 |
-| Rendering free **and** guest code 4× faster | 19 % | 5.8 |
-| 15 FPS | 7.4 % | 15 |
-
-15 FPS needs 13.6×. Deleting the renderer entirely buys 2×. The guest code
-would then have to run roughly **13× faster than it does now** — and it is
-already ahead-of-time compiled C through `-O2`, not interpreted. The §8 round
-cut generated instruction count 17.6 %, which is a real gain and nowhere near
-the order of magnitude required.
-
-**15 FPS is not reachable in the heavy scenes.** That is a property of the
-workload and the 804 MHz ARM11, not a missing optimization.
-
-### 11.2 The light scenes
-
-§2.1 measured 3–11 FPS at boot and on the title screen, where transform is
-0–1 % and submission 5–7 % — there the game itself is most of the frame. From
-11 FPS, 15 needs only 1.36×, which is within reach of guest-code work. From 3
-FPS it is not.
-
-So the honest form of the target is: **15 FPS is achievable in light scenes and
-not in heavy ones**, and "consistently" is the part that cannot be delivered.
-
-### 11.3 What is left that is worth doing
-
-Ranked by evidence, not by appeal:
-
-1. **Measure.** Every number above descends from one Azahar session on
-   2026-10-30. Two rounds of work have landed since and nothing has been run.
-   `tools/azahar_cpu_tl.sh` plus `tools/summarize_log.py` make this one
-   command and a paste.
-2. **Guest code**, via generated instruction count (`tools/lifter/`). It is
-   ~40 % of the frame and the only term with real headroom.
-3. **Vertex I/O**, the ~51 %: reading GX vertices and writing GPU vertices are
-   now the whole of the rendering cost, the transform having been moved to the
-   PICA200 (§9).
-
-### 11.4 Closed, with evidence — do not re-try
-
-| Idea | Why it is closed |
+| What it looked like | What it was |
 |---|---|
-| Drop the `ps1` mirror | Correctness bug, not overhead (§10) |
-| Keep GPRs in locals | Measured 452 → 450 instructions (§8) |
-| Interleave `f[]` with `ps1[]` | Byte-identical codegen (§8) |
-| `-O3`, `-Os` | Identical, and `-Os` trades 12 instructions for 7 stores (§8) |
-| `-fno-trapping-math`, `-fno-math-errno`, `-fno-signed-zeros`, `-fipa-pta` | All byte-identical to `-O2` |
-| `-funroll-loops` | Worse: 465 → 555 instructions |
-| Perfect the GPU transform | Measured 4,646 → 0 fallbacks bought 1.0 → 1.1 FPS (§9) |
+| the grass of the world 1 map missing, white and black ground, not every time | display lists across a 64 KiB page were copied first; with no memory for the copy (31 and 65 KB) they were dropped without a word. Now they are read a page at a time, with no copy |
+| most of the same ground missing, always | primitives of several hundred vertices dropped for the same reason. Now drawn in parts |
+| black models | a fourth texture carrying the main light was left out |
+| black ribbons and cake | `previous - a * c` lost `previous` |
+| the course's blocks and ground white for a while | no memory for the textures of a new scene while the old ones were still there |
 
----
+Three of the five are an allocation that failed on a full Old 3DS. The heap has over 1 MB
+free then, but in small pieces.
 
-## 12. Resolution and the New 3DS
+## 7. Known problems
 
-Two things people reasonably expect to be free wins. Both are already taken.
+- A 128x128 texture can fail to load while a course starts; it is loaded a moment later.
+- The coloured noise with a model cache over 2 MB (see §5) is avoided, not understood.
+- On a New 3DS one 1024x1024 texture finds no memory while course 1-1 loads; no picture showed
+  anything missing.
+- Sound on the 3DS has never been tested on a console.
+- Emboss texture coordinates are still done by the CPU. No scene that uses them was found.
 
-### 12.1 Rendering is already below native, and the GPU is idle anyway
+## 8. What is next
 
-The Wii EFB is 640×528. This renders it at `RT_SCALE 0.75` into a 512×512 VRAM
-texture — **480×396** — and scales that to the 400×240 top screen
-(`gfx_c3d.c`, `EFB_W`/`EFB_H`/`RT_SIZE`/`RT_SCALE`).
+1. **Measure this version on a real Old 3DS.** Everything below depends on it.
+2. **The graphics thread**, the limit on the title screen and on the map (the game waits
+   for it 60% of the time there): find what its 50 ms are made of with `gx_profile`, on the console.
+3. **Memory order of the code**: put the functions that run every frame next to each other,
+   for the small instruction cache. Azahar cannot show the gain; it needs a list of hot
+   functions and a console.
+4. **Native versions** of the matrix functions the scene graph calls the most.
 
-Lowering it further would not help. Resolution is a **fill-rate** cost, and
-§2.1 measured **GPU wait at 0–1 %**: the GPU is already idle waiting for the
-CPU. This is a CPU-bound workload, so fewer pixels buys nothing.
+60 fps is not a realistic goal for either console, and the Old 3DS will stay far from full
+speed.
 
-The same fact points the other way: **there is free image quality here.** The
-GPU has headroom, so `RT_SCALE` could go up at little or no FPS cost — though
-past 0.8 the target no longer fits in 512×512 and `RT_SIZE` would have to
-become 1024, which costs 4 MB of the 6 MB VRAM.
+## 9. How to measure
 
-The one resolution-dependent CPU cost worth measuring is **EFB copies**, which
-scale with pixels and involve a GPU/CPU sync.
+`log.txt` gets these lines every few seconds:
 
-### 12.2 The New 3DS is already fully exploited
-
-It is New-3DS-only by necessity — `SystemModeExt: 178MB` in the RSF, it does
-not fit on an Old 3DS — and the build already takes everything that buys:
-
-| Feature | Where |
+| Line | Meaning |
 |---|---|
-| 804 MHz clock | `CpuSpeed: 804MHz` in the RSF **and** `osSetSpeedupEnable(true)`, first line of `main` |
-| L2 cache | `EnableL2Cache: true` in the RSF, and the same call |
-| Extended memory | `SystemMode: 64MB`, `SystemModeExt: 178MB` |
-| Second core | GX thread pinned to core 2; `plat_cpu_count()` returns 2 |
+| `[prof] N fps: ...` | frame rate and the share of each kind of work. The threads run at the same time, so shares overlap |
+| `[prof] guest thread blocked on the GX thread` | over 25%: graphics is the limit. Under 5%: the game is |
+| `[gx] N ms per VI frame on the GX thread` | how busy the graphics thread is |
+| `[tl]` | draws, primitives, and what fell back to the CPU |
+| `[models]` | models drawn from the cache, refused, rebuilt, checked again |
+| `[mem]`, `[ram]` | free memory of each kind; guest memory in use |
 
-So the 804 MHz is not being left on the table, and the work is already spread
-over two cores.
-
-**The one lever not used is core 1.** On the New 3DS an app may take up to
-~80 % of the system core via `APT_SetAppCpuTimeLimit`, which is never called —
-only `APT_CheckNew3DS` is. That is a potential third core. Whether it is worth
-the complexity depends on which core is actually the critical path, which
-§11's correction says is unknown until someone runs the thing.
-
----
-
-## 13. The per-primitive cost says something is wrong
-
-Written 2026-12-18, after a request for 20-23 FPS. That is **further** from
-reach than 15, not closer: from 1.1 FPS it is ~20x. But working the measured
-numbers per primitive turns up something that does not look like slow code.
-
-§2.1 measured ~12,200 primitives per frame at 1.1 FPS. So **[estimate]**:
-
-| | |
-|---|---|
-| Frame time | 909 ms |
-| Per primitive | 74.5 us = **~59,900 cycles** at 804 MHz |
-| Rendering half only (51 %) | **~30,500 cycles** per primitive |
-| Budget for 20 FPS at the same primitive count | 4.1 us = **~3,300 cycles** |
-
-A primitive is a handful of vertices. Tens to low hundreds of cycles each is
-the right order; 30,500 is three orders out. Either primitives are far larger
-than assumed, or there is a **fixed per-primitive cost that is pathological** —
-state setup repeated per draw, a cache missing every time, a sync per
-primitive. A 10x hiding in a pathology is far more plausible than a 10x from
-grinding instruction counts, so this is the thing to chase.
-
-It cannot be chased from here. It needs a profile.
-
-### 13.1 Why the existing profile cannot answer it
-
-The guest game runs on core 0 and `gx_feed` — the whole vertex path and draw
-submission — on core 2. The `[prof]` percentages are each thread's busy time
-over wall time, so they overlap rather than sum, and **"game+rest" is computed
-as a residual**: total minus the measured buckets. Any time the guest thread
-spends *waiting on the GX thread* therefore lands in "game+rest" and reads as
-the game being expensive.
-
-That is why §2.1's "game 27-30 %" cannot distinguish a slow game from a game
-blocked on rendering, and why the §11 table is only a rough bound.
-
-### 13.2 What was added so it can
-
-Two counters for the only two places the guest thread blocks on the GX thread:
-
-| Counter | Where | Meaning |
-|---|---|---|
-| `PROF_RINGFULL` | the ring-full spin in `gx_publish`'s writer (`hw.c`) | the GX thread cannot keep up |
-| `PROF_GXSYNC` | `gx_sync` | the game waited for a drain (`GXDrawDone`) |
-
-Both are now subtracted from the residual and reported on their own line:
-
-```
-[prof] guest thread blocked on the GX thread: 31% ring full, 4% GXDrawDone
-```
-
-`tools/summarize_log.py` turns that into a verdict, since it decides which half
-of the work is worth optimizing at all:
-
-- **>= 25 % blocked** — the GX thread is the critical path. Rendering work
-  pays; guest-code work buys nothing.
-- **<= 5 % blocked** — the guest thread is the critical path. Guest-code work
-  pays; rendering work buys nothing.
-- **in between** — both halves pay something.
-
-The existing `[gx] ... ms per VI frame on the GX thread` line gives core 2's
-absolute busy time alongside it.
-
-**Until that line exists, half of any optimization effort is likely to be
-spent on the core that is not the bottleneck.** That is the single highest
--value thing left, and it costs one run.
-
----
-
-## 14. The function-entry trace costs 11 % of the generated code
-
-Written 2026-12-18. `RT_TRACE(a)` writes the guest address into a ring buffer on
-entry to **every** guest function, and there are 39,007 of them. It exists so a
-crash report can list the last functions entered, which is worth real money on a
-build this young — but it was not possible to turn off, and the default build
-was paying for more of it than it got back.
-
-### 14.1 What it cost
-
-Measured with `tools/lifter/codegen_cost.py` on devkitARM 16.1.0, over the six
-kernels, on the 3DS code path **[measured]**:
-
-| | Instructions | Loads | Stores |
-|---|---|---|---|
-| With the trace (what the build got) | 523 | 128 | 96 |
-| Without it (`-DRT_NO_TRACE`) | **465** | **104** | **84** |
-| Change | **−11.1 %** | **−18.8 %** | **−12.5 %** |
-
-For scale: the whole §8 round — CR fields in locals, the biased page table, the
-D-form split — was 564 → 465, and it was measured *without* the trace. The two
-compose; this is the larger single item.
-
-The cost is per function *entry*, so it scales with call frequency rather than
-code size. Call-heavy C++ game code pays most.
-
-**That −11.1 % is an upper bound, and real code should see roughly half.** The
-trace adds a flat ~10 ARM instructions per function entry, so the percentage
-depends entirely on average function size — and the kernels are small. They
-average 40 generated C lines per function; the real output averages
-**89** (3.48 M lines over 39,007 functions), about 2.2× larger:
-
-| Function averaging | Trace overhead |
-|---|---|
-| 77 instructions (the kernels) | 13 % |
-| 150 instructions | 6.7 % |
-| 300 instructions | 3.3 % |
-
-So expect something nearer **5–7 %** across the real build, not 11 %. Still the
-largest single item found, and still free, but it is not an order of magnitude
-and it is not 11 %.
-
-### 14.2 The part that was a bug
-
-The header read:
-
-```c
-#if defined(RT_TRACE_ENABLED) || defined(__3DS__)
-```
-
-so `__3DS__` forced the ring on and `-DRT_TRACE_ENABLED` was redundant there.
-The Makefile adds that flag only under `TRACE=1`, so a **default 3DS build wrote
-the ring on every function entry while the richer dump sites — the ones guarded
-by `RT_TRACE_ENABLED` rather than `RT_TRACE_RING` — were compiled out.** It paid
-the full price for part of the benefit, and nothing could switch it off.
-
-### 14.3 What changed
-
-The condition is now:
-
-```c
-#if defined(RT_TRACE_ENABLED) || (defined(__3DS__) && !defined(RT_NO_TRACE))
-```
-
-and `make TRACE=0` defines `RT_NO_TRACE`. **The default is unchanged** — the
-trace stays on, because a crash report without a guest backtrace is hard to act
-on and nothing here has been run yet. `TRACE=0` is for measuring, and for once
-the build is stable. `tools/azahar_cpu_tl.sh` passes `TRACE` through.
-
-**Since 2026-12-22 the default is the other way round**: the ring is off, and
-`make TRACE=1` turns it on.
-
-All three configurations (default, `TRACE=1`, `TRACE=0`) compile clean under
-`-Wall -Wextra`; the dump sites compile out with the ring.
-
----
-
-## 15. Two more closed ideas
-
-- **Branch hint on `rt_poll`.** `if (g_rt_pending)` runs at every loop
-  back-edge, so `__builtin_expect(g_rt_pending != 0, 0)` looked free. Measured:
-  465/104/84 instructions/loads/stores, **byte-identical** to the baseline. GCC
-  already lays it out that way.
-- **`-Os` for I-cache pressure.** With 39,007 functions against a 16 KiB
-  I-cache, smaller code might beat fewer instructions even at equal
-  instruction count. Measured `.text` over the kernels: `-O2` 1,860 bytes,
-  `-Os` 1,800, `-O1` 1,820 — **3.2 %**, against §8's finding that `-Os` adds 7
-  stores. Not worth it on this evidence. A real test would need the whole
-  3.48 M-line output, where the effect could differ; code *layout* (ordering
-  hot functions together) is the lever that would actually matter there, and
-  it needs profile data.
-
-
----
-
-## 16. Round of 2026-12-23: the Old 3DS
-
-A real Old 3DS showed 0.6-0.7 fps on the title screen. Azahar in Old 3DS mode at a 100 %
-clock showed 2.7 for the same scene: it does not model cache misses, so a console is some
-four times slower than it says. All numbers below are Azahar, Old 3DS, 100 %.
-
-| Step | Title | Opening scene |
-|---|---|---|
-| before | 2.7 fps | - |
-| frame clock: the guest's clock follows the frames drawn, not real time | 4.5 | - |
-| vertices straight from the guest arrays to the GPU format | 5.8 | - |
-| textures hashed only when written, light grids looked up before being built | 8.7 | 7.0 |
-| model cache: display lists kept as GPU buffers | - | 9.9 |
-| compact model vertices (48 -> 32 bytes), large textures hashed by the page | 11.5 | 10.8 |
-
-The graphics thread went from most of the frame to about a third of it. What is left is
-the recompiled game itself (60-70 % of the guest core), spread over thousands of small
-functions with no hot spot; the next step is the code the lifter writes, not the renderer.
-
-Rendering bugs found on the way:
-
-- a fourth texture that carries the main light was left out, and the model came out black;
-- `previous - a * c` lost `previous` and came out black (ribbons, the cake);
-- primitives of several hundred vertices were dropped when the heap had no large block
-  left: most of the ground of world 1 was missing on an Old 3DS. They are drawn in parts.
-
-Files in `sdmc:/3ds/nsmbw/` that turn one thing off, to tell a bug from an optimization:
-`free_clock`, `no_direct_verts`, `no_models`, `hash_textures`.
+- Compare the **same scene**: the opening alone goes from 10 to 50 fps.
+- An Old 3DS is 100% clock with New 3DS mode off; a New one is 300% with it on.
+- `python tools/summarize_log.py log.txt` prints the summary.
+- For the generated code, see the [lifter tools](../tools/lifter/README.md).
+- A frame rate says nothing about the picture: look at the map and at a course after
+  every change to the renderer. The missing grass was in a version that had measured well.

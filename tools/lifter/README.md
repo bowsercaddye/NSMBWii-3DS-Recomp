@@ -1,52 +1,62 @@
 # Lifter test tools
 
-Two tools for working on `recomp/lift.py` without a disc image or a console.
+The *lifter* (`recomp/lift.py`, with `recomp/crflow.py`) turns PowerPC functions into C.
+These tools judge a change to it before anyone waits for a full build. They need no disc
+image and no console.
 
-## `difftest.py` — is the change semantics-preserving?
+| Tool | Question it answers | Needs |
+|---|---|---|
+| `difftest.py` | does the new code still do the same thing? | `binutils-powerpc-linux-gnu`, a host `gcc` |
+| `codegen_cost.py` | is the new code smaller? | the same binutils, `arm-none-eabi-gcc` (devkitARM's works) |
+| `biascheck.c` | do guest addresses still land in the right place? | a host `gcc` |
 
-Generates random PowerPC programs, lifts each one with **two** checkouts of the
-recompiler, compiles both against the real runtime headers, runs both on the
-same random guest state and compares every observable byte afterwards: all 32
-GPRs, all 32 FPRs and their paired-single halves, the eight condition register
-fields, LR, CTR, the XER bits, FPSCR, and a hash of guest memory.
+The PowerPC binutils are a package on Linux and WSL; devkitPro does not bring them.
+
+## `difftest.py`
+
+Makes random PowerPC programs, translates each with **two** checkouts of the project, runs
+both on the same random state and compares everything a program can leave behind: all
+integer and float registers with their paired halves, the condition register, LR, CTR,
+XER, FPSCR, and a hash of guest memory.
 
 ```bash
-git worktree add /tmp/ref HEAD~1          # whatever you are comparing against
+git worktree add /tmp/ref HEAD~1          # the version to compare against
 python3 tools/lifter/difftest.py /tmp/ref . 400
 ```
 
-Every guest page is mapped onto one scratch page, so any address a program
-computes is valid and both variants see identical aliasing. `bl` goes to a stub
-that clobbers the volatile registers and rewrites the condition register, and
-`rt_poll` always fires into a handler that does the same, so the points where
-a cached register has to be written back are actually exercised.
+- Every guest page is mapped onto one scratch page, so any address is valid and both
+  versions see the same aliasing.
+- `bl` goes to a stub that overwrites the volatile registers and the condition register,
+  and `rt_poll` always fires into a handler that does the same: the places where a value
+  kept in a C variable must be written back are really exercised.
+- Every access gets a valid base register first, so the test is about the lifter and not
+  about wild pointers. Half of the programs start with a hardware address, which puts the
+  whole function on the checked accessors.
+- The programs cover plain, checked and hardware accesses, 32 and 64 bit floats, condition
+  register logic, `mfcr`/`mtcrf`/`mcrf`/`mcrxr`, float compares, and backward loops.
 
-Generated programs anchor every base register into the mapped region before
-each access, so the test is about the lifter and not about where a wild pointer
-lands. Half of them open with a hardware base, which puts the whole function on
-the checked accessors. Between them the programs cover the plain, checked and
-MMIO accessors, 32- and 64-bit float accesses, both sides of the condition
-register heuristic, CR logical ops, `mfcr`/`mtcrf`/`mcrf`/`mcrxr`, float
-compares and rc-forms, and backward loops (where `rt_poll` fires).
+A mismatch prints the lines that differ and leaves the program in `fail_<n>.s`.
 
-A mismatch prints the differing lines and leaves the program in `fail_<n>.s`.
+## `codegen_cost.py`
 
-Needs `binutils-powerpc-linux-gnu` and a host `gcc`.
-
-## `codegen_cost.py` — did the change make the code smaller?
-
-Lifts the kernels in `kernels.s`, compiles them for ARMv6k and counts the
-instructions, loads and stores GCC emits for each. Run it before and after a
-change. The kernels stand for the shapes that matter in this game: a
-compare-heavy leaf, 4x4 matrix math, a copy loop, C++ call dispatch, stack
-traffic, and compares interleaved with calls.
+Translates the kernels in `kernels.s`, compiles them for the 3DS's ARM11 and counts
+instructions, loads and stores. Run it before and after a change.
 
 ```bash
-python3 tools/lifter/codegen_cost.py            # add compiler flags if you like
+python3 tools/lifter/codegen_cost.py            # compiler flags can be added
 ```
 
-Needs `arm-none-eabi-gcc` (devkitARM's `arm-none-eabi-gcc` works too).
+The kernels are the shapes that matter in this game: a leaf full of compares, 4x4 matrix
+math, a copy loop, C++ calls, stack traffic, compares between calls.
 
-Neither tool proves the lifter itself is right — only that two versions of it
-agree, and which produces less code. They are there so a change to the
-generated code can be judged before anyone waits an hour for a full rebuild.
+## What they do not see
+
+- Both work on **one function at a time**, through `lift_function()`. A real build looks at
+  the whole program (`crflow.py`) and drops the condition bits that no function reads, not
+  even across calls. That part has to be checked on the game's own functions: translate
+  the disc with both versions and compare them function by function on random state. This
+  was done for the version of 2026-12-23 (38,933 functions, no real difference); the script
+  is not here because what it works on is the game's code.
+- They show that two versions **agree**, not that either is right.
+- Fewer instructions is not always faster: on an Old 3DS, which has 16 KiB of instruction
+  cache and no second level, total code *size* counted for more.
