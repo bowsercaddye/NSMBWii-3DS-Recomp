@@ -1618,3 +1618,155 @@ critical path and is worth everything now that it is not. It needs
 `config/hle.txt`, hence regeneration of 100 MB of C, and FIFO encodings
 derived from what the game emits rather than guessed, because a wrong one
 hangs a console.
+
+## 22. Textures hashed every frame, and a guest frame 0.15 ms too long
+
+### 22.1 Timing the pieces of a draw
+
+`plat_time_us()` is an SVC, too dear to bracket a pipe store (section 21) but
+affordable around sections of hundreds of microseconds that run a couple of
+hundred times a frame. `sub_prof` (off by default) times each piece of a GPU
+batch on core 2. World map, defaults, per frame:
+
+| piece | ms | calls |
+|---|---|---|
+| draw call (`batch_flush`) | 5.4 | 214 |
+| **texture setup** | **11.7** | 214 |
+| uniforms | 0.9 | 214 |
+| vertex write, new batch | 2.6 | 214 |
+| program, fragment ops, scissor | 3.0 | 214 |
+| **append to an open batch** | **13.6** | 1,276 |
+
+The instrument costs about 2 us a section, which is why core 2 read 80-85 ms
+with it on against 76-77 off. Uniforms at 0.9 ms said caching them was
+nearly worthless; texture setup at 54 us a batch said something was wrong.
+
+### 22.2 Every texture drawn was hashed whole, every frame
+
+Counting inside `gx_get_texture`: 77 full-content hashes over 1,002 KiB a
+frame, and no mid-frame invalidations. The cache generation advances each
+frame, so each texture drawn was re-hashed to notice the guest rewriting
+texture memory in place. NSMBW does not do that to its models -- it animates
+by switching textures -- and the case that does, video, changes every byte.
+
+The per-frame check is now a sample: sixteen 64-byte slices spread across the
+texture, plus its palette. The full hash still runs once in sixteen frames
+for each texture, staggered by identity, so a small in-place edit is caught
+within sixteen frames rather than one. Textures of 2 KiB or less are hashed
+whole as before; `tex_full_verify` restores the old rule.
+
+| | textures | KiB hashed | core 2 | map |
+|---|---|---|---|---|
+| before | 11.7 ms | 1,002 | 77.1 ms | 13.1 fps |
+| sampled | 2.8 ms | 84 | 67.7 ms | 14.7 fps |
+
+### 22.3 Two filters that each save a little
+
+- **CP writes that change nothing.** The game rewrites CP registers for every
+  shape, mostly with the values already there, and each write marked the
+  vertex setup dirty, so the next primitive reran `setup_xf` and rebuilt a
+  plan -- including the 14 in 16 that thinning then drops, which only need
+  the vertex size. Unchanged writes now return early, and `gx_vertex_size`
+  has its own cache keyed on VCD/VAT changes. Parse floor (`gx_skip_all`)
+  21.9 -> 20.0 ms. `gx_cp_always_dirty` restores it.
+- **Uniform sets that repeat.** citro3d marks a uniform dirty whatever the
+  value, and the draw re-emits every dirty register. Comparing against
+  citro3d's own copy first: draw call 5.5 -> 4.9 ms, uniform setting 0.9 ->
+  1.2 ms for the compares. `gx_unif_always` restores it.
+
+### 22.4 The parser fast path, and a race it surfaced once
+
+`parse_whole` (commit 8fa9019) handles a whole GX command where it lies --
+primitives drawn in place, XF loads written in place, everything else copied
+once and executed -- instead of feeding the byte loop one byte at a time.
+Core 2 93.2 -> 76-77 ms, map 11.5 -> 13.1 fps. `gx_parse_slow` restores the
+byte loop.
+
+One of four runs threw 253 "display list ... ignored" lines in a single
+burst as the game left the map for a level; every one of about 200 other
+logs has exactly the 3 ES-ioctl lines. The level then rendered cleanly. This
+is the existing teardown race, not the fast path's: the early draw-done
+sniffer lets the guest free display lists that core 2 is still reading in
+place. Disabling early draw-done closes it and costs 13.1 -> 10.5 fps, so it
+stays open and noted.
+
+### 22.5 What the guest does with a 67 ms frame
+
+With core 2 cheaper the guest is back near the wall, and every guest-limited
+configuration -- renderer skipped outright (`gx_skip_all`), map drawn flat --
+lands on exactly 15.0 fps with 31% of the guest idle. A saturated machine
+does not produce an exact rung with a third of its time spare, so a frame
+timeline (`vi_trace`, since removed) recorded retraces, guest idle and wake,
+draw-done tokens and every interrupt dispatch:
+
+    R50.0 V50.0 x50.1 D51.0 F51.1 x51.1 ... I100.3 D100.3 R100.3
+
+- the retrace (R) and its interrupt (V) wake the main thread (x);
+- 1 ms of copy-out, then a draw-done token (D), whose finish interrupt (F)
+  comes back at once through the early sniffer and readies the thread again;
+- 49.1 ms of game work, ending 0.15 ms **after** the third retrace at
+  50.05 ms -- so the frame waits for the fourth, at 66.7.
+
+The guest frame is 50.2 ms against a 50.05 ms rung. The 31% idle is the
+16.5 ms from just missing one retrace to the next.
+
+Getting there meant closing several plausible wrong answers, each measured:
+
+- **VIWaitForRetrace's thread queue is never waited on.** EGG waits on its
+  own message queue fed from a retrace callback.
+- **The audio cap.** It schedules a capped block a period ahead before
+  checking the cap, so a capped block was dropped rather than held. Checking
+  first changed nothing measurable.
+- **The remote-speaker alarm.** The guest appeared to wake exactly on ticks
+  of the alarm at 80270C20 (an nw4r::snd routine over four 0xA8-byte records,
+  about 6.7 ms). It was an artifact. Polls exist only in spin loops (797
+  sites) and in interrupt enable/restore, so a stretch of pure computation
+  has no polls at all; the decrementer that fell due during it is dispatched
+  at the first poll afterwards, and "idle" and "awake" are only observable at
+  polls. A gap logger found 5.8 ms and 8.5-9.4 ms poll-free stretches every
+  frame, which is ordinary game code, not blocking.
+- **Holding the retrace until the guest is idle** (released at most one
+  period late) made it worse, 74-77 ms frames: the guest goes idle in
+  `GXDrawDone` before it starts waiting for the retrace, so a released
+  retrace is consumed by nobody and the frame waits for the next.
+- **Flushing the write-gather stage on the draw-done word** (45000002)
+  changed nothing: the token was not waiting in the stage, it is written 1 ms
+  after the retrace because that is how long the copy-out takes.
+
+### 22.6 Moving the rung instead of the frame
+
+If the guest frame is 50.2 ms and the rung 50.05, a slightly longer retrace
+should let the frame fit three of them. `vi_period_us` sets the emulated VI
+period (default 16,683). On the flat map, where the guest is the limit:
+
+| VI period | three retraces | map, flat | frames on the 3-retrace rung |
+|---|---|---|---|
+| 16,683 us | 50.05 ms | 15.0 fps | 67-68 of 120 |
+| 16,900 us | 50.7 ms | 15.6 fps | 25 of 120 |
+| 17,500 us | 52.5 ms | **17.0 fps** | **108-117 of 120** |
+
+So in this view the guest frame is 51-52 ms, a little longer than the single
+timeline suggested. NSMBW steps its logic once per frame, so the 17.5 ms
+period's 13% more logical frames are 13% more game speed as well as
+smoothness. It is not the default: it slows every 60 and 30 fps scene by 5%,
+at defaults the map is limited by core 2 (67 ms) so it does nothing there,
+and no level could be reached for measurement (autoplay did not enter one in
+300 s). It is the lever to try first on a level that sits just under a rung.
+
+### 22.7 Where it stands
+
+| | core 2 | map, defaults | map, flat |
+|---|---|---|---|
+| start of session | 76-77 ms | 13.1 fps | 15.0 fps |
+| textures sampled | 67.7 ms | 14.7 fps | 15.0 fps |
+| CP and uniform filters | 67.2 ms | 14.8 fps | 15.0 fps |
+| + `vi_period_us:17500` | 67.1 ms | 14.8 fps | 17.0 fps |
+
+The map at defaults is now held by **both** sides at once: core 2 at 67 ms
+and the guest at 51-52 ms, against the 50 ms the 20 fps rung needs. Core 2's
+frame is about 20 ms of parsing (`gx_skip_all`), 17 ms of vertex loading
+(`gx_no_submit` minus that) and 30 ms of submission, of which converting
+vertices for the GPU is about 16 ms. A fused loader that writes the GPU's
+vertex format directly, skipping the intermediate `GXRawVertex`, is the
+largest remaining piece on that side. On the guest side, 1-2 ms is all the
+20 fps rung needs, so the GX SDK HLE of section 21 is worth doing next.

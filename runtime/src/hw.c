@@ -32,7 +32,11 @@ static uint32_t s_unknown_logged;
 static uint32_t s_stat_gx_bytes, s_stat_draw_done, s_stat_tokens, s_stat_vi_irq;
 static uint32_t s_stat_fifo_calls;
 
-#define FRAME_US 16683               /* NTSC 59.94 Hz */
+#define FRAME_US s_frame_us
+/* NTSC is 16,683 us a retrace. vi_period_us overrides it, for measuring
+ * where a frame sits against the retrace rungs (see section 22 of the
+ * performance report). */
+static uint32_t s_frame_us = 16683;
 
 static uint32_t reg_off(uint32_t a) { return a & 0xFFFF; }
 
@@ -69,6 +73,11 @@ static void stage_init(void);
 
 void hw_init(void)
 {
+    {
+        int us = rt_debug_num("vi_period_us", 0);
+        if (us >= 8000 && us <= 40000)
+            s_frame_us = (uint32_t)us;
+    }
     s_next_retrace_us = rt_time_us() + FRAME_US;
     stage_init();
 }
