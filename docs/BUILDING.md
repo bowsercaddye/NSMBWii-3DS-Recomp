@@ -137,8 +137,8 @@ In Azahar:
 
 > [!NOTE]
 > Azahar does not reproduce how slow the console's memory is, so it shows **more** frames
-> per second than a console. On the title screen a real Old 3DS gave 3.5 where Azahar
-> gave 11.5. Use it to compare two versions, not to know how the game will run.
+> per second than a console. On the title screen a real Old 3DS gives 5 - 7 where Azahar
+> gives 18. Use it to compare two versions, not to know how the game will run.
 
 One script does everything, from the disc to the files in Azahar's folder, and skips what
 is already there:

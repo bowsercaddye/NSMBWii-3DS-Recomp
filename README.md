@@ -40,13 +40,13 @@ Not fast enough yet. Frames per second:
 
 | | Title screen | World 1 map | Course 1-1 |
 |---|---|---|---|
+| **Old 3DS, real console** | **5 - 7** | not measured | not measured |
 | Old 3DS, in the Azahar emulator | 18 | 10 - 11 | 23 - 29 |
 | New 3DS, in the Azahar emulator | 47 - 57 | 55 - 57 | 55 - 57 |
 
 **A real console is slower than the emulator**, which does not count the time spent waiting
-for memory. The version before this one gave 11 fps on the title screen in Azahar and
-**3.5 on a real Old 3DS**. This version has not been measured on a console yet, and no
-version has been measured on a real New 3DS.
+for memory: about three times slower on an Old 3DS. The version before this one ran the
+title screen at 3.5 fps on the console. Nothing has been measured on a real New 3DS yet.
 
 Where the time goes and what comes next is in the
 [performance report](docs/3DS_PERFORMANCE_REPORT.md).

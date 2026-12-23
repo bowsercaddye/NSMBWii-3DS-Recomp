@@ -25,7 +25,9 @@ replaces are in the git history of this file.
 |---|---|---|
 | first one that started | 2.7 | 0.6 - 0.7 |
 | model cache and the rest of the graphics work (`251d74c`) | 11.3 | **3.5** |
-| this one: lighter generated code | **about 18** | not measured yet |
+| this one: lighter generated code | **about 18** | **5 - 7** |
+
+The birthday scene of the opening also runs at 5 - 7 on the console.
 
 Other scenes of this version on an Old 3DS, Azahar at 100%:
 
@@ -45,8 +47,8 @@ not been measured on a console.
 
 Azahar counts instructions, not cache misses. The Old 3DS has 16 KiB of data cache,
 16 KiB of instruction cache and nothing behind them, so on a console every miss waits for
-main memory and the game runs about **3.3 times slower** than Azahar says (11.5 against 3.5
-on the same scene of the same version).
+main memory and the game runs about **three times slower** than Azahar says: on the title
+screen 11.5 against 3.5 for the version before, 18 against 5 - 7 for this one.
 
 - Azahar is good for comparing two versions, and for finding which thread is waiting.
 - Only the console says how fast the game is.
@@ -156,9 +158,12 @@ free then, but in small pieces.
 
 ## 8. What is next
 
-1. **Measure this version on a real Old 3DS.** Everything below depends on it.
+1. **Measure the map and course 1-1 on a real Old 3DS**, and keep the console's `log.txt`:
+   it says which of the two threads is the limit there. Everything below depends on it.
 2. **The graphics thread**, the limit on the title screen and on the map (the game waits
-   for it 60% of the time there): find what its 50 ms are made of with `gx_profile`, on the console.
+   for it 60% of the time there): find what its 50 ms are
+   made of. `gx_profile` does not show it, it samples the functions of the game: this needs
+   timers in the graphics code, read on the console.
 3. **Memory order of the code**: put the functions that run every frame next to each other,
    for the small instruction cache. Azahar cannot show the gain; it needs a list of hot
    functions and a console.

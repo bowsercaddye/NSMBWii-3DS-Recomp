@@ -161,7 +161,7 @@ have to exist, empty. Those marked *N* hold a number.
 
 | File | Effect |
 |---|---|
-| `gx_profile` | sample where the graphics thread spends its time |
+| `gx_profile` | list the busiest functions of the game every 10 s, by sampling. Only in a build made with `TRACE=1` |
 | `vtx_stats`, `gx_dl_hash` | what kind of vertices and display lists go by |
 | `gx_skip_all`, `gx_skip_dl`, `gx_no_submit` | leave out a part of the work, to see its cost |
 | `gx_prim_budget`, `gx_keep_nth`, `gx_min_verts`, `gx_max_verts` *N* | leave out some primitives |
