@@ -63,6 +63,7 @@ static void gfx_prim_counted(void) { s_prims_cur++; }
  * counters are meant to avoid; the last is a genuine state change. */
 static uint32_t s_sig_path[3];
 static void batch_flush(void);
+static void frag_forget(void);
 /* "sub_prof": time the pieces of a GPU draw directly. Per-batch sections run
  * for hundreds of microseconds and there are a couple of hundred a frame, so
  * an SVC either side is affordable here, unlike the write-gather pipe where
@@ -497,6 +498,7 @@ static void begin_frame(void)
         return;               /* s_in_frame stays 0: nothing draws this frame */
 
     C3D_FrameDrawOn(s_efb_rt);
+    frag_forget();
     s_vpos = 0;
     s_ipos = 0;
     s_in_frame = 1;
@@ -526,6 +528,7 @@ static void ensure_space(uint32_t nverts, uint32_t nidx)
     }
     s_tl_count[5]++;
     C3D_FrameDrawOn(s_efb_rt);
+    frag_forget();
     s_vpos = 0;
     s_ipos = 0;
 }
@@ -669,9 +672,29 @@ static GPU_BLENDFACTOR gx_blend_factor(uint32_t f, int is_src)
     }
 }
 
+/* Fragment ops and the scissor are re-applied for every batch, and each
+ * citro3d setter marks its state dirty for the next draw to re-emit, though
+ * the GX registers behind them rarely change between batches. The last
+ * registers applied are remembered; anything else that sets this state --
+ * the EFB copies, the present, every change of render target -- forgets
+ * them (frag_forget), so the next batch applies in full. "gx_frag_always"
+ * re-applies every time. */
+static uint32_t s_frag_key[4], s_scis_key[3];
+static int s_frag_valid, s_scis_valid, s_frag_always = -1;
+static void frag_forget(void) { s_frag_valid = s_scis_valid = 0; }
+
 static void apply_fragment_ops(void)
 {
     uint32_t zm = g_gx.bp[BP_ZMODE], cm = g_gx.bp[BP_CMODE0], gen = g_gx.bp[BP_GENMODE];
+    if (s_frag_always < 0)
+        s_frag_always = rt_debug_flag("gx_frag_always");
+    {
+        uint32_t key[4] = {zm, cm, gen & (3u << 14), g_gx.bp[BP_ALPHACOMPARE]};
+        if (s_frag_valid && !s_frag_always && !memcmp(key, s_frag_key, sizeof key))
+            return;
+        memcpy(s_frag_key, key, sizeof key);
+        s_frag_valid = 1;
+    }
     int mask = 0;
     if (BITS(cm, 3, 1)) mask |= GPU_WRITE_RED | GPU_WRITE_GREEN | GPU_WRITE_BLUE;
     if (BITS(cm, 4, 1)) mask |= GPU_WRITE_ALPHA;
@@ -1436,6 +1459,13 @@ static void to_rt(const GXVertex *v, const DrawSetup *ds, const float scale[3][2
 static void set_scissor(void)
 {
     uint32_t tl = g_gx.bp[BP_SCISSOR_TL], br = g_gx.bp[BP_SCISSOR_BR], off = g_gx.bp[BP_SCISSOR_OFFSET];
+    {
+        uint32_t key[3] = {tl, br, off};
+        if (s_scis_valid && s_frag_always <= 0 && !memcmp(key, s_scis_key, sizeof key))
+            return;
+        memcpy(s_scis_key, key, sizeof key);
+        s_scis_valid = 1;
+    }
     int ox = (int)BITS(off, 0, 10) * 2, oy = (int)BITS(off, 10, 10) * 2;
     int x0 = (int)BITS(tl, 12, 11) - ox, y0 = (int)BITS(tl, 0, 11) - oy;
     int x1 = (int)BITS(br, 12, 11) - ox + 1, y1 = (int)BITS(br, 0, 11) - oy + 1;
@@ -2260,9 +2290,13 @@ static void simple_env(int textured)
         C3D_TexEnvInit(C3D_GetTexEnv(i));
     C3D_TexEnvBufUpdate(C3D_Both, 0);
     C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    frag_forget();
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    frag_forget();
     C3D_CullFace(GPU_CULL_NONE);
+    frag_forget();
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    frag_forget();
 }
 
 /* EFB rect -> RT texture coordinates */
@@ -2328,11 +2362,14 @@ static void copy_to_texture(int x0, int y0, int w, int h, int half, uint32_t cop
     static const float white[4] = {1, 1, 1, 1};
     quad(q, -1, -1, x1n, y1n, -0.5f, sx0, st0, sx1, st1, white);
     C3D_FrameDrawOn(g->rt);
+    frag_forget();
     simple_env(1);
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    frag_forget();
     C3D_TexBind(0, &s_efb_tex);
     draw_verts(q, 6);
     C3D_FrameDrawOn(s_efb_rt);
+    frag_forget();
     patch_textures(g, dest, copy_fmt);
 }
 
@@ -2386,13 +2423,16 @@ static void patch_textures(GpuTex *src, uint32_t dest, uint32_t copy_fmt)
         static const float white[4] = {1, 1, 1, 1};
         quad(q, x0, ybot, x1, ytop, -0.5f, 0, (float)src->h / src->tex.height, (float)src->w / src->tex.width, 0, white);
         C3D_FrameDrawOn(g->rt);
+        frag_forget();
         simple_env(1);
         C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+        frag_forget();
         C3D_TexSetFilter(&src->tex, g->w < g->gw ? GPU_LINEAR : GPU_NEAREST, GPU_NEAREST);
         C3D_TexBind(0, &src->tex);
         draw_verts(q, 6);
     }
     C3D_FrameDrawOn(s_efb_rt);
+    frag_forget();
 }
 
 static void clear_rect(int x0, int y0, int w, int h)
@@ -2413,6 +2453,7 @@ static void clear_rect(int x0, int y0, int w, int h)
     if (BITS(cm, 4, 1)) mask |= GPU_WRITE_ALPHA;
     if (BITS(g_gx.bp[BP_ZMODE], 4, 1)) mask |= GPU_WRITE_DEPTH;
     C3D_DepthTest(true, GPU_ALWAYS, (GPU_WRITEMASK)mask);
+    frag_forget();
     draw_verts(q, 6);
 }
 
@@ -2633,8 +2674,10 @@ void gfx_present(void)
             q[i].tc[1][0] = q[i].tc[1][1] = q[i].tc[2][0] = q[i].tc[2][1] = 0;
         }
         C3D_FrameDrawOn(s_screen);
+        frag_forget();
         simple_env(1);
         C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+        frag_forget();
         C3D_TexBind(0, &s_efb_tex);
         draw_verts(q, 6);
     }

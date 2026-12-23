@@ -1683,6 +1683,14 @@ whole as before; `tex_full_verify` restores the old rule.
   differed. Appends 13.6 -> 11.8 ms, core 2 67.2 -> 65.4 ms, map 14.8 ->
   15.4 fps. `tl_general` turns it off.
 
+- **Fragment ops and scissor remembered.** Re-applied for every batch, and
+  every citro3d setter marks state for the draw to re-emit, though the GX
+  registers behind them rarely change between batches. The last registers
+  applied are kept; the EFB copies, the present and every change of render
+  target forget them. Draw call 5.1 -> 4.4 ms, core 2 63.5 -> 62.7 ms; the
+  map screenshot at 230 s matches the previous build's apart from animation
+  phase. `gx_frag_always` re-applies every time.
+
 ### 22.4 The parser fast path, and a race it surfaced once
 
 `parse_whole` (commit 8fa9019) handles a whole GX command where it lies --
@@ -1770,9 +1778,10 @@ and no level could be reached for measurement (autoplay did not enter one in
 | textures sampled | 67.7 ms | 14.7 fps | 15.0 fps |
 | CP and uniform filters | 67.2 ms | 14.8 fps | 15.0 fps |
 | vertex writer, decisions per primitive | 65.4 ms | 15.4 fps | 15.0 fps |
+| fragment ops and scissor remembered | 62.7 ms | 15.5-16.0 fps | 15.0 fps |
 | + `vi_period_us:17500` (opt-in) | 67.1 ms | 14.8 fps | 17.0 fps |
 
-The map at defaults is now held by **both** sides at once: core 2 at 65 ms
+The map at defaults is now held by **both** sides at once: core 2 at 63 ms
 and the guest at 51-52 ms, against the 50 ms the 20 fps rung needs. Core 2's
 frame is about 20 ms of parsing (`gx_skip_all`), 17 ms of vertex loading
 (`gx_no_submit` minus that) and 30 ms of submission, of which converting
