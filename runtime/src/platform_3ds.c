@@ -186,6 +186,81 @@ static void profiler(void *arg)
 #endif
 }
 
+/* Inclusive profile: "stack_prof" walks the guest's stack back chain every
+ * millisecond and credits each function on it once, so a function's figure is
+ * the time spent in it and everything it called -- which part of the game's
+ * frame, rather than which leaf. Works without the trace ring. The guest may
+ * be anywhere when it is read; a torn chain costs one odd sample. Function
+ * addresses only: build/gen/symbols.txt has the names there are. */
+#define SPROF_SLOTS 4096
+static struct { uint32_t addr, hits, parent; } *s_sprof;
+
+static uint32_t func_start(uint32_t a)
+{
+    uint32_t lo = 0, hi = g_ppc_func_count;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        if (g_ppc_funcs[mid].addr <= a) lo = mid + 1; else hi = mid;
+    }
+    return lo ? g_ppc_funcs[lo - 1].addr : 0;
+}
+
+static void stack_profiler(void *arg)
+{
+    (void)arg;
+    s_sprof = calloc(SPROF_SLOTS, sizeof *s_sprof);
+    if (!s_sprof)
+        return;
+    uint32_t total = 0;
+    uint64_t next_report = plat_time_us() + 10000000ull;
+    for (;;) {
+        svcSleepThread(1000000LL);
+        uint32_t ra[48], n = 0, sp = rt_guest_sp();
+        for (int k = 0; k < 48 && sp >= 0x80000000u && sp < 0x94000000u && !(sp & 3); k++) {
+            uint32_t next = ld32(sp);
+            if (next <= sp || next >= 0x94000000u)
+                break;
+            uint32_t a = func_start(ld32(next + 4));
+            uint32_t dup = 0;
+            for (uint32_t j = 0; j < n; j++)
+                dup |= ra[j] == a;
+            if (a && !dup)
+                ra[n++] = a;
+            sp = next;
+        }
+        total++;
+        for (uint32_t j = 0; j < n; j++) {
+            uint32_t h = (ra[j] * 2654435761u) >> 20;
+            for (uint32_t i = 0; i < 64; i++) {
+                uint32_t k = (h + i) & (SPROF_SLOTS - 1);
+                if (s_sprof[k].addr == ra[j] || !s_sprof[k].addr) {
+                    s_sprof[k].addr = ra[j];
+                    s_sprof[k].hits++;
+                    s_sprof[k].parent = j + 1 < n ? ra[j + 1] : 0;
+                    break;
+                }
+            }
+        }
+        if (plat_time_us() < next_report)
+            continue;
+        rt_log("[stack] %lu samples", (unsigned long)total);
+        for (int rank = 0; rank < 90; rank++) {
+            uint32_t b = 0;
+            for (uint32_t i = 1; i < SPROF_SLOTS; i++)
+                if (s_sprof[i].hits > s_sprof[b].hits) b = i;
+            if (s_sprof[b].hits * 100 < total)
+                break;
+            rt_log("[stack] %lu.%lu %08lX %08lX", (unsigned long)(s_sprof[b].hits * 100ull / total),
+                   (unsigned long)(s_sprof[b].hits * 1000ull / total % 10),
+                   (unsigned long)s_sprof[b].addr, (unsigned long)s_sprof[b].parent);
+            s_sprof[b].hits = 0;
+        }
+        memset(s_sprof, 0, SPROF_SLOTS * sizeof *s_sprof);
+        total = 0;
+        next_report = plat_time_us() + 10000000ull;
+    }
+}
+
 static void watchdog(void *arg)
 {
     (void)arg;
@@ -594,6 +669,8 @@ int main(void)
         Thread th = threadCreate(profiler, NULL, 32 * 1024, s_base_prio, -2, true);
         rt_log("[guest] sampling profiler thread: %s", th ? "started" : "FAILED");
     }
+    if (rt_debug_flag("stack_prof"))
+        threadCreate(stack_profiler, NULL, 16 * 1024, s_base_prio, -2, true);
     svcSetThreadPriority(CUR_THREAD_HANDLE, s_guest_prio);
     rt_log("threads: services at priority %ld, guest at %ld", (long)s_base_prio, (long)s_guest_prio);
     gfxInitDefault();

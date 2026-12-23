@@ -110,7 +110,18 @@ void hw_update(void)
         gx_publish();
     dsp_update();
     uint64_t now = rt_time_us();
+    extern volatile int g_vi_hurry;
+    static uint64_t s_last_retrace;
+    if (g_vi_hurry && now < s_next_retrace_us && now - s_last_retrace >= 1500) {
+        /* The main loop is behind and waiting only for the display to be free.
+         * Nothing here scans out line by line, so the retrace it waits for can
+         * come now: standing out the rest of the period would lose half of one
+         * for every picture. The flag stays up until the main loop has its
+         * display: the wait is for two retraces, not one. */
+        s_next_retrace_us = now;
+    }
     if (now >= s_next_retrace_us) {
+        s_last_retrace = now;
         s_next_retrace_us += FRAME_US;
         if (s_next_retrace_us < now)       /* we fell behind: don't burst */
             s_next_retrace_us = now + FRAME_US;

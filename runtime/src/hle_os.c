@@ -473,6 +473,13 @@ uint64_t rt_guest_to_real_us(uint64_t guest)
  * the guest idles again, as on a slower console. */
 void rt_time_adapt(void)
 {
+    /* This slows the guest clock so a machine that cannot keep up takes fewer
+     * retrace interrupts. The main loop paces itself by real time now, and
+     * having no idle time to spare is its normal state, not a sign of falling
+     * behind. */
+    extern int g_step_pacing;
+    if (g_step_pacing)
+        return;
     static uint64_t t0;
     uint64_t now = plat_time_us();
     if (!t0 || now <= t0) {
@@ -532,6 +539,7 @@ static HostThread *s_cur;        /* baton holder */
 
 /* cpu is the first member: the baton holder's guest registers */
 static HostThread *s_cur_for_dump(void) { return s_cur; }
+uint32_t rt_guest_sp(void) { return s_cur ? ((PPCContext *)s_cur)->r[1] : 0; }
 
 /* for a host crash handler: the guest thread running and the last guest
  * functions entered, oldest first */

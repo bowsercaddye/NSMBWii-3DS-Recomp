@@ -1178,6 +1178,59 @@ static int prog_key(const DrawSetup *ds, uint32_t *k)
     return n;
 }
 
+/* "tev_dump": log each material the first time it is translated -- the TEV
+ * stages as the game set them, what they sample and how many of the PICA's six
+ * stages the translation took. */
+static void dump_material(const DrawSetup *ds, const Program *p)
+{
+    static int on = -1;
+    if (on < 0)
+        on = rt_debug_flag("tev_dump");
+    if (!on)
+        return;
+    uint32_t gen = g_gx.bp[BP_GENMODE];
+    int ns = (int)BITS(gen, 10, 4) + 1;
+    rt_log("[tev] frame %lu %s: %d stages -> %d, %d units, chans %lu, cc %08lX/%08lX, genmode %06lX zmode %02lX cm %04lX ac %06lX",
+           (unsigned long)s_frame, g_gx.xf_regs[XF_PROJECTION + 6] ? "ortho" : "persp", ns, p->n, ds->nunits,
+           (unsigned long)(g_gx.xf_regs[XF_NUM_COLORS] & 3), (unsigned long)g_gx.xf_regs[XF_COLOR0_CNTRL],
+           (unsigned long)g_gx.xf_regs[XF_ALPHA0_CNTRL], (unsigned long)gen, (unsigned long)g_gx.bp[BP_ZMODE],
+           (unsigned long)(g_gx.bp[BP_CMODE0] & 0xFFFF), (unsigned long)g_gx.bp[BP_ALPHACOMPARE]);
+    for (int s = 0; s < ns; s++) {
+        uint32_t t = g_gx.bp[BP_TREF(s)] >> ((s & 1) * 12), ks = g_gx.bp[BP_KSEL(s / 2)] >> ((s & 1) * 10);
+        uint32_t c = g_gx.bp[BP_TEV_COLOR(s)], a = g_gx.bp[BP_TEV_ALPHA(s)];
+        rt_log("[tev]  %d: map %lu coord %lu en %lu chan %lu | c %lu,%lu,%lu,%lu op %lu b%lu s%lu d%lu | a %lu,%lu,%lu,%lu op %lu b%lu s%lu d%lu sw %lu%lu | k %02lX %02lX ind %06lX", s,
+               (unsigned long)BITS(t, 0, 3), (unsigned long)BITS(t, 3, 3), (unsigned long)BITS(t, 6, 1), (unsigned long)BITS(t, 7, 3),
+               (unsigned long)BITS(c, 12, 4), (unsigned long)BITS(c, 8, 4), (unsigned long)BITS(c, 4, 4), (unsigned long)BITS(c, 0, 4),
+               (unsigned long)BITS(c, 18, 1), (unsigned long)BITS(c, 16, 2), (unsigned long)BITS(c, 20, 2), (unsigned long)BITS(c, 22, 2),
+               (unsigned long)BITS(a, 13, 3), (unsigned long)BITS(a, 10, 3), (unsigned long)BITS(a, 7, 3), (unsigned long)BITS(a, 4, 3),
+               (unsigned long)BITS(a, 18, 1), (unsigned long)BITS(a, 16, 2), (unsigned long)BITS(a, 20, 2), (unsigned long)BITS(a, 22, 2),
+               (unsigned long)BITS(a, 2, 2), (unsigned long)BITS(a, 0, 2),
+               (unsigned long)BITS(ks, 4, 5), (unsigned long)BITS(ks, 9, 5), (unsigned long)(g_gx.bp[0x10 + s] & 0xFFFFFF));
+    }
+    for (int m = 0; m < 8; m++) {
+        if (ds->unit[m] < 0) {
+            for (int s = 0; s < ns; s++) {
+                uint32_t t = g_gx.bp[BP_TREF(s)] >> ((s & 1) * 12);
+                if (BITS(t, 6, 1) && BITS(t, 0, 3) == (uint32_t)m) {
+                    rt_log("[tev]  map %d has no unit", m);
+                    break;
+                }
+            }
+            continue;
+        }
+        uint32_t i0 = g_gx.bp[BP_TX_IMAGE0(m)], ad = (g_gx.bp[BP_TX_IMAGE3(m)] & 0xFFFFFF) << 5;
+        int w = (int)BITS(i0, 0, 10) + 1, h = (int)BITS(i0, 10, 10) + 1;
+        rt_log("[tev]  map %d unit %d: %dx%d fmt %lu at %08lX%s, texgen %08lX", m, ds->unit[m], w, h, (unsigned long)BITS(i0, 20, 4),
+               (unsigned long)ad, ghash_find(ad, 1, w, h) ? " (EFB copy)" : "",
+               (unsigned long)g_gx.xf_regs[XF_TEXGEN0 + ds->unit_coord[ds->unit[m]]]);
+    }
+    for (int r = 0; r < 4; r++)
+        rt_log("[tev]  r%d %.2f %.2f %.2f %.2f  k%d %.2f %.2f %.2f %.2f", r, g_gx.tev_reg[r][0], g_gx.tev_reg[r][1],
+               g_gx.tev_reg[r][2], g_gx.tev_reg[r][3], r, g_gx.tev_konst[r][0], g_gx.tev_konst[r][1],
+               g_gx.tev_konst[r][2], g_gx.tev_konst[r][3]);
+    rt_log("[tev]  mat %08lX amb %08lX", (unsigned long)g_gx.xf_regs[XF_MATERIAL0], (unsigned long)g_gx.xf_regs[XF_AMBIENT0]);
+}
+
 static const Program *cached_program(const DrawSetup *ds)
 {
     uint32_t key[96];
@@ -1190,6 +1243,7 @@ static const Program *cached_program(const DrawSetup *ds)
         memcpy(c->key, key, n * sizeof key[0]);
         c->n = n;
         build_program(ds, &c->prog);
+        dump_material(ds, &c->prog);
     }
     return &c->prog;
 }

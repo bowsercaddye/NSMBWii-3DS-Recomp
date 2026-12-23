@@ -1,4 +1,6 @@
 #pragma once
+#include <stdint.h>
+uint32_t rt_guest_sp(void);          /* the running guest thread's r1, for profiling */
 #include "ppc_context.h"
 
 #define REL_BASE 0x93400000u

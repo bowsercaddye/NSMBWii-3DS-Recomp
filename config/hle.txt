@@ -3,6 +3,7 @@
 # Addresses are for SMNE01 rev 2.
 
 # --- CPU / OS primitives (runtime/src/hle_os.c)
+800E4E40             hle_main_step       # one pass of the main loop: steps and pictures apart
 OSLoadContext        hle_OSLoadContext
 OSSaveContext        hle_OSSaveContext_indirect   # direct calls get setjmp inline
 OSEnableInterrupts   hle_OSEnableInterrupts
