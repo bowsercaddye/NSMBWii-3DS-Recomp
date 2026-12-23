@@ -112,7 +112,7 @@ void hw_update(void)
     uint64_t now = rt_time_us();
     extern volatile int g_vi_hurry;
     static uint64_t s_last_retrace;
-    if (g_vi_hurry && now < s_next_retrace_us && now - s_last_retrace >= 1500) {
+    if (g_vi_hurry && now < s_next_retrace_us && now - s_last_retrace >= 200) {
         /* The main loop is behind and waiting only for the display to be free.
          * Nothing here scans out line by line, so the retrace it waits for can
          * come now: standing out the rest of the period would lose half of one

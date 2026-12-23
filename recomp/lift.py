@@ -186,7 +186,7 @@ class FunctionLifter:
                     f"\t{self.overrides[fn.start]}(c);", "}", ""]
         self.emit(f"RT_TRACE({h32(fn.start)});")
         if self.hook:
-            self.emit(f"{self.hook}(c);")
+            self.emit(f"if ({self.hook}(c)) return;" if self.hook.startswith("skip_") else f"{self.hook}(c);")
         # trim trailing padding after the last block-ending instruction
         insns = fn.insns
         last = len(insns)

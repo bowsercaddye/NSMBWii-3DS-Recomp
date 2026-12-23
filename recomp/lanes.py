@@ -127,7 +127,7 @@ def call_reads(name):
     """(hard reads, soft reads, leaves the lanes alone) of a helper."""
     if name.startswith(("hle_savegpr_", "hle_restgpr_", "hle_savefpr_", "hle_restfpr_")):
         return BIT["r11"], 0, True
-    if name == "hle_nop" or name.startswith("hook_"):    # hooks run on entry
+    if name == "hle_nop" or name.startswith(("hook_", "skip_")):    # hooks run on entry
         return 0, 0, True
     if name == "hle_OSRestoreInterrupts":
         return BIT["r3"], BIT["lr"], False

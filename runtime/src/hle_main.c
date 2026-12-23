@@ -42,6 +42,9 @@
 int g_step_pacing;            /* hle_os.c leaves the guest clock alone when set */
 volatile int g_vi_hurry;      /* hw.c: the next retrace need not wait for its time */
 
+extern int g_step_draws;      /* hle_lazy.c */
+extern uint32_t g_step_no, g_paint_no;
+
 void gx_picture_mark(void);
 int gx_pictures_behind(void);
 
@@ -125,6 +128,7 @@ void hle_main_step(PPCContext *c)
             registered = 0;
         }
         n_paint++;
+        g_paint_no++;
         uint64_t t1 = plat_time_us();
         t_paint += t1 - t0;
         t0 = t1;
@@ -165,7 +169,10 @@ void hle_main_step(PPCContext *c)
             uint32_t stop = c->r[13] + (uint32_t)SD_PROC_STOP, was = ld32(stop);
             if (!draw)
                 st32(stop, was | PROC_STOP_DRAW);
+            g_step_no++;
+            g_step_draws = draw;
             CALL(80162E10, 800E4F68);                 /* fManager_c::mainLoop */
+            g_step_draws = 1;
             if (!draw && !(was & PROC_STOP_DRAW))
                 st32(stop, ld32(stop) & ~PROC_STOP_DRAW);
             st32(c->r[13] + (uint32_t)SD_GAME_FRAMES, sd(c, SD_GAME_FRAMES) + 1);

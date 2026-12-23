@@ -123,3 +123,7 @@ PSMTXMultVec hle_PSMTXMultVec
 
 # Entry hooks: + runs the C function first, then the original
 801D4710 +hook_heap_free
+80168180 +hook_mdl_node
+# skip_*: returns to the caller when the C function says so
+8016A1A0 +skip_mdl_calc
+802CD4B0 +skip_light_maps
