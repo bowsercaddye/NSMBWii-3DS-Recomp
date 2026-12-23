@@ -126,6 +126,8 @@ PSMTXMultVec hle_PSMTXMultVec
 800B3100 hle_RectOverlap
 80080880 hle_BgCtrInSpan
 8010A6C0 hle_TileQuad
+801C7350 hle_GXLoadTexObjPreLoaded
+801C5570 hle_GXBegin
 
 # Entry hooks: + runs the C function first, then the original
 801D4710 +hook_heap_free
