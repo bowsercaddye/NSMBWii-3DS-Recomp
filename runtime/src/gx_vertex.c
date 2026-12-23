@@ -159,7 +159,7 @@ static void color_tables(void)
     for (int i = 0; i < 256; i++) s_f255[i] = i / 255.0f;
 }
 
-static void read_color(const uint8_t *p, uint32_t fmt, uint8_t *c, float *out)
+static inline void read_color8(const uint8_t *p, uint32_t fmt, uint8_t *c)
 {
     switch (fmt) {
     case 0: { uint32_t v = p[0] << 8 | p[1];
@@ -171,6 +171,11 @@ static void read_color(const uint8_t *p, uint32_t fmt, uint8_t *c, float *out)
               c[0] = s_c6[v >> 18]; c[1] = s_c6[(v >> 12) & 63]; c[2] = s_c6[(v >> 6) & 63]; c[3] = s_c6[v & 63]; break; }
     default: c[0] = p[0]; c[1] = p[1]; c[2] = p[2]; c[3] = p[3]; break;
     }
+}
+
+static void read_color(const uint8_t *p, uint32_t fmt, uint8_t *c, float *out)
+{
+    read_color8(p, fmt, c);
     out[0] = s_f255[c[0]]; out[1] = s_f255[c[1]]; out[2] = s_f255[c[2]]; out[3] = s_f255[c[3]];
 }
 
@@ -187,7 +192,7 @@ typedef struct {
     CompReader rd;
 } Attr;
 
-typedef struct {
+typedef struct VtxPlan {
     int valid, nrm_idx3;
     uint32_t pnmtx_direct, texmtx_direct;   /* bit i: texmtx index i in the stream */
     Attr pos, nrm, col[2], tex[8];
@@ -201,6 +206,8 @@ typedef struct {
      * stride included, which invalidates every plan. */
     const uint8_t *abase[16];
     uint32_t astride[16];
+    uint8_t off_pos, off_nrm, off_col[2], off_tex[8];    /* where each attribute is in the stream */
+    uint32_t key;                                        /* names the format and the arrays */
 } VtxPlan;
 
 static VtxPlan s_vplan[8];
@@ -307,6 +314,32 @@ static void build_vplan(int vat)
             pl->ntex = i + 1;
     }
     pl->vsize = compute_vertex_size(vat);
+    {
+        uint32_t o = pl->pnmtx_direct + (uint32_t)__builtin_popcount(pl->texmtx_direct);
+#define STREAM(at) ((at).type == 1 ? (at).size : (at).type ? (at).type - 1u : 0u)
+        pl->off_pos = (uint8_t)o;
+        o += STREAM(pl->pos);
+        pl->off_nrm = (uint8_t)o;
+        o += STREAM(pl->nrm) * (pl->nrm_idx3 ? 3 : 1);
+        for (int i = 0; i < 2; i++) {
+            pl->off_col[i] = (uint8_t)o;
+            o += STREAM(pl->col[i]);
+        }
+        for (int i = 0; i < 8; i++) {
+            pl->off_tex[i] = (uint8_t)o;
+            o += STREAM(pl->tex[i]);
+        }
+#undef STREAM
+        uint32_t k = (lo * 0x9E3779B1u ^ hi) * 0x85EBCA77u;
+        for (int i = 0; i < 3; i++)
+            k = (k ^ g_gx.cp_vat[i][vat]) * 0x9E3779B1u;
+        for (int i = 0; i < 12; i++) {
+            const Attr *at = i == 0 ? &pl->pos : i == 1 ? &pl->nrm : i < 4 ? &pl->col[i - 2] : &pl->tex[i - 4];
+            if (at->type >= 2)
+                k = ((k ^ g_gx.cp_array_base[i]) * 0x85EBCA77u ^ g_gx.cp_array_stride[i] ^ (uint32_t)i << 16) * 0x9E3779B1u;
+        }
+        pl->key = k;
+    }
     pl->valid = 1;
 }
 
@@ -319,6 +352,8 @@ static int narrow_load(void)
     return v;
 }
 #endif
+
+#define LIGHT_MASK 0x783Cu              /* the 8 light enables of a channel control */
 
 static void setup_xf(void)
 {
@@ -341,8 +376,11 @@ static void setup_xf(void)
         }
         unpack_rgba(g_gx.xf_regs[XF_MATERIAL0 + ch], s_xp.mat[ch]);
         unpack_rgba(g_gx.xf_regs[XF_AMBIENT0 + ch], s_xp.amb[ch]);
-        if (ch < s_xp.nchan && ((s_xp.cc[ch][0] | s_xp.cc[ch][1]) & 2))
-            s_xp.need_normal = 1;
+        /* NSMBW's "lit" channels have no light enabled: ambient times
+         * material, which takes no normal */
+        for (int al = 0; al < 2; al++)
+            if (ch < s_xp.nchan && (s_xp.cc[ch][al] & 2) && (s_xp.cc[ch][al] & LIGHT_MASK))
+                s_xp.need_normal = 1;
     }
     s_xp.ngen = g_gx.xf_regs[XF_NUM_TEXGENS] & 15;
     if (s_xp.ngen > 8)
@@ -740,7 +778,8 @@ void gx_prep_lights(void) { prep_lights_cached(); }
 void gx_light_color(const GXRawVertex *in, int ch, float out[4])
 {
     float p4[4] = {in->pos[0], in->pos[1], in->pos[2], 1.0f}, view[3], n[3] = {0, 0, 0};
-    mul34(in->pnmtx * 4, p4, view);
+    if (s_comp[ch][0].n | s_comp[ch][1].n)
+        mul34(in->pnmtx * 4, p4, view);
     if (s_xp.need_normal) {
         mul33n(in->pnmtx, in->nrm[0], n);
         normalize3(n);
@@ -1016,6 +1055,394 @@ static int exp_drop(uint32_t count)
 }
 #endif
 
+#ifdef __3DS__
+/* ---------------------------------------------- arrays -> TLVert directly
+ * One attribute at a time over a whole primitive: the format and the kind of
+ * index are decided once, and the loop that runs is a few instructions. */
+
+static uint8_t byte_of(float f) { return (uint8_t)(f <= 0 ? 0 : f >= 1 ? 255 : f * 255.0f + 0.5f); }
+static inline uint32_t mul8(uint32_t a, uint32_t b) { uint32_t t = a * b + 128; return (t + (t >> 8)) >> 8; }
+
+int gx_tl_color(int ch, TLSpec *sp)
+{
+    sp->chan = (uint8_t)ch;
+    sp->vrgb = sp->va = sp->scale = 0;
+    memset(sp->mcol, 0, 4);
+    memset(sp->amb, 255, 4);
+    if (ch >= s_xp.nchan)
+        return 1;
+    for (int al = 0; al < 2; al++) {
+        uint32_t cc = s_xp.cc[ch][al];
+        int from_vertex = cc & 1;
+        if ((cc & 2) && (cc & (LIGHT_MASK | 0x40)))
+            return 0;                       /* a light, or ambient from the vertex */
+        if (al) sp->va = (uint8_t)from_vertex;
+        else sp->vrgb = (uint8_t)from_vertex;
+        for (int k = al ? 3 : 0; k < (al ? 4 : 3); k++) {
+            uint8_t amb = cc & 2 ? byte_of(s_xp.amb[ch][k]) : 255;
+            if (from_vertex) {
+                sp->amb[k] = amb;
+                sp->scale |= amb != 255;
+            } else {
+                sp->mcol[k] = (uint8_t)mul8(byte_of(s_xp.mat[ch][k]), amb);
+            }
+        }
+    }
+    return 1;
+}
+
+int gx_tl_can(const VtxPlan *pl, const TLSpec *sp)
+{
+    if (!pl->pos.type || pl->pos.n < 2)
+        return 0;
+    for (int u = 0; u < 3; u++) {
+        uint32_t row = sp->row[u];
+        if (row == 0xFF || row == 0 || row >= 5)
+            continue;
+        if (row == 2 || !pl->nrm.type || pl->nrm_idx3 || (row > 2 && pl->nrm.n != 9))
+            return 0;
+    }
+    return 1;
+}
+
+/* matrix rows the primitive uses; 1: it carries matrix indices itself */
+int gx_tl_rows(const VtxPlan *pl, const TLSpec *sp, const uint8_t *data, uint32_t count, uint64_t rows[2])
+{
+#define ROWS3(b) do { uint32_t b_ = (b); for (uint32_t r_ = b_; r_ < b_ + 3 && r_ < 66; r_++) \
+                          rows[r_ >> 6] |= 1ull << (r_ & 63); } while (0)
+    rows[0] = rows[1] = 0;
+    uint32_t vs = pl->vsize;
+    if (pl->pnmtx_direct) {
+        uint32_t last = ~0u;
+        const uint8_t *s = data;
+        for (uint32_t i = 0; i < count; i++, s += vs)
+            if (*s != last) {
+                last = *s;
+                ROWS3(last & 63);
+            }
+    } else {
+        ROWS3(s_xp.pnmtx);
+    }
+    for (int u = 0; u < 3; u++) {
+        if (sp->row[u] == 0xFF)
+            continue;
+        uint32_t c = sp->coord[u];
+        if ((pl->texmtx_direct >> c) & 1) {
+            const uint8_t *s = data + pl->pnmtx_direct + __builtin_popcount(pl->texmtx_direct & ((1u << c) - 1));
+            uint32_t last = ~0u;
+            for (uint32_t i = 0; i < count; i++, s += vs)
+                if (*s != last) {
+                    last = *s;
+                    ROWS3(last & 63);
+                }
+        } else {
+            ROWS3(s_xp.texmtx[c]);
+        }
+    }
+#undef ROWS3
+    return (pl->pnmtx_direct | pl->texmtx_direct) != 0;
+}
+
+#define INLINE static inline __attribute__((always_inline))
+
+/* runs `body` with p at the attribute of each vertex and d at its place in
+ * the output; the next vertex's data is asked for ahead of time */
+#define EACH_VERTEX(type, off, array, body) do { \
+    const uint8_t *s_ = data + (off), *p; \
+    uint32_t n_ = count; \
+    if ((type) == 1) { \
+        for (; n_; n_--, s_ += vs, d += sizeof(TLVert)) { p = s_; body; } \
+    } else { \
+        const uint8_t *base_ = pl->abase[array]; \
+        const uint32_t st_ = pl->astride[array]; \
+        if ((type) == 3) { \
+            p = base_ + (uint32_t)(s_[0] << 8 | s_[1]) * st_; \
+            for (;; d += sizeof(TLVert)) { \
+                const uint8_t *q_ = p; \
+                if (n_ > 1) { s_ += vs; q_ = base_ + (uint32_t)(s_[0] << 8 | s_[1]) * st_; __builtin_prefetch(q_ + skip); } \
+                body; \
+                if (!--n_) break; \
+                p = q_; \
+            } \
+        } else { \
+            for (; n_; n_--, s_ += vs, d += sizeof(TLVert)) { p = base_ + s_[0] * st_; body; } \
+        } \
+    } } while (0)
+
+INLINE uint32_t comp_word(const uint8_t *p, uint32_t fmt, int i, float scale)
+{
+    union { float f; uint32_t u; } v;
+    if (fmt >= 4) {
+        memcpy(&v.u, p + 4 * i, 4);
+        return __builtin_bswap32(v.u);
+    }
+    if (fmt >= 2) {
+        uint16_t h;
+        memcpy(&h, p + 2 * i, 2);
+        h = __builtin_bswap16(h);
+        v.f = fmt == 3 ? (float)(int16_t)h * scale : (float)h * scale;
+    } else {
+        v.f = fmt == 1 ? (float)(int8_t)p[i] * scale : (float)p[i] * scale;
+    }
+    return v.u;
+}
+
+/* n components of an attribute, then t1 and t2 for the ones it has not got */
+INLINE void fill_n(const VtxPlan *pl, const Attr *at, uint32_t off, uint32_t skip, const uint8_t *data,
+                   uint32_t count, uint8_t *d, uint32_t fmt, int n, uint32_t t1, uint32_t t2)
+{
+    const uint32_t vs = pl->vsize;
+    const float scale = at->scale;
+    EACH_VERTEX(at->type, off, at->array, {
+        uint32_t *w = (uint32_t *)(void *)d;
+        w[0] = comp_word(p + skip, fmt, 0, scale);
+        w[1] = n > 1 ? comp_word(p + skip, fmt, 1, scale) : t1;
+        w[2] = n > 2 ? comp_word(p + skip, fmt, 2, scale) : t2;
+    });
+}
+
+static void fill(const VtxPlan *pl, const Attr *at, uint32_t off, uint32_t skip, const uint8_t *data,
+                 uint32_t count, uint8_t *d, int n, uint32_t t1, uint32_t t2)
+{
+#define N(f) \
+        if (n == 3) fill_n(pl, at, off, skip, data, count, d, f, 3, t1, t2); \
+        else if (n == 2) fill_n(pl, at, off, skip, data, count, d, f, 2, t1, t2); \
+        else fill_n(pl, at, off, skip, data, count, d, f, 1, t1, t2); \
+        return
+    switch (at->fmt) {
+    case 0: N(0);
+    case 1: N(1);
+    case 2: N(2);
+    case 3: N(3);
+    default: N(4);
+    }
+#undef N
+}
+
+#define ONE_F 0x3F800000u
+
+void gx_tl_write(const VtxPlan *pl, const TLSpec *sp, const uint8_t *data, uint32_t count, TLVert *out)
+{
+    const uint32_t vs = pl->vsize, skip = 0;
+    fill(pl, &pl->pos, pl->off_pos, 0, data, count, (uint8_t *)out->pos, pl->pos.n, 0, 0);
+
+    /* color */
+    {
+        const Attr *at = &pl->col[sp->chan];
+        uint8_t *d = out->col;
+        if (!(sp->vrgb | sp->va) || !at->type) {
+            uint8_t c[4];
+            uint32_t w;
+            for (int k = 0; k < 4; k++)
+                c[k] = (k < 3 ? sp->vrgb : sp->va) ? sp->amb[k] : sp->mcol[k];
+            memcpy(&w, c, 4);
+            for (uint32_t i = 0; i < count; i++)
+                *(uint32_t *)(void *)out[i].col = w;
+        } else if (at->fmt >= 5 && sp->vrgb && sp->va && !sp->scale) {
+            EACH_VERTEX(at->type, pl->off_col[sp->chan], at->array, memcpy(d, p, 4));
+        } else {
+            const uint32_t fmt = at->fmt;
+            EACH_VERTEX(at->type, pl->off_col[sp->chan], at->array, {
+                uint8_t c[4];
+                read_color8(p, fmt, c);
+                if (sp->vrgb) {
+                    d[0] = (uint8_t)mul8(c[0], sp->amb[0]);
+                    d[1] = (uint8_t)mul8(c[1], sp->amb[1]);
+                    d[2] = (uint8_t)mul8(c[2], sp->amb[2]);
+                } else {
+                    memcpy(d, sp->mcol, 3);
+                }
+                d[3] = sp->va ? (uint8_t)mul8(c[3], sp->amb[3]) : sp->mcol[3];
+            });
+        }
+    }
+
+    /* matrix rows */
+    {
+        uint8_t m[4] = {(uint8_t)s_xp.pnmtx, TL_IDENTITY, TL_IDENTITY, TL_IDENTITY};
+        for (int u = 0; u < 3; u++)
+            if (sp->row[u] != 0xFF)
+                m[1 + u] = (uint8_t)s_xp.texmtx[sp->coord[u]];
+        uint32_t w;
+        memcpy(&w, m, 4);
+        for (uint32_t i = 0; i < count; i++)
+            *(uint32_t *)(void *)out[i].mtx = w;
+        if (pl->pnmtx_direct)
+            for (uint32_t i = 0; i < count; i++)
+                out[i].mtx[0] = data[i * vs] & 63;
+        if (pl->texmtx_direct)
+            for (int u = 0; u < 3; u++) {
+                uint32_t c = sp->coord[u];
+                if (sp->row[u] == 0xFF || !((pl->texmtx_direct >> c) & 1))
+                    continue;
+                const uint8_t *s = data + pl->pnmtx_direct + __builtin_popcount(pl->texmtx_direct & ((1u << c) - 1));
+                for (uint32_t i = 0; i < count; i++)
+                    out[i].mtx[1 + u] = s[i * vs] & 63;
+            }
+    }
+
+    /* texture coordinate sources */
+    for (int u = 0; u < 3; u++) {
+        uint32_t row = sp->row[u];
+        uint8_t *d = (uint8_t *)out->src[u];
+        int n;
+        if (row == 0) {
+            n = sp->z[u] ? pl->pos.n : 2;
+            fill(pl, &pl->pos, pl->off_pos, 0, data, count, d, n, 0, sp->z[u] ? 0 : ONE_F);
+        } else if (row < 5) {
+            uint32_t k = row == 1 ? 0 : row - 2;
+            n = sp->z[u] ? 3 : 2;
+            fill(pl, &pl->nrm, pl->off_nrm, k * 3 * comp_size(pl->nrm.fmt), data, count, d, n, 0, ONE_F);
+        } else if (row <= 12 && pl->tex[row - 5].type) {
+            const Attr *at = &pl->tex[row - 5];
+            fill(pl, at, pl->off_tex[row - 5], 0, data, count, d, at->n, 0, ONE_F);
+        } else {
+            for (uint32_t i = 0; i < count; i++) {
+                uint32_t *w = (uint32_t *)(void *)out[i].src[u];
+                w[0] = w[1] = 0;
+                w[2] = ONE_F;
+            }
+        }
+    }
+}
+
+uint32_t gx_tl_mtx(const TLSpec *sp)
+{
+    uint8_t m[4] = {(uint8_t)s_xp.pnmtx, TL_IDENTITY, TL_IDENTITY, TL_IDENTITY};
+    uint32_t w;
+    for (int u = 0; u < 3; u++)
+        if (sp->row[u] != 0xFF)
+            m[1 + u] = (uint8_t)s_xp.texmtx[sp->coord[u]];
+    memcpy(&w, m, 4);
+    return w;
+}
+
+/* ------------------------------------------------- display lists as models */
+
+uint32_t gx_plan_key(int vat, const VtxPlan **pl)
+{
+    *pl = draw_setup(vat);
+    return (*pl)->key;
+}
+
+float gx_plan_src_scale(const VtxPlan *pl, int row)
+{
+    const Attr *at = row == 0 ? &pl->pos : row < 5 ? &pl->nrm : &pl->tex[row - 5];
+    return at->type && at->fmt < 4 ? at->scale : 0;
+}
+
+int gx_plan_has_color(const VtxPlan *pl, int ch) { return pl->col[ch].type != 0; }
+int gx_plan_own_mtx(const VtxPlan *pl) { return (pl->pnmtx_direct | pl->texmtx_direct) != 0; }
+
+#define IS_LOAD(op) ((op) == 0x20 || (op) == 0x28 || (op) == 0x30 || (op) == 0x38)
+
+int gx_list_vat(const uint8_t *src, uint32_t size)
+{
+    while (size > 5 && (!*src || IS_LOAD(*src))) {
+        uint32_t n = *src ? 5 : 1;
+        src += n;
+        size -= n;
+    }
+    return size > 3 && *src >= 0x80 && *src < 0xC0 ? *src & 7 : -1;
+}
+
+int gx_list_next(const GXList *li, const uint8_t **p, const uint8_t *end, GXListItem *it)
+{
+    const uint8_t *q = *p;
+    while (q < end && !*q)
+        q++;
+    if (end - q < 3)
+        return 0;
+    it->load = 0;
+    if (IS_LOAD(*q)) {
+        it->load = *q;
+        it->val = (uint32_t)q[1] << 24 | (uint32_t)q[2] << 16 | (uint32_t)q[3] << 8 | q[4];
+        *p = q + 5;
+        return 1;
+    }
+    it->prim = (*q >> 3) & 7;
+    it->count = (uint32_t)q[1] << 8 | q[2];
+    it->data = q + 3;
+    *p = q + 3 + it->count * li->pl->vsize;
+    return 1;
+}
+
+/* 0: something else than primitives of one format and matrix loads in it. With `ranges`, also
+ * finds the memory the vertices are read from. */
+int gx_list_scan(uint32_t addr, const uint8_t *src, uint32_t size, GXList *li, int ranges)
+{
+    const uint8_t *p = src, *end = src + size;
+    li->nprims = li->nverts = li->nidx = li->nranges = li->nloads = li->nparts = 0;
+    int fresh = 1;
+    li->vat = gx_list_vat(src, size);
+    if (li->vat < 0)
+        return 0;
+    const VtxPlan *pl = li->pl = draw_setup(li->vat);
+    uint32_t lo[12], hi[12];
+    for (int i = 0; i < 12; i++) {
+        lo[i] = ~0u;
+        hi[i] = 0;
+    }
+    while (p < end) {
+        if (!*p) {
+            p++;
+            continue;
+        }
+        if (IS_LOAD(*p)) {
+            /* a position, normal or texture matrix; nothing the setup reads */
+            if (end - p < 5 || ((uint32_t)(p[3] & 15) << 8 | p[4]) >= 0x500)
+                return 0;
+            li->nloads++;
+            fresh = 1;
+            p += 5;
+            continue;
+        }
+        if (*p < 0x80 || *p >= 0xC0 || (*p & 7) != li->vat || end - p < 3)
+            return 0;
+        int prim = (*p >> 3) & 7;
+        uint32_t n = (uint32_t)p[1] << 8 | p[2];
+        const uint8_t *data = p + 3;
+        if ((uint32_t)(end - data) < n * pl->vsize)
+            return 0;
+        p = data + n * pl->vsize;
+        uint32_t ntri = prim <= 1 ? n / 4 * 2 : prim == 2 ? n / 3 : prim <= 4 ? (n >= 3 ? n - 2 : 0) : 0;
+        if (!ntri)
+            continue;
+        li->nparts += (uint32_t)fresh;
+        fresh = 0;
+        li->nprims++;
+        li->nverts += n;
+        li->nidx += ntri * 3;
+        for (int i = 0; ranges && i < 12; i++) {
+            const Attr *at = i == 0 ? &pl->pos : i == 1 ? &pl->nrm : i < 4 ? &pl->col[i - 2] : &pl->tex[i - 4];
+            uint32_t off = i == 0 ? pl->off_pos : i == 1 ? pl->off_nrm : i < 4 ? pl->off_col[i - 2] : pl->off_tex[i - 4];
+            if (at->type < 2)
+                continue;
+            const uint8_t *s = data + off;
+            for (uint32_t k = 0; k < n; k++, s += pl->vsize) {
+                uint32_t x = at->type == 2 ? s[0] : (uint32_t)s[0] << 8 | s[1];
+                if (x < lo[i]) lo[i] = x;
+                if (x > hi[i]) hi[i] = x;
+            }
+        }
+    }
+    if (ranges) {
+        li->range[0].addr = addr;
+        li->range[0].len = size;
+        li->nranges = 1;
+        for (int i = 0; i < 12; i++) {
+            const Attr *at = i == 0 ? &pl->pos : i == 1 ? &pl->nrm : i < 4 ? &pl->col[i - 2] : &pl->tex[i - 4];
+            if (lo[i] > hi[i])
+                continue;
+            li->range[li->nranges].addr = g_gx.cp_array_base[i] + lo[i] * pl->astride[i];
+            li->range[li->nranges].len = (hi[i] - lo[i]) * pl->astride[i] + at->size;
+            li->nranges++;
+        }
+    }
+    return li->nprims != 0;
+}
+#endif
+
 /* A cross-frame vertex cache was measured here and abandoned. 92% of display
  * lists repeat their address and size, but the game rebuilds their contents
  * every frame, so only 54% of primitives carry a payload seen before -- and
@@ -1044,6 +1471,8 @@ static void *scratch(void *buf, uint32_t *cap, uint32_t n, size_t size)
     return buf;
 }
 
+#define PART_VERTS 240
+
 void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
 {
     int vat = op & 7, prim = (op >> 3) & 7;    /* 0 quads,2 tris,3 strip,4 fan,5 lines,6 strip,7 points */
@@ -1061,6 +1490,19 @@ void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
 #ifdef __3DS__
     if (exp_drop(count))
         return;
+    if (!s_exp.no_submit && gfx_draw_direct(draw_setup(vat), data, count, prim, ntri))
+        return;
+    /* In parts, so that the buffers taken for the first primitives always do:
+     * on an Old 3DS the heap soon has no larger piece left, and the ground of
+     * the world map was dropped for it. 240 is whole quads and triangles; a
+     * strip goes on from its last two vertices, an even number further. */
+    if (count > PART_VERTS && prim != 4) {
+        uint32_t vs = gx_vertex_size(vat), step = prim == 3 ? PART_VERTS - 2 : PART_VERTS;
+        for (; count > PART_VERTS; count -= step, data += step * vs)
+            gx_draw_primitive(op, data, PART_VERTS);
+        gx_draw_primitive(op, data, count);
+        return;
+    }
 #endif
     s_raw = scratch(s_raw, &s_cap, count, sizeof *s_raw);
     s_idx = scratch(s_idx, &s_idx_cap, ntri * 3, sizeof *s_idx);

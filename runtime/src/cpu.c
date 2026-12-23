@@ -149,6 +149,8 @@ static void lc_dma(uint32_t dmau, uint32_t dmal)
             memcpy(host_ptr(mem + i * 32), buf, 32);
         }
     }
+    if (!((dmal >> 4) & 1))
+        gx_mem_written(mem, blocks * 32);
 }
 
 void ppc_mtspr(PPCContext *c, int spr, uint32_t v)

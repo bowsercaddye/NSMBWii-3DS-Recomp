@@ -160,6 +160,76 @@ void gfx_cpu_need(GXCpuNeed *need);
  * worth anything on this game's draws, which decides where to optimize next. */
 extern uint32_t g_gx_tl_stats[3];
 int gfx_cpu_tl(void);
+
+/* The vertex the GPU transform draws with (vshader_tl.v.pica) */
+typedef struct {
+    float pos[3];
+    uint8_t col[4];
+    uint8_t mtx[4];               /* matrix rows: position, texture matrix of units 0-2.
+                                   * Bytes, not floats: these are row indices, at most
+                                   * TL_IDENTITY (66), and the PICA hands an unsigned-byte
+                                   * attribute to the shader as that same whole number --
+                                   * it does not normalise, which is why the colour above
+                                   * arrives as 0..255. Saves 12 bytes of the 68, and the
+                                   * shader needs no change. */
+    float src[3][3];              /* texgen source per unit */
+} TLVert;
+#define TL_IDENTITY 66
+
+/* What an open batch wants of every vertex, for the direct path from the
+ * vertex arrays to TLVert (gx_vertex.c). */
+typedef struct {
+    int on;                       /* the batch can take it */
+    uint8_t row[3];               /* per unit: texgen source row, 0xFF constant (0, 0, 1) */
+    uint8_t z[3];                 /* its third component is the source's, not 1 */
+    uint8_t coord[3];             /* its texgen: which texture matrix index */
+    uint8_t chan, vrgb, va;       /* color: channel; rgb, alpha from the vertex? */
+    uint8_t mcol[4];              /* ... else these */
+    uint8_t scale;                /* multiply by amb */
+    uint8_t amb[4];
+} TLSpec;
+struct VtxPlan;
+/* color channel ch of the current state for the direct path; 0: it has lights
+ * or another case left to the general path */
+int gx_tl_color(int ch, TLSpec *sp);
+int gx_tl_can(const struct VtxPlan *pl, const TLSpec *sp);
+int gx_tl_rows(const struct VtxPlan *pl, const TLSpec *sp, const uint8_t *data, uint32_t count, uint64_t rows[2]);
+void gx_tl_write(const struct VtxPlan *pl, const TLSpec *sp, const uint8_t *data, uint32_t count, TLVert *out);
+/* A display list that holds nothing but primitives of one vertex format and the
+ * matrix loads of an animated model's bones (all of a model's do), looked at
+ * without drawing it. */
+#define LIST_RANGES 13
+typedef struct {
+    int vat;
+    const struct VtxPlan *pl;
+    uint32_t nprims, nverts, nidx;
+    uint32_t nloads, nparts;      /* indexed matrix loads; runs of primitives between them */
+    uint32_t nranges;             /* guest memory the vertices come from: the list, */
+    struct { uint32_t addr, len; } range[LIST_RANGES];      /* and part of each array */
+} GXList;
+int gx_list_vat(const uint8_t *src, uint32_t size);          /* -1: not such a list */
+int gx_list_scan(uint32_t addr, const uint8_t *src, uint32_t size, GXList *li, int ranges);
+typedef struct {
+    uint8_t load;                 /* not 0: an indexed load, its opcode and operand */
+    uint32_t val;
+    const uint8_t *data;          /* else a primitive: vertices, how many, type */
+    uint32_t count;
+    int prim;
+} GXListItem;
+int gx_list_next(const GXList *li, const uint8_t **p, const uint8_t *end, GXListItem *it);  /* 0: the end */
+void gx_indexed_load(uint8_t op, uint32_t v);    /* gx.c */
+uint32_t gx_plan_key(int vat, const struct VtxPlan **pl);
+int gx_plan_own_mtx(const struct VtxPlan *pl);
+float gx_plan_src_scale(const struct VtxPlan *pl, int row);   /* of a fixed point texgen source; 0: floats */
+int gx_plan_has_color(const struct VtxPlan *pl, int ch);
+uint32_t gx_tl_mtx(const TLSpec *sp);     /* the vertices' matrix rows, as TLVert::mtx */
+int gfx_draw_list(uint32_t addr, const uint8_t *src, uint32_t size);
+/* gx_texture.c: written since `seen`? and hashes of texture or vertex data */
+uint32_t gx_wr_gen(void);
+int gx_written_since(uint32_t addr, uint32_t len, uint32_t seen);
+uint32_t gx_hash(const uint8_t *p, uint32_t n);
+/* 1: drawn */
+int gfx_draw_direct(const struct VtxPlan *pl, const uint8_t *data, uint32_t count, int prim, uint32_t ntri);
 #endif
 void gfx_efb_copy(uint32_t trigger);                         /* BP 0x52 */
 void gfx_present(void);

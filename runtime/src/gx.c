@@ -32,8 +32,24 @@ extern int g_gx_vtx_dirty;   /* gx_vertex.c: per-draw setup must be recomputed *
 
 uint32_t g_gx_state_gen, g_gx_xfmem_gen;
 
+static int cp_same(uint8_t reg, uint32_t v)
+{
+    switch (reg >> 4) {
+    case 3: return reg == 0x30 && g_gx.cp_matidx_a == v;
+    case 4: return reg == 0x40 && g_gx.cp_matidx_b == v;
+    case 5: return reg == 0x50 && g_gx.cp_vcd_lo == v;
+    case 6: return reg == 0x60 && g_gx.cp_vcd_hi == v;
+    case 7: case 8: case 9: return g_gx.cp_vat[(reg - 0x70) >> 4][reg & 7] == v;
+    case 10: return g_gx.cp_array_base[reg & 15] == (v & 0x3FFFFFFF);
+    case 11: return g_gx.cp_array_stride[reg & 15] == (v & 0xFF);
+    }
+    return 0;
+}
+
 static void cp_write(uint8_t reg, uint32_t v)
 {
+    if (cp_same(reg, v))
+        return;
     g_gx_vtx_dirty = 1;
     if (reg == 0x30) {
         if (g_gx.cp_matidx_a != v)
@@ -97,6 +113,8 @@ static void xf_indexed_load(uint8_t op, uint32_t v)
     for (uint32_t i = 0; i < size; i++)
         xf_write(addr + i, ld32((src + i * 4) | 0x80000000u));
 }
+
+void gx_indexed_load(uint8_t op, uint32_t v) { xf_indexed_load(op, v); }
 
 static void tlut_load(uint32_t v)
 {
@@ -250,6 +268,10 @@ static void call_display_list(uint32_t addr, uint32_t size)
         guest_read(s_dl_buf[d], addr | 0x80000000u, size);
         src = s_dl_buf[d];
     }
+#ifdef __3DS__
+    if (gfx_draw_list(addr, src, size))
+        return;
+#endif
     Parser *dl = &s_dl_parser[d];
     dl->len = 0;                 /* reset the stream state, keep the payload buffer */
     dl->payload_len = 0;
@@ -273,35 +295,31 @@ static uint32_t cmd_length(uint8_t op)
     }
 }
 
-static void need_payload(Parser *p, uint32_t n)
+static void need_payload(Parser *p, const uint8_t *c, uint32_t n)
 {
-    if (n > p->payload_cap) {
-        p->payload_cap = n + 4096;
-        p->payload = realloc(p->payload, p->payload_cap);
-    }
+    memmove(p->cmd, c, 5);
     p->payload_len = 0;
     p->payload_need = n;
 }
 
 /* a command whose payload has been collected */
-static void finish_payload(Parser *p)
+static void finish_payload(Parser *p, const uint8_t *payload, uint32_t need)
 {
     const uint8_t *c = p->cmd;
     uint8_t op = c[0];
     if (op >= 0x80) {
-        gx_draw_primitive(op, p->payload, (uint32_t)c[1] << 8 | c[2]);
+        gx_draw_primitive(op, payload, (uint32_t)c[1] << 8 | c[2]);
     } else {                                    /* XF load */
         uint32_t addr = (uint32_t)c[3] << 8 | c[4];
         if (addr < 0x400) g_xf_stats[0]++;
-        for (uint32_t i = 0; i < p->payload_need / 4; i++)
-            xf_write(addr + i, be32(p->payload + i * 4));
+        for (uint32_t i = 0; i < need / 4; i++)
+            xf_write(addr + i, be32(payload + i * 4));
     }
     p->payload_need = 0;
 }
 
-static void execute(Parser *p)
+static void execute(Parser *p, const uint8_t *c)
 {
-    const uint8_t *c = p->cmd;
     uint8_t op = c[0];
     if (s_debug > 0) {
         int valid = op == 0x00 || op == 0x08 || op == 0x10 || op == 0x20 || op == 0x28 || op == 0x30 ||
@@ -317,12 +335,12 @@ static void execute(Parser *p)
             p->skip = n;
             return;
         }
-        need_payload(p, n);
+        need_payload(p, c, n);
         return;
     }
     switch (op & 0xF8) {
     case 0x08: cp_write(c[1], be32(c + 2)); break;
-    case 0x10: need_payload(p, (((uint32_t)c[1] << 8 | c[2]) + 1) * 4); break;
+    case 0x10: need_payload(p, c, (((uint32_t)c[1] << 8 | c[2]) + 1) * 4); break;
     case 0x20: case 0x28: case 0x30: case 0x38: xf_indexed_load(op & 0xF8, be32(c + 1)); break;
     case 0x40: call_display_list(be32(c + 1), be32(c + 5)); break;
     case 0x60: bp_write(c[1], be32(c + 1) & 0xFFFFFF); break;
@@ -341,6 +359,17 @@ static void parse_bytes(Parser *p, const uint8_t *data, uint32_t n)
         }
         if (p->payload_need) {
             uint32_t k = p->payload_need - p->payload_len;
+            if (k <= n && !p->payload_len) {        /* all there: use it in place */
+                p->payload_need = 0;
+                finish_payload(p, data, k);
+                data += k;
+                n -= k;
+                continue;
+            }
+            if (p->payload_need > p->payload_cap) {
+                p->payload_cap = p->payload_need + 4096;
+                p->payload = realloc(p->payload, p->payload_cap);
+            }
             if (k > n)
                 k = n;
             memcpy(p->payload + p->payload_len, data, k);
@@ -348,13 +377,36 @@ static void parse_bytes(Parser *p, const uint8_t *data, uint32_t n)
             data += k;
             n -= k;
             if (p->payload_len == p->payload_need)
-                finish_payload(p);
+                finish_payload(p, p->payload, p->payload_need);
             continue;
+        }
+        if (!p->len) {
+            /* Materials set the same BP registers over and over, ten thousand
+             * a frame: a value that is there already is stepped over. Not the
+             * registers whose writes do something (the switch in bp_write). */
+            while (n >= 5 && data[0] == 0x61 && s_bp_mask == 0xFFFFFF) {
+                uint32_t r = data[1], v = (uint32_t)data[2] << 16 | data[3] << 8 | data[4];
+                if (g_gx.bp[r] != v || r >= 0xE0 || (r >= 0x45 && r <= 0x65))
+                    break;
+                data += 5;
+                n -= 5;
+            }
+            if (!n)
+                return;
+            /* a whole command, as nearly all are: no need to collect it */
+            uint32_t k = cmd_length(data[0]);
+            if (k <= n && (k >= 5 || data[0] < 0x80 || n >= 5)) {
+                const uint8_t *c = data;
+                data += k;
+                n -= k;
+                execute(p, c);
+                continue;
+            }
         }
         p->cmd[p->len++] = *data++;
         n--;
         if (p->len >= cmd_length(p->cmd[0])) {
-            execute(p);
+            execute(p, p->cmd);
             p->len = 0;
         }
     }

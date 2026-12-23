@@ -288,6 +288,20 @@ void gx_sync(void)
     }
 }
 
+/* May an idle guest's clock be moved on? Not while the graphics thread works
+ * on a frame, once two retraces have passed since the last one: the guest is
+ * waiting for that thread, and more retraces only make it more work. */
+extern volatile uint32_t g_gx_xfb_copies;
+int hw_idle_skip_ok(void)
+{
+    static uint32_t copies, since;
+    if (copies != g_gx_xfb_copies) {
+        copies = g_gx_xfb_copies;
+        since = s_retrace_count;
+    }
+    return s_gx_threaded <= 0 || s_ring_r == s_ring_wl || s_retrace_count - since < 2;
+}
+
 static uint32_t s_cp_base, s_cp_end;    /* GP (read side) FIFO, from CP registers */
 static uint16_t s_cp_regs[0x40];
 

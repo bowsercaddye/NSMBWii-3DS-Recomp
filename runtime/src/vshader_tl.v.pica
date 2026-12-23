@@ -9,14 +9,18 @@
 .fvec post[9]       ; dual texgen post matrix of unit u
 .fvec proj[4]       ; eye space -> render target clip space
 .fvec tcs[3]        ; unit u: (s scale, t scale, t offset, 0)
+.fvec colscale      ; color bytes -> 0..1
+.fvec srcscale[3]   ; texgen source of unit u as stored -> its value
 
 .bool proj0, proj1, proj2   ; texgen q from the matrix (else 1)
 .bool dual0, dual1, dual2   ; apply the post matrix
 .bool norm0, norm1, norm2   ; normalize before the post matrix
+.bool use0, use1, use2      ; the unit is sampled: its source attribute exists
+.bool flat0, flat1, flat2   ; the source has two components: the third is 1
 
-.constf consts(1.0, 0.0, 0.0039215686, 0.0)
+.constf consts(1.0, 0.0, 0.0, 0.0)
 .alias  ones  consts.xxxx
-.alias  inv255 consts.zzzz
+.alias  zeros consts.yyyy
 
 ; Every component of every output has to be written, once: a real PICA200 hangs
 ; on the first triangle otherwise. Emulators do not mind, so they do not show it.
@@ -47,94 +51,112 @@
 	dp4 outpos.z, proj[2], r0
 	dp4 outpos.w, proj[3], r0
 
-	mul outclr, inv255, inclr
+	mul outclr, colscale, inclr
 
 	; unit 0
-	mov r1.xyz, insrc0
-	mov r1.w, ones
-	mova a0.x, inidx.y
-	dp4 r2.x, mtx[a0.x], r1
-	dp4 r2.y, mtx[a0.x+1], r1
-	mov r2.z, ones
-	ifu proj0
-		dp4 r2.z, mtx[a0.x+2], r1
-	.end
-	ifu dual0
-		ifu norm0
-			dp3 r3.x, r2, r2
-			rsq r3.x, r3.x
-			mul r2.xyz, r2.xyz, r3.xxx
+	mov r5, zeros
+	ifu use0
+		mul r1.xyz, srcscale[0], insrc0
+		ifu flat0
+			mov r1.z, ones
 		.end
-		mov r2.w, ones
-		dp4 r3.x, post[0], r2
-		dp4 r3.y, post[1], r2
-		dp4 r3.z, post[2], r2
-		mov r2.xyz, r3.xyz
+		mov r1.w, ones
+		mova a0.x, inidx.y
+		dp4 r2.x, mtx[a0.x], r1
+		dp4 r2.y, mtx[a0.x+1], r1
+		mov r2.z, ones
+		ifu proj0
+			dp4 r2.z, mtx[a0.x+2], r1
+		.end
+		ifu dual0
+			ifu norm0
+				dp3 r3.x, r2, r2
+				rsq r3.x, r3.x
+				mul r2.xyz, r2.xyz, r3.xxx
+			.end
+			mov r2.w, ones
+			dp4 r3.x, post[0], r2
+			dp4 r3.y, post[1], r2
+			dp4 r3.z, post[2], r2
+			mov r2.xyz, r3.xyz
+		.end
+		rcp r3.x, r2.z
+		mul r2.xy, r2.xy, r3.xx
+		mov r4, tcs[0]
+		mul r5.x, r2.x, r4.x
+		mad r5.y, r2.y, r4.y, r4.z
 	.end
-	rcp r3.x, r2.z
-	mul r2.xy, r2.xy, r3.xx
-	mov r4, tcs[0]
-	mul outtc0.x, r2.x, r4.x
-	mad outtc0.y, r2.y, r4.y, r4.z
-	mov outtc0.zw, ones
+	mov outtc0, r5
 
 	; unit 1
-	mov r1.xyz, insrc1
-	mov r1.w, ones
-	mova a0.x, inidx.z
-	dp4 r2.x, mtx[a0.x], r1
-	dp4 r2.y, mtx[a0.x+1], r1
-	mov r2.z, ones
-	ifu proj1
-		dp4 r2.z, mtx[a0.x+2], r1
-	.end
-	ifu dual1
-		ifu norm1
-			dp3 r3.x, r2, r2
-			rsq r3.x, r3.x
-			mul r2.xyz, r2.xyz, r3.xxx
+	mov r5, zeros
+	ifu use1
+		mul r1.xyz, srcscale[1], insrc1
+		ifu flat1
+			mov r1.z, ones
 		.end
-		mov r2.w, ones
-		dp4 r3.x, post[3], r2
-		dp4 r3.y, post[4], r2
-		dp4 r3.z, post[5], r2
-		mov r2.xyz, r3.xyz
+		mov r1.w, ones
+		mova a0.x, inidx.z
+		dp4 r2.x, mtx[a0.x], r1
+		dp4 r2.y, mtx[a0.x+1], r1
+		mov r2.z, ones
+		ifu proj1
+			dp4 r2.z, mtx[a0.x+2], r1
+		.end
+		ifu dual1
+			ifu norm1
+				dp3 r3.x, r2, r2
+				rsq r3.x, r3.x
+				mul r2.xyz, r2.xyz, r3.xxx
+			.end
+			mov r2.w, ones
+			dp4 r3.x, post[3], r2
+			dp4 r3.y, post[4], r2
+			dp4 r3.z, post[5], r2
+			mov r2.xyz, r3.xyz
+		.end
+		rcp r3.x, r2.z
+		mul r2.xy, r2.xy, r3.xx
+		mov r4, tcs[1]
+		mul r5.x, r2.x, r4.x
+		mad r5.y, r2.y, r4.y, r4.z
 	.end
-	rcp r3.x, r2.z
-	mul r2.xy, r2.xy, r3.xx
-	mov r4, tcs[1]
-	mul outtc1.x, r2.x, r4.x
-	mad outtc1.y, r2.y, r4.y, r4.z
-	mov outtc1.zw, ones
+	mov outtc1, r5
 
 	; unit 2
-	mov r1.xyz, insrc2
-	mov r1.w, ones
-	mova a0.x, inidx.w
-	dp4 r2.x, mtx[a0.x], r1
-	dp4 r2.y, mtx[a0.x+1], r1
-	mov r2.z, ones
-	ifu proj2
-		dp4 r2.z, mtx[a0.x+2], r1
-	.end
-	ifu dual2
-		ifu norm2
-			dp3 r3.x, r2, r2
-			rsq r3.x, r3.x
-			mul r2.xyz, r2.xyz, r3.xxx
+	mov r5, zeros
+	ifu use2
+		mul r1.xyz, srcscale[2], insrc2
+		ifu flat2
+			mov r1.z, ones
 		.end
-		mov r2.w, ones
-		dp4 r3.x, post[6], r2
-		dp4 r3.y, post[7], r2
-		dp4 r3.z, post[8], r2
-		mov r2.xyz, r3.xyz
+		mov r1.w, ones
+		mova a0.x, inidx.w
+		dp4 r2.x, mtx[a0.x], r1
+		dp4 r2.y, mtx[a0.x+1], r1
+		mov r2.z, ones
+		ifu proj2
+			dp4 r2.z, mtx[a0.x+2], r1
+		.end
+		ifu dual2
+			ifu norm2
+				dp3 r3.x, r2, r2
+				rsq r3.x, r3.x
+				mul r2.xyz, r2.xyz, r3.xxx
+			.end
+			mov r2.w, ones
+			dp4 r3.x, post[6], r2
+			dp4 r3.y, post[7], r2
+			dp4 r3.z, post[8], r2
+			mov r2.xyz, r3.xyz
+		.end
+		rcp r3.x, r2.z
+		mul r2.xy, r2.xy, r3.xx
+		mov r4, tcs[2]
+		mul r5.x, r2.x, r4.x
+		mad r5.y, r2.y, r4.y, r4.z
 	.end
-	rcp r3.x, r2.z
-	mul r2.xy, r2.xy, r3.xx
-	mov r4, tcs[2]
-	mul outtc2.x, r2.x, r4.x
-	mad outtc2.y, r2.y, r4.y, r4.z
-	mov outtc2.zw, ones
+	mov outtc2, r5
 
 	end
 .end

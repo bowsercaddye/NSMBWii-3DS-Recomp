@@ -1117,3 +1117,35 @@ All three configurations (default, `TRACE=1`, `TRACE=0`) compile clean under
   3.48 M-line output, where the effect could differ; code *layout* (ordering
   hot functions together) is the lever that would actually matter there, and
   it needs profile data.
+
+
+---
+
+## 16. Round of 2026-12-23: the Old 3DS
+
+A real Old 3DS showed 0.6-0.7 fps on the title screen. Azahar in Old 3DS mode at a 100 %
+clock showed 2.7 for the same scene: it does not model cache misses, so a console is some
+four times slower than it says. All numbers below are Azahar, Old 3DS, 100 %.
+
+| Step | Title | Opening scene |
+|---|---|---|
+| before | 2.7 fps | - |
+| frame clock: the guest's clock follows the frames drawn, not real time | 4.5 | - |
+| vertices straight from the guest arrays to the GPU format | 5.8 | - |
+| textures hashed only when written, light grids looked up before being built | 8.7 | 7.0 |
+| model cache: display lists kept as GPU buffers | - | 9.9 |
+| compact model vertices (48 -> 32 bytes), large textures hashed by the page | 11.5 | 10.8 |
+
+The graphics thread went from most of the frame to about a third of it. What is left is
+the recompiled game itself (60-70 % of the guest core), spread over thousands of small
+functions with no hot spot; the next step is the code the lifter writes, not the renderer.
+
+Rendering bugs found on the way:
+
+- a fourth texture that carries the main light was left out, and the model came out black;
+- `previous - a * c` lost `previous` and came out black (ribbons, the cake);
+- primitives of several hundred vertices were dropped when the heap had no large block
+  left: most of the ground of world 1 was missing on an Old 3DS. They are drawn in parts.
+
+Files in `sdmc:/3ds/nsmbw/` that turn one thing off, to tell a bug from an optimization:
+`free_clock`, `no_direct_verts`, `no_models`, `hash_textures`.

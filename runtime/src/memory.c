@@ -92,6 +92,7 @@ void *guest_ptr(uint32_t addr) { return host_ptr(addr); }
 
 void guest_write(uint32_t addr, const void *src, uint32_t len)
 {
+    uint32_t start = addr, total = len;
     /* chunked: MEM1/MEM2 are contiguous on the host, but be safe at region ends */
     const uint8_t *s = src;
     while (len) {
@@ -103,6 +104,7 @@ void guest_write(uint32_t addr, const void *src, uint32_t len)
         s += n;
         len -= n;
     }
+    gx_mem_written(start, total);      /* once it is there */
 }
 
 void guest_read(void *dst, uint32_t addr, uint32_t len)

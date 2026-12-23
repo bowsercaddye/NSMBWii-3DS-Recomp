@@ -357,7 +357,10 @@ void plat_log_write(const char *line)
     if (s_log) {
         fputs(line, s_log);
         fputc('\n', s_log);
-        fflush(s_log);
+        /* A write to the SD card takes milliseconds: the statistics, two dozen
+         * lines at a time, wait for the "[gx]" one that closes them. */
+        if (line[0] != '[' || !strncmp(line, "[gx]", 4) || !strncmp(line, "[debug]", 7))
+            fflush(s_log);
     }
 }
 

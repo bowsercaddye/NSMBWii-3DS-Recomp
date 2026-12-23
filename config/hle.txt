@@ -57,11 +57,11 @@ OSUnlink               hle_OSUnlink
 # There is no guest cache: writes land in memory directly, so flushing and
 # invalidating it is a loop over every 32-byte line that achieves nothing.
 # Measured at 18% of guest samples on the world map.
-DCInvalidateRange    hle_nop
-DCFlushRange         hle_nop
-DCStoreRange         hle_nop
-DCFlushRangeNoSync   hle_nop
-DCStoreRangeNoSync   hle_nop
+DCInvalidateRange    hle_DCRange
+DCFlushRange         hle_DCRange
+DCStoreRange         hle_DCRange
+DCFlushRangeNoSync   hle_DCRange
+DCStoreRangeNoSync   hle_DCRange
 ICInvalidateRange    hle_nop
 DCZeroRange          hle_DCZeroRange   # this one really does zero memory
 

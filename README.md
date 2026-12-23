@@ -33,7 +33,7 @@ and compiled for the 3DS's ARM11, no emulator involved.*
 | Old 3DS / 2DS | — | 🧪 same `.cia`, very slow, no sound (see the FAQ) |
 
 **How fast is the 3DS build?** In the Azahar emulator, in New 3DS mode at 300% CPU: about
-12 fps on the World 1 map and 15–19 fps at the start of 1-1; heavier scenes are slower.
+30 fps on the World 1 map and at the start of 1-1; loading and heavier scenes are slower.
 A real console may differ, and it is still far from full speed. The work so far, and what
 comes next, is in the [performance report](docs/3DS_PERFORMANCE_REPORT.md).
 
@@ -106,8 +106,9 @@ Old 3DS can give an application 80 MB (with more, the HOME Menu crashes), so the
 it really uses (about 36 MB instead of 88) and gives some things up:
 
 - no sound, and large textures at half size and in 16-bit color;
-- it is **very slow**: 2–5 fps in the Azahar emulator. It has not been confirmed on a
-  real console yet.
+- it is **slow**: about 11 fps on the title screen in the Azahar emulator at the console's
+  own clock speed. A real console is slower than the emulator (it ran the previous
+  version at 0.7 fps where Azahar said 2.7), and has not been measured with this one yet.
 </details>
 
 <details>

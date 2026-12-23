@@ -404,8 +404,81 @@ uint64_t rt_guest_to_real_us(uint64_t guest)
  * with real time: its timer-driven threads (Wiimote, sound) then always have
  * work, never sleep, and starve the main thread. Guest time is slowed until
  * the guest idles again, as on a slower console. */
+#ifdef __3DS__
+/* The 3DS cannot follow real time, and a guest clock that runs on while a
+ * frame takes 800 ms makes that frame dearer still: 50 retraces, 160 sound
+ * periods and 200 Wiimote polls fall into it, all handled by the same core
+ * that is late. At 268 MHz they were most of the guest's work.
+ *
+ * So the clock crawls while the guest computes, and is moved on when it has
+ * nothing left to do: to the next thing it waits for, in small steps, and
+ * never past real time -- a scene that keeps up runs exactly at speed. While
+ * the graphics thread is still drawing, only a couple of retraces are given
+ * away. A frame then carries about the retraces it would on a Wii, and no
+ * time is spent waiting for one. "free_clock" in sdmc:/3ds/nsmbw/ turns it
+ * off. */
+#define BUSY_SCALE 51                    /* 5% of real time while computing */
+#define CREDIT_MAX_US 50000              /* no catching up beyond three frames */
+#define IDLE_STEP_US 1000
+int hw_idle_skip_ok(void);
+uint64_t hw_next_retrace_us(void);
+
+static int frame_clock(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        on = !rt_debug_flag("free_clock");
+        if (on) {
+            uint64_t r = plat_time_us();
+            s_vt_base = rt_time_us();
+            s_rt_base = r;
+            s_vt_scale = BUSY_SCALE;
+        }
+    }
+    return on;
+}
+
+/* the guest is idle: move its clock towards the next event. 1: moved */
+static int idle_skip(void)
+{
+    static uint64_t last_r, last_g;
+    static int64_t credit;               /* real time the guest is behind by */
+    if (!frame_clock())
+        return 0;
+    uint64_t r = plat_time_us(), g = rt_time_us();
+    if (last_r)
+        credit += (int64_t)(r - last_r) - (int64_t)(g - last_g);
+    last_r = r;
+    last_g = g;
+    if (credit > CREDIT_MAX_US)
+        credit = CREDIT_MAX_US;
+    if (credit <= 0 || !hw_idle_skip_ok())
+        return 0;
+    int64_t step = (int64_t)(hw_next_retrace_us() - g) + 1;
+    if (step > IDLE_STEP_US)
+        step = IDLE_STEP_US;
+    if (s_dec_armed) {
+        int64_t dec = (int64_t)(s_dec_deadline - rt_ticks()) * 4 / 243 + 1;
+        if (step > dec)
+            step = dec;
+    }
+    if (step > credit)
+        step = credit;
+    if (step <= 0)
+        return 0;                        /* something is due already */
+    s_vt_base += (uint64_t)step;
+    last_g += (uint64_t)step;
+    credit -= step;
+    return 1;
+}
+#endif
+
 void rt_time_adapt(void)
 {
+#ifdef __3DS__
+    if (frame_clock())
+        return;
+#endif
     static uint64_t t0;
     uint64_t now = plat_time_us();
     if (!t0 || now <= t0) {
@@ -927,6 +1000,10 @@ static void check_interrupts(PPCContext *c)
     if (!(c->msr & MSR_EE) || s_in_irq)
         return;
     g_rt_pending = 0;
+#ifdef __3DS__
+    if (ld32(0x800000E4) == 0 && idle_skip())
+        g_rt_pending = 1;                /* and look again at once */
+#endif
     hw_update();
     int delivered = 0;
     /* IOS replies first: requests complete when they are made (disc reads
@@ -971,6 +1048,7 @@ void hle_DCZeroRange(PPCContext *c)
     uint32_t addr = c->r[3], len = c->r[4];
     if (!len)
         return;
+    gx_mem_written(addr, len);
     uint32_t blocks = (len + (addr & 31u) + 31u) >> 5;
 #ifdef RT_LAZY_RAM
     gram_zero(addr & ~31u, blocks * 32u);
@@ -978,6 +1056,11 @@ void hle_DCZeroRange(PPCContext *c)
     memset(host_ptr(addr & ~31u), 0, (size_t)blocks * 32u);
 #endif
 }
+
+/* Cache flushes, stores and invalidates of a range: the guest has written it,
+ * or a device is about to, for hardware to read. That is the only sign of a
+ * changed texture there is. */
+void hle_DCRange(PPCContext *c) { gx_mem_written(c->r[3], c->r[4]); }
 
 void hle_OSEnableInterrupts(PPCContext *c)
 {

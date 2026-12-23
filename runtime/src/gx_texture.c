@@ -134,6 +134,25 @@ static uint32_t data_size(uint32_t fmt, int w, int h)
  * independent lanes over 32-byte steps keep a full pass cheap. */
 static uint32_t hash(const uint8_t *p, uint32_t n)
 {
+#ifdef __3DS__
+    /* the same idea in what the ARM11 multiplies in one go */
+    uint32_t a = n * 0x9E3779B1u, b = ~a, j = 0;
+    for (; j + 32 <= n; j += 32) {
+        uint32_t w[8];
+        __builtin_prefetch(p + j + 64);
+        memcpy(w, p + j, 32);
+        a = (a ^ w[0]) * 0x9E3779B1u; b = (b ^ w[1]) * 0x85EBCA77u;
+        a = (a ^ w[2]) * 0x9E3779B1u; b = (b ^ w[3]) * 0x85EBCA77u;
+        a ^= a >> 15; b ^= b >> 15;
+        a = (a ^ w[4]) * 0x9E3779B1u; b = (b ^ w[5]) * 0x85EBCA77u;
+        a = (a ^ w[6]) * 0x9E3779B1u; b = (b ^ w[7]) * 0x85EBCA77u;
+        a ^= a >> 15; b ^= b >> 15;
+    }
+    for (; j < n; j++)
+        a = (a ^ p[j]) * 0x9E3779B1u;
+    a ^= (b << 13 | b >> 19) * 5;
+    return a ^ a >> 16;
+#endif
     const uint64_t k = 0x9E3779B97F4A7C15ull;
     uint64_t h0 = n, h1 = k, h2 = ~k, h3 = n * k;
     uint32_t i = 0;
@@ -172,9 +191,64 @@ static uint32_t s_generation = 1;
 typedef struct {
     GXTexture tex;
     uint32_t ident, content, verified_gen, bytes;
+    uint32_t data;           /* hash of the texels alone, content adds the palette */
+    uint32_t seen;           /* s_wr_gen when it was taken */
+    uint32_t *part, nparts;  /* of a large one: the hash of each page of it */
 } Entry;
 static Entry s_entries[SETS][WAYS];
 static size_t s_bytes;
+
+/* Which guest memory has been written since a texture was last read? Hashing
+ * every texture of every frame to find out was the dearest single thing the
+ * graphics thread did (49 ms of a 170 ms frame at 268 MHz, and worse on a
+ * console, where all of it comes from uncached memory). Hardware only sees a
+ * CPU write once its cache line is flushed, so the game says so: DCStoreRange
+ * and friends, the locked cache's DMA and disc reads all end up here. Written
+ * by the guest thread, read by the graphics thread. */
+#define WR_SHIFT 13
+#define WR_M1 0x01800000u
+static uint32_t s_wr[(WR_M1 + 0x04000000u) >> WR_SHIFT];
+static volatile uint32_t s_wr_gen = 1;
+
+static int wr_range(uint32_t addr, uint32_t len, uint32_t *a, uint32_t *b)
+{
+    uint32_t p = addr & 0x3FFFFFFFu, end = WR_M1;
+    if (p >= 0x10000000u) {
+        p = p - 0x10000000u + WR_M1;
+        end = WR_M1 + 0x04000000u;
+    }
+    if (p >= end || !len)
+        return 0;
+    if (len > end - p)
+        len = end - p;
+    *a = p >> WR_SHIFT;
+    *b = (p + len - 1) >> WR_SHIFT;
+    return 1;
+}
+
+void gx_mem_written(uint32_t addr, uint32_t len)
+{
+    uint32_t a, b, g = s_wr_gen + 1;
+    if (!wr_range(addr, len, &a, &b))
+        return;
+    for (; a <= b; a++)
+        s_wr[a] = g;
+#ifdef __3DS__
+    __sync_synchronize();
+#endif
+    s_wr_gen = g;
+}
+
+static int wr_since(uint32_t addr, uint32_t len, uint32_t seen)
+{
+    uint32_t a, b;
+    if (!wr_range(addr, len, &a, &b))
+        return 1;
+    for (; a <= b; a++)
+        if ((int32_t)(s_wr[a] - seen) > 0)
+            return 1;
+    return 0;
+}
 
 /* pixels already uploaded and freed: the entry still answers "same texture?" */
 static uint32_t s_dropped_px;
@@ -272,10 +346,52 @@ void gx_texture_drop(const GXTexture *t)
     }
 }
 
+uint32_t gx_wr_gen(void) { return s_wr_gen; }
+int gx_written_since(uint32_t addr, uint32_t len, uint32_t seen) { return wr_since(addr, len, seen); }
+uint32_t gx_hash(const uint8_t *p, uint32_t n) { return hash(p, n); }
+
 static const GXTexture *get_texture(int unit, int pixels);
 const GXTexture *gx_get_texture(int unit) { return get_texture(unit, 1); }
 /* same, but the pixels may be gone: only key and size are valid */
 const GXTexture *gx_get_texture_key(int unit) { return get_texture(unit, 0); }
+
+#ifdef __3DS__
+/* The sheet a course's blocks are on is 2 MiB, and a corner of it is rewritten
+ * every frame for the coins and question blocks. So large textures are hashed
+ * by the page: only those written to are read again, and each every 32nd
+ * frame, should a write ever go unannounced. */
+#define PART (1u << WR_SHIFT)
+#define PARTS_MAX 520
+static uint32_t s_parts[PARTS_MAX], s_nparts;    /* of the texture just hashed */
+
+static uint32_t hash_parts(const Entry *e, uint32_t addr, const uint8_t *src, uint32_t size)
+{
+    uint32_t end = addr + size, p = addr, h = size, turn = s_frame + (e ? (uint32_t)(e - s_entries[0]) : 0);
+    s_nparts = ((end - 1) >> WR_SHIFT) - (addr >> WR_SHIFT) + 1;
+    int have = e && e->part && e->nparts == s_nparts;
+    for (uint32_t i = 0; i < s_nparts; i++) {
+        uint32_t next = (p & ~(PART - 1)) + PART, n = (next < end ? next : end) - p;
+        if (have && ((turn + i) & 31) && !wr_since(p, n, e->seen))
+            s_parts[i] = e->part[i];
+        else
+            s_parts[i] = hash(src + (p - addr), n);
+        h = ((h << 7 | h >> 25) ^ s_parts[i]) * 0x9E3779B1u;
+        p = next;
+    }
+    return h ^ h >> 16;
+}
+
+static void keep_parts(Entry *e)
+{
+    if (e->nparts != s_nparts) {
+        free(e->part);
+        e->part = s_nparts ? malloc(s_nparts * 4) : NULL;
+        e->nparts = e->part ? s_nparts : 0;
+    }
+    if (e->nparts)
+        memcpy(e->part, s_parts, s_nparts * 4);
+}
+#endif
 
 static const GXTexture *get_texture(int unit, int pixels)
 {
@@ -315,10 +431,31 @@ static const GXTexture *get_texture(int unit, int pixels)
 #else
     const uint8_t *src = guest_ptr(addr | 0x80000000u);
 #endif
-    uint32_t content = hash(src, size);
+    uint32_t seen = s_wr_gen, data;
+#ifdef __3DS__
+    /* not written since: the same texels. Each texture is still read again
+     * every 32nd frame, should a write ever go unannounced. */
+    static int track = -1;
+    if (track < 0)
+        track = !rt_debug_flag("hash_textures");
+    s_nparts = 0;
+    if (track && !blank && size >= 4 * PART && size <= (PARTS_MAX - 2) * PART)
+        data = hash_parts(e, addr, src, size);
+    else if (track && usable && !blank && ((s_frame + (uint32_t)(e - s_entries[0])) & 31) &&
+        !wr_since(addr, size, e->seen))
+        data = e->data;
+    else
+#endif
+    data = hash(src, size);
+    uint32_t content = data;
     if (paletted)
         content ^= hash(g_gx.tmem_tlut + ((tlut & 0x3FF) << 9), fmt == 8 ? 32 : 512) * 31;
     if (usable && e->content == content) {
+#ifdef __3DS__
+        keep_parts(e);
+#endif
+        e->seen = seen;
+        e->data = data;
         e->verified_gen = s_generation;
         e->tex.last_use = s_frame;
         return &e->tex;
@@ -374,7 +511,12 @@ static const GXTexture *get_texture(int unit, int pixels)
     e->tex.height = (uint16_t)dh;
     e->tex.last_use = s_frame;
     e->ident = ident;
+#ifdef __3DS__
+    keep_parts(e);
+#endif
     e->content = content;
+    e->data = data;
+    e->seen = seen;
     e->verified_gen = s_generation;
     s_bytes += e->bytes;
     s_shift = shift;

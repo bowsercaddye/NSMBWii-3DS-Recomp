@@ -38,7 +38,8 @@
  * buffer filled mid-frame and ensure_space() paid a full GPU sync (one
  * "mid-frame split" per frame in the [tl] line). 120,000 slots hold the whole
  * frame, for 6.7 MB of the ~29 MB of linear memory free at startup. */
-#define VBUF_VERTS (g_old3ds ? 48000u : 120000u)   /* Old 3DS: heavy frames split */
+#define VBUF_VERTS (g_old3ds ? 28000u : 120000u)   /* Old 3DS: heavy frames split; most of a scene
+                                                    * is in the model cache, not here */
 
 typedef struct {
     float pos[4];
@@ -49,9 +50,10 @@ typedef struct {
 static DVLB_s *s_dvlb, *s_dvlb_tl;
 static shaderProgram_s s_prog, s_prog_tl;
 static C3D_AttrInfo s_attr, s_attr_tl;
-static int s_cur_prog;            /* 0 passthrough, 1 GPU transform */
+static int s_cur_prog;            /* 0 passthrough, 1 GPU transform, 2 the same with a model's layout */
+static int s_state_ok;            /* the GPU still has the state s_batch.sig describes */
 static uint32_t s_tl_count[7];    /* primitives per path, mid-frame splits, GPU draws; per 120 frames */
-static uint32_t s_tl_verts[2];    /* GPU transform vertices, of them with an indirect lookup */
+static uint32_t s_tl_verts[3];    /* GPU transform vertices, of them with an indirect lookup, written directly */
 /* Primitives in the frame just presented. The intro auto-advance in
  * hle_input.c reads it to know when a level is finally on screen: menus and
  * the title draw a few hundred, a course draws twelve thousand. */
@@ -65,29 +67,18 @@ static uint32_t s_sig_path[3];
 static void batch_flush(void);
 
 /* GPU transform: vertex layout and uniform locations (vshader_tl.v.pica) */
-typedef struct {
-    float pos[3];
-    u8 col[4];
-    u8 mtx[4];                    /* matrix rows: position, texture matrix of units 0-2.
-                                   * Bytes, not floats: these are row indices, at most
-                                   * TL_IDENTITY (66), and the PICA hands an unsigned-byte
-                                   * attribute to the shader as that same whole number --
-                                   * it does not normalise, which is why the colour above
-                                   * arrives as 0..255. Saves 12 bytes of the 68, and the
-                                   * shader needs no change. */
-    float src[3][3];              /* texgen source per unit */
-} TLVert;
 
-#define TL_IDENTITY 66            /* identity rows after the mirrored matrix memory */
 
 static struct {
-    int mtx, post, proj, tcs, b_proj, b_dual, b_norm;
+    int mtx, post, proj, tcs, colscale, srcscale, b_proj, b_dual, b_norm, b_use, b_flat;
     uint32_t gen[66];             /* xf_row_gen of the matrix row the GPU holds */
     uint8_t valid[66];
 } s_tl;
 
 static void use_program(int tl)
 {
+    if (!tl)
+        s_state_ok = 0;
     if (s_cur_prog == tl)
         return;
     s_cur_prog = tl;
@@ -104,7 +95,7 @@ static uint32_t s_vpos;
  * overflowed and ensure_space() split the frame even once the vertex buffer was
  * large enough to hold it; both have to fit or the split stays. 300,000 is
  * 600 KB. */
-#define IBUF_INDICES (g_old3ds ? 120000u : 300000u)
+#define IBUF_INDICES (g_old3ds ? 80000u : 300000u)
 static u16 *s_ibuf;
 static uint32_t s_ipos;
 static int s_in_frame;
@@ -436,6 +427,8 @@ static void make_room(void)
     s_tex_short = 0;
 }
 
+static void models_make_room(void);
+
 static void begin_frame(void)
 {
     if (s_in_frame)
@@ -464,8 +457,10 @@ static void begin_frame(void)
     if (sync < 0)
         sync = rt_debug_flag("gx_sync");
     C3D_FrameBegin(sync || s_tex_short ? C3D_FRAME_SYNCDRAW : 0);
-    if (s_tex_short)
+    if (s_tex_short) {
+        models_make_room();
         make_room();
+    }
     PROF_END(w, PROF_GPUWAIT);
     g_gfx_stage = 2;
 
@@ -473,6 +468,7 @@ static void begin_frame(void)
     s_vpos = 0;
     s_ipos = 0;
     s_in_frame = 1;
+    s_state_ok = 0;
 }
 
 /* Heavy frames outgrow the command buffer (citro3d panics) or the vertex
@@ -555,6 +551,10 @@ void gfx_init(void)
     s_tl.b_proj = shaderInstanceGetUniformLocation(vs, "proj0");
     s_tl.b_dual = shaderInstanceGetUniformLocation(vs, "dual0");
     s_tl.b_norm = shaderInstanceGetUniformLocation(vs, "norm0");
+    s_tl.b_use = shaderInstanceGetUniformLocation(vs, "use0");
+    s_tl.b_flat = shaderInstanceGetUniformLocation(vs, "flat0");
+    s_tl.colscale = shaderInstanceGetUniformLocation(vs, "colscale");
+    s_tl.srcscale = shaderInstanceGetUniformLocation(vs, "srcscale");
     static const float identity[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
     for (int r = 0; r < 3; r++)
         C3D_FVUnifSet(GPU_VERTEX_SHADER, s_tl.mtx + TL_IDENTITY + r, identity[r][0], identity[r][1],
@@ -977,6 +977,21 @@ static int plan_channel(In a, In b, In c, In d, int sub, uint32_t bias, int room
         ops[0].s[0] = d; ops[0].s[1] = L1;
         return 1;
     }
+    if ((lkind == 2 || lkind == 3) && is_prev(&d)) {
+        /* prev - a * c: a shade taken off (ribbons, the ground of the map).
+         * There is no "multiply and subtract", but (1 - prev) + a * c is one
+         * minus the result, and the next op turns it round. */
+        if (room < 2) {
+            ops[0].func = GPU_REPLACE; ops[0].s[0] = d;
+            return 1;
+        }
+        ops[0].func = GPU_MULTIPLY_ADD;
+        ops[0].s[0] = L1; ops[0].s[1] = L2; ops[0].inv[1] = lkind == 3;
+        ops[0].s[2] = d; ops[0].inv[2] = 1;
+        ops[1].func = GPU_REPLACE;
+        ops[1].s[0].kind = IN_SRC; ops[1].s[0].src = GPU_PREVIOUS; ops[1].inv[0] = 1;
+        return 2;
+    }
     if (lkind == 2 || lkind == 3) {
         ops[0].func = GPU_MODULATE; ops[0].s[0] = L1; ops[0].s[1] = L2; ops[0].inv[1] = lkind == 3;
     } else {
@@ -1096,8 +1111,12 @@ static void build_program(const DrawSetup *ds, Program *p)
         }
         /* A fourth texture has no unit and reads as white: right for one that
          * multiplies, but a sheen added on top (the castle of 1-1) burnt the
-         * whole model out. Added ones are left out instead. */
-        if (en && unit < 0 && csel[0] == 15 && csel[3] != 15)
+         * whole model out. Added ones are left out instead, unless they light
+         * a colour worked out by an earlier stage: that is the main light, and
+         * without it the model is black (the presents of the opening). */
+        int lights = csel[1] >= 8 ? (int)csel[2] : (int)csel[1];
+        lights = lights < 8 && !(lights & 1) && rs_rgb[lights / 2].pica_stage >= 0;
+        if (en && unit < 0 && csel[0] == 15 && csel[3] != 15 && !lights)
             for (int k = 1; k < 3; k++)
                 if (csel[k] == 8 || csel[k] == 9)
                     ci[k].kind = IN_ZERO;
@@ -1534,6 +1553,9 @@ typedef struct {
     u8 mcol[4];
     int reason;                   /* CPU batch: s_tl_count slot of its fallback */
     uint32_t sgen, xgen;          /* g_gx_state_gen / g_gx_xfmem_gen its signature matches */
+    TLSpec sp;                    /* the direct path (gfx_draw_direct) */
+    uint32_t rgen;                /* g_gx_xfmem_gen its default matrix rows were uploaded at */
+    int rgood;
 } Batch;
 
 static Batch s_batch;
@@ -1599,11 +1621,9 @@ static void current_sig(void)
  * (TEV program, fragment ops, scissor, textures) is derived from them. XF
  * memory is where the game writes a matrix per object, so counting it would
  * send nearly every primitive down the slow path for nothing. */
-static int batch_matches(int tl)
+static int sig_matches(int tl)
 {
     static int split = -1;
-    if (!s_batch.open || s_batch.tl != tl)
-        return 0;
     if (split < 0)
         split = !rt_debug_flag("no_sig_split");
     /* "no_sig_split" puts a CPU batch back on the full signature and the XF
@@ -1628,6 +1648,21 @@ static int batch_matches(int tl)
     return 1;
 }
 
+static int batch_matches(int tl)
+{
+    return s_batch.open && s_batch.tl == tl && sig_matches(tl);
+}
+
+/* the state has just been set up for what the registers say now */
+static void sig_save(void)
+{
+    current_sig();
+    s_batch.sgen = g_gx_state_gen;
+    s_batch.xgen = g_gx_xfmem_gen;
+    memcpy(s_batch.sig, s_sig, (size_t)s_nsig * 4);
+    s_batch.nsig = s_nsig;
+}
+
 static void batch_flush(void)
 {
     if (!s_batch.open)
@@ -1647,13 +1682,10 @@ static void batch_flush(void)
 
 static void batch_open(int tl, uint8_t *vbase, uint32_t nverts, uint32_t slots, u16 *ibase, uint32_t nidx)
 {
-    current_sig();
+    sig_save();
     s_batch.open = 1;
     s_batch.tl = tl;
-    s_batch.sgen = g_gx_state_gen;
-    s_batch.xgen = g_gx_xfmem_gen;
-    memcpy(s_batch.sig, s_sig, (size_t)s_nsig * 4);
-    s_batch.nsig = s_nsig;
+    s_state_ok = tl;
     s_batch.vbase = vbase;
     s_batch.nverts = nverts;
     s_batch.slots = slots;
@@ -1661,6 +1693,8 @@ static void batch_open(int tl, uint8_t *vbase, uint32_t nverts, uint32_t slots, 
     s_batch.nidx = nidx;
     s_batch.reason = s_fallback;
     s_fallback = 3;
+    s_batch.sp.on = 0;
+    s_batch.rgood = 0;
 }
 
 /* the batch's vertices and indices end where the next ones would go */
@@ -1706,6 +1740,7 @@ void gfx_draw_indexed(const GXVertex *v, uint32_t nverts, const uint32_t *idx, u
     s_vpos += nverts;
     s_ipos += nidx;
     Batch *b = &s_batch;
+    s_state_ok = 0;
     setup_textures(&b->ds, b->scale);
     rt_map(&b->m);
     for (uint32_t i = 0; i < nverts; i++)
@@ -2005,7 +2040,8 @@ typedef struct { uint32_t hash, hash2, use; TLVert *v; } GridSlot;
 static GridSlot s_grid[GRID_CACHE];
 static uint32_t s_grid_idx[GRID_IDX], s_grid_hits, s_grid_built;
 
-static int grid_verts(GXRawVertex *g, const GXRawVertex *v, const uint32_t *idx)
+/* its corners in the order p r s q; 0: not such a quad */
+static int grid_corners(const GXRawVertex *c[4], const GXRawVertex *v, const uint32_t *idx)
 {
     /* corners p r s q: p and q are the ones the two triangles do not share */
     int p = -1, q = -1;
@@ -2015,7 +2051,23 @@ static int grid_verts(GXRawVertex *g, const GXRawVertex *v, const uint32_t *idx)
     }
     if (p < 0 || p > 2 || q < 0 || q > 2)
         return 0;
-    const GXRawVertex *c[4] = {&v[idx[p]], &v[idx[(p + 1) % 3]], &v[idx[(p + 2) % 3]], &v[idx[3 + q]]};
+    c[0] = &v[idx[p]];
+    c[1] = &v[idx[(p + 1) % 3]];
+    c[2] = &v[idx[(p + 2) % 3]];
+    c[3] = &v[idx[3 + q]];
+    if (!s_grid_idx[1])
+        for (int y = 0, n = 0; y < GRID; y++)
+            for (int x = 0; x < GRID; x++) {
+                uint32_t a = (uint32_t)(y * (GRID + 1) + x), b = a + 1, d = a + GRID + 1;
+                uint32_t t[6] = {a, b, d, b, d + 1, d};
+                for (int k = 0; k < 6; k++)
+                    s_grid_idx[n++] = t[k];
+            }
+    return 1;
+}
+
+static void grid_verts(GXRawVertex *g, const GXRawVertex *const c[4])
+{
     for (int y = 0; y <= GRID; y++)
         for (int x = 0; x <= GRID; x++) {
             GXRawVertex *o = &g[y * (GRID + 1) + x];
@@ -2030,15 +2082,6 @@ static int grid_verts(GXRawVertex *g, const GXRawVertex *v, const uint32_t *idx)
             for (int k = 0; k < 8; k++)
                 ((uint8_t *)o->col8)[k] = to_u8(((float *)o->col)[k]);
         }
-    if (!s_grid_idx[1])
-        for (int y = 0, n = 0; y < GRID; y++)
-            for (int x = 0; x < GRID; x++) {
-                uint32_t a = (uint32_t)(y * (GRID + 1) + x), b = a + 1, d = a + GRID + 1;
-                uint32_t t[6] = {a, b, d, b, d + 1, d};
-                for (int k = 0; k < 6; k++)
-                    s_grid_idx[n++] = t[k];
-            }
-    return 1;
 }
 
 static uint32_t hash_words(uint32_t h, const void *p, size_t bytes)
@@ -2050,7 +2093,7 @@ static uint32_t hash_words(uint32_t h, const void *p, size_t bytes)
 }
 
 /* the open setup's grid vertices, kept or made; NULL: write them directly */
-static const TLVert *grid_cached(const GXRawVertex *v, const GXRawVertex *grid)
+static const TLVert *grid_cached(const GXRawVertex *v, const GXRawVertex *const c[4], GXRawVertex *grid)
 {
     const Batch *b = &s_batch;
     if (b->lit)
@@ -2095,50 +2138,42 @@ static const TLVert *grid_cached(const GXRawVertex *v, const GXRawVertex *grid)
     old->hash2 = h[1];
     old->use = s_frame;
     s_grid_built++;
+    grid_verts(grid, c);
     tl_write_verts(old->v, grid, GRID_VERTS);
     return old->v;
 }
 
-int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uint32_t nidx,
-                 int mtx_per_vertex)
+/* can what continues this batch take the direct path? */
+static void tl_spec(Batch *b)
 {
-    s_mtx_per_vertex = mtx_per_vertex;
-    if (gfx_cpu_tl() || !nidx || nverts > 0xFFFF) {
-        s_tl_count[4]++;
-        return 0;
-    }
-    begin_frame();
-    g_gfx_stage = 6;              /* GPU transform draw */
-    {
-        /* lit colors are computed on the CPU, with this draw's lights */
-        uint32_t nchan = g_gx.xf_regs[XF_NUM_COLORS] & 3;
-        int lit = 0;
-        for (uint32_t ch = 0; ch < nchan && ch < 2; ch++)
-            lit |= (g_gx.xf_regs[XF_COLOR0_CNTRL + ch] | g_gx.xf_regs[XF_ALPHA0_CNTRL + ch]) & 2;
-        if (lit) {
-            if (!EXP_LIGHTS)
-                gx_prep_lights();
-            s_tl_count[1]++;
+    static int allowed = -1;
+    if (allowed < 0)
+        allowed = !rt_debug_flag("no_direct_verts") &&
+                  !(EXP_ROWS || EXP_WRITE || EXP_LIGHTS || EXP_CPULIGHT || EXP_TEXGEN);
+    TLSpec *sp = &b->sp;
+    if (!allowed || b->ds.mask_map >= 0)
+        return;
+    for (int u = 0; u < 3; u++) {
+        sp->row[u] = 0xFF;
+        sp->z[u] = 0;
+        sp->coord[u] = 0;
+        if (b->mode[u] > 1)
+            return;
+        if (b->mode[u] == 1) {
+            uint32_t row = BITS(b->gen[u], 7, 5);
+            sp->row[u] = (uint8_t)row;
+            sp->z[u] = row < 5 && BITS(b->gen[u], 2, 1);
+            sp->coord[u] = (uint8_t)b->ds.unit_coord[u];
         }
     }
-    int quad_ind = nverts == 4 && nidx == 6 && BITS(g_gx.bp[BP_GENMODE], 16, 3);
-    if (quad_ind) {
-        /* may become a grid: set up afresh */
-    } else if (batch_matches(1)) {
-        if (tl_append(v, nverts, idx, nidx)) {
-            s_tl_count[0]++;
-            gfx_prim_counted();
-            return 1;
-        }
-    } else if (batch_matches(0)) {
-        s_tl_count[s_batch.reason]++;      /* same state: the same reason sends it to the CPU */
-        return 0;
-    }
-    batch_flush();
+    sp->on = gx_tl_color(b->chan, sp);
+}
 
-    Batch *b = &s_batch;
+/* textures, and where each unit's coordinate comes from; 0: left to the CPU */
+static int tl_setup(Batch *b)
+{
+    s_state_ok = 0;
     uint32_t nchan = g_gx.xf_regs[XF_NUM_COLORS] & 3, ngen = g_gx.xf_regs[XF_NUM_TEXGENS] & 15;
-    int dual = g_gx.xf_regs[XF_DUALTEX] & 1;
     setup_textures(&b->ds, b->scale);
     int chan = b->ds.chan;
     uint32_t ccr = g_gx.xf_regs[XF_COLOR0_CNTRL + chan], cca = g_gx.xf_regs[XF_ALPHA0_CNTRL + chan];
@@ -2192,29 +2227,22 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
             b->mode[u] = 1;
         }
     }
-    const GXRawVertex *corners = NULL;
-    if (quad_ind && (b->mode[0] == 2 || b->mode[1] == 2 || b->mode[2] == 2)) {
-        static GXRawVertex *grid;
-        if (!grid)
-            grid = malloc(GRID_VERTS * sizeof *grid);
-        if (grid && grid_verts(grid, v, idx)) {
-            corners = v;
-            v = grid;
-            nverts = GRID_VERTS;
-            idx = s_grid_idx;
-            nidx = GRID_IDX;
-        }
-    }
 
-    uint32_t slots = tl_slots(nverts);
-    ensure_space(slots, nidx);
-    if (s_vpos + slots > VBUF_VERTS || s_ipos + nidx > IBUF_INDICES)
-        return 1;
-    TLVert *out = (TLVert *)&s_vbuf[s_vpos];
-    u16 *ind = &s_ibuf[s_ipos];
-    s_vpos += slots;
-    s_ipos += nidx;
+    /* colors: material register or vertex color (unlit) */
+    float mat[4];
+    unpack_color(g_gx.xf_regs[XF_MATERIAL0 + chan], mat);
+    b->chan = chan;
+    b->crgb = (uint32_t)chan < nchan;
+    b->vrgb = ccr & 1;
+    b->va = cca & 1;
+    for (int k = 0; k < 4; k++)
+        b->mcol[k] = to_u8(mat[k]);
+    return 1;
+}
 
+static void tl_uniforms(Batch *b)
+{
+    int dual = g_gx.xf_regs[XF_DUALTEX] & 1;
     /* uniforms */
     tl_projection();
     for (int u = 0; u < 3; u++) {
@@ -2236,31 +2264,712 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
         float t[4] = {b->scale[u][0], flip ? -b->scale[u][1] : b->scale[u][1], flip ? 1.0f : 0.0f, 0};
         unif4(s_tl.tcs + u, t);
     }
+}
 
-    /* colors: material register or vertex color (unlit) */
-    float mat[4];
-    unpack_color(g_gx.xf_regs[XF_MATERIAL0 + chan], mat);
-    b->chan = chan;
-    b->crgb = (uint32_t)chan < nchan;
-    b->vrgb = ccr & 1;
-    b->va = cca & 1;
-    for (int k = 0; k < 4; k++)
-        b->mcol[k] = to_u8(mat[k]);
+/* what differs between a batch's vertices and a model's */
+static void tl_layout(uint32_t use, uint32_t flat, const float *colscale, const float *srcscale)
+{
+    for (int u = 0; u < 3; u++) {
+        C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_tl.b_use + u, (use >> u) & 1);
+        C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_tl.b_flat + u, (flat >> u) & 1);
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, s_tl.srcscale + u, srcscale[u], srcscale[u], srcscale[u], 0);
+    }
+    unif4(s_tl.colscale, colscale);
+}
 
-    const TLVert *kept = corners ? grid_cached(corners, v) : NULL;
-    if (kept)
+int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uint32_t nidx,
+                 int mtx_per_vertex)
+{
+    s_mtx_per_vertex = mtx_per_vertex;
+    if (gfx_cpu_tl() || !nidx || nverts > 0xFFFF) {
+        s_tl_count[4]++;
+        return 0;
+    }
+    begin_frame();
+    g_gfx_stage = 6;              /* GPU transform draw */
+    {
+        /* lit colors are computed on the CPU, with this draw's lights */
+        uint32_t nchan = g_gx.xf_regs[XF_NUM_COLORS] & 3;
+        int lit = 0;
+        for (uint32_t ch = 0; ch < nchan && ch < 2; ch++)
+            lit |= (g_gx.xf_regs[XF_COLOR0_CNTRL + ch] | g_gx.xf_regs[XF_ALPHA0_CNTRL + ch]) & 2;
+        if (lit) {
+            if (!EXP_LIGHTS)
+                gx_prep_lights();
+            s_tl_count[1]++;
+        }
+    }
+    int quad_ind = nverts == 4 && nidx == 6 && BITS(g_gx.bp[BP_GENMODE], 16, 3);
+    if (quad_ind) {
+        /* may become a grid: set up afresh */
+    } else if (batch_matches(1)) {
+        if (tl_append(v, nverts, idx, nidx)) {
+            s_tl_count[0]++;
+            gfx_prim_counted();
+            return 1;
+        }
+    } else if (batch_matches(0)) {
+        s_tl_count[s_batch.reason]++;      /* same state: the same reason sends it to the CPU */
+        return 0;
+    }
+    batch_flush();
+
+    Batch *b = &s_batch;
+    /* the same state as the model or batch just drawn: it is all still set */
+    int keep = !quad_ind && s_state_ok && sig_matches(1);
+    if (!keep && !tl_setup(b))
+        return 0;
+    const GXRawVertex *corners = NULL, *c4[4];
+    static GXRawVertex *grid;
+    if (quad_ind && (b->mode[0] == 2 || b->mode[1] == 2 || b->mode[2] == 2)) {
+        if (!grid)
+            grid = malloc(GRID_VERTS * sizeof *grid);
+        if (grid && grid_corners(c4, v, idx)) {
+            corners = v;
+            nverts = GRID_VERTS;
+            idx = s_grid_idx;
+            nidx = GRID_IDX;
+        }
+    }
+
+    uint32_t slots = tl_slots(nverts);
+    ensure_space(slots, nidx);
+    if (s_vpos + slots > VBUF_VERTS || s_ipos + nidx > IBUF_INDICES)
+        return 1;
+    TLVert *out = (TLVert *)&s_vbuf[s_vpos];
+    u16 *ind = &s_ibuf[s_ipos];
+    s_vpos += slots;
+    s_ipos += nidx;
+
+    static const float bytes[4] = {1 / 255.0f, 1 / 255.0f, 1 / 255.0f, 1 / 255.0f};
+    if (!keep)
+        tl_uniforms(b);
+    static const float one[3] = {1, 1, 1};
+    tl_layout(7, 0, bytes, one);
+
+    const TLVert *kept = corners ? grid_cached(corners, c4, grid) : NULL;
+    if (kept) {
         memcpy(out, kept, nverts * sizeof *out);
+    } else {
+        if (corners)
+            grid_verts(grid, c4);
+        tl_write_verts(out, corners ? grid : v, nverts);
+    }
+    /* a grid's vertices all have the matrices of its first corner */
+    if (corners)
+        rows_of(c4[0], 1, b->rows);
     else
-        tl_write_verts(out, v, nverts);
-    rows_of(v, nverts, b->rows);
+        rows_of(v, nverts, b->rows);
     rows_upload(b->rows);
     batch_indices(ind, idx, nidx, 0);
-    apply_program(cached_program(&b->ds));
-    apply_fragment_ops();
-    set_scissor();
+    if (!keep) {
+        apply_program(cached_program(&b->ds));
+        apply_fragment_ops();
+        set_scissor();
+    }
     batch_open(1, (uint8_t *)out, nverts, slots, ind, nidx);
+    tl_spec(b);
     s_tl_count[0]++;
     gfx_prim_counted();
+    return 1;
+}
+
+/* Most primitives of a frame continue the open batch, and need nothing but
+ * their vertices moved from the guest's arrays into the GPU's layout. Going
+ * through GXRawVertex for that (188 bytes a vertex, all 8 coordinates, two
+ * colors in two formats) cost several times the move itself, and on a console
+ * without a second level cache every one of those lines is a trip to memory.
+ * 0: not possible here, take the general path. */
+int gfx_draw_direct(const struct VtxPlan *pl, const uint8_t *data, uint32_t count, int prim, uint32_t ntri)
+{
+    Batch *b = &s_batch;
+    if (!b->open || !b->sp.on || !s_in_frame || b->nverts + count > 0xFFFF || !batch_matches(1) ||
+        !gx_tl_can(pl, &b->sp))
+        return 0;
+    g_gfx_stage = 6;
+    uint64_t rows[2];
+    int own = gx_tl_rows(pl, &b->sp, data, count, rows);   /* matrices of its own per vertex */
+    int upload = own || !b->rgood || b->rgen != g_gx_xfmem_gen;
+    if (upload && rows_conflict(rows, b->rows))
+        return 0;
+    uint32_t slots = tl_slots(b->nverts + count) - b->slots, nidx = ntri * 3;
+    ensure_space(slots, nidx);
+    if (!b->open || !batch_contiguous() || s_vpos + slots > VBUF_VERTS || s_ipos + nidx > IBUF_INDICES)
+        return 0;
+    gx_tl_write(pl, &b->sp, data, count, (TLVert *)b->vbase + b->nverts);
+    if (upload) {
+        rows_upload(rows);
+        b->rows[0] |= rows[0];
+        b->rows[1] |= rows[1];
+        if (!own) {
+            b->rgood = 1;
+            b->rgen = g_gx_xfmem_gen;
+        }
+    }
+    u16 *o = &s_ibuf[s_ipos];
+    uint32_t n = b->nverts;
+    switch (prim) {
+    case 0: case 1:
+        for (uint32_t q = 0; q + 3 < count; q += 4, n += 4, o += 6) {
+            o[0] = (u16)n; o[1] = (u16)(n + 1); o[2] = (u16)(n + 2);
+            o[3] = (u16)n; o[4] = (u16)(n + 2); o[5] = (u16)(n + 3);
+        }
+        break;
+    case 2:
+        for (uint32_t i = 0; i < nidx; i++)
+            o[i] = (u16)(n + i);
+        break;
+    case 3:
+        for (uint32_t i = 0; i < ntri; i++, n++, o += 3) {
+            o[0] = (u16)(n + (i & 1)); o[1] = (u16)(n + 1 - (i & 1)); o[2] = (u16)(n + 2);
+        }
+        break;
+    default:
+        for (uint32_t i = 1; i <= ntri; i++, o += 3) {
+            o[0] = (u16)n; o[1] = (u16)(n + i); o[2] = (u16)(n + i + 1);
+        }
+    }
+    s_vpos += slots;
+    s_ipos += nidx;
+    b->slots += slots;
+    b->nverts += count;
+    b->nidx += nidx;
+    s_tl_verts[0] += count;
+    s_tl_verts[2] += count;
+    s_tl_count[0]++;
+    gfx_prim_counted();
+    return 1;
+}
+
+
+/* ------------------------------------------------------------- models
+ * A model's display list holds only primitives, and NSMBW's do not change: on
+ * the world map 74,000 of 76,000 vertices a frame are the same ones as in the
+ * frame before, read again from the same arrays. So each such list becomes one
+ * vertex and index buffer the first time it comes round again, with every
+ * vertex in it once, and from then on it is a single draw; matrices, colors
+ * from registers and texture matrices are uniforms and may change freely.
+ * An animated character is the same with its bones: its list loads up to ten
+ * matrices, draws what hangs on them, and loads the next, so it becomes a few
+ * draws from one buffer with the loads carried out in between.
+ *
+ * What it was built from is watched through gx_mem_written(), and its hash
+ * compared when something was written near it, or now and then regardless. */
+#define MODEL_SETS 128
+#define MODEL_WAYS 4
+#define MODEL_BUDGET (g_old3ds ? 2u << 20 : 10u << 20)
+
+typedef struct {
+    uint32_t first, nidx;                 /* its indices */
+    uint32_t nloads;                      /* matrix loads before it */
+    uint64_t rows[2];                     /* matrix rows its vertices name */
+} ModelPart;
+
+typedef struct {
+    uint32_t addr, size, plan, spec, mtx; /* which list, format and arrays, attributes */
+    uint8_t *data;                        /* vertices, then indices (linear memory) */
+    u16 *idx;
+    ModelPart *part;                      /* and these, with the loads' (opcode, operand) */
+    uint32_t *load;
+    uint32_t nparts, nloads;
+    uint32_t bytes, nverts, nprims;
+    uint32_t seen, hash;                  /* gx_wr_gen() and data when last known good */
+    uint32_t last_use, retry;             /* frames */
+    uint32_t changes;
+    C3D_AttrInfo attr;
+    uint8_t nattr, stride, fcol, fmtx;    /* attributes in the buffer; indices of the fixed ones */
+    uint8_t use, flat;                    /* per unit */
+    uint8_t own;                          /* the vertices name their matrices */
+    float scale[3];                       /* of the units' texgen sources */
+    uint32_t nranges;
+    struct { uint32_t addr, len; } range[LIST_RANGES];
+} Model;
+static Model s_models[MODEL_SETS][MODEL_WAYS];
+static uint32_t s_model_bytes;
+static struct { void *p; uint32_t frame; } s_mretired[256];
+static uint32_t s_nmretired;
+static uint32_t s_mstat[5];               /* draws, their vertices, builds, rejected, hashed */
+
+static void model_drop(Model *m, int now)
+{
+    if (!m->data)
+        return;
+    if (now) {
+        linearFree(m->data);
+    } else {
+        if (s_nmretired == 256) {         /* never waited for: only a scene change gets here */
+            C3D_FrameSync();
+            linearFree(s_mretired[0].p);
+            memmove(s_mretired, s_mretired + 1, --s_nmretired * sizeof s_mretired[0]);
+        }
+        s_mretired[s_nmretired].p = m->data;
+        s_mretired[s_nmretired++].frame = s_frame;
+    }
+    s_model_bytes -= m->bytes;
+    m->data = NULL;
+}
+
+static void models_retired(void)
+{
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < s_nmretired; i++)
+        if (s_mretired[i].frame + 2 <= s_frame)
+            linearFree(s_mretired[i].p);
+        else
+            s_mretired[keep++] = s_mretired[i];
+    s_nmretired = keep;
+}
+
+/* Textures come first: a model that is not kept is only slower to draw, a
+ * texture that does not fit is not there. New models leave this much alone. */
+#define MODEL_RESERVE (g_old3ds ? 600u << 10 : 4u << 20)
+
+/* GPU idle, nothing drawn yet: what the last picture did not use goes at once,
+ * and if that is too little the others too */
+static void models_make_room(void)
+{
+    for (int i = 0; i < MODEL_SETS * MODEL_WAYS; i++)
+        if (s_models[i / MODEL_WAYS][i % MODEL_WAYS].data && s_models[i / MODEL_WAYS][i % MODEL_WAYS].last_use < s_drawn_frame)
+            model_drop(&s_models[i / MODEL_WAYS][i % MODEL_WAYS], 1);
+    for (int i = 0; i < MODEL_SETS * MODEL_WAYS && linearSpaceFree() < s_tex_short + MODEL_RESERVE / 2; i++)
+        model_drop(&s_models[i / MODEL_WAYS][i % MODEL_WAYS], 1);
+}
+
+/* the models longest unused go until `need` more fits the budget */
+static int models_trim(uint32_t need)
+{
+    while (s_model_bytes + need > MODEL_BUDGET) {
+        Model *old = NULL;
+        for (int i = 0; i < MODEL_SETS * MODEL_WAYS; i++) {
+            Model *m = &s_models[i / MODEL_WAYS][i % MODEL_WAYS];
+            if (m->data && m->last_use + 2 < s_frame && (!old || m->last_use < old->last_use))
+                old = m;
+        }
+        if (!old)
+            return 0;
+        model_drop(old, 0);
+    }
+    return 1;
+}
+
+static uint32_t model_hash(const Model *m)
+{
+    uint32_t h = 0;
+    for (uint32_t i = 0; i < m->nranges; i++) {
+        uint32_t a = m->range[i].addr | 0x80000000u, left = m->range[i].len;
+        while (left) {
+            uint32_t n = 0x10000 - (a & 0xFFFF);
+            if (n > left)
+                n = left;
+            h = (h << 5 | h >> 27) ^ gx_hash(host_ptr(a), n);
+            a += n;
+            left -= n;
+        }
+    }
+    return h;
+}
+
+static uint32_t model_spec(const TLSpec *sp, int has_color, int own)
+{
+    uint32_t k = 0;
+    for (int u = 0; u < 3; u++)
+        k = k << 5 | (uint32_t)sp->z[u] << 4 | (sp->row[u] & 15);
+    if (has_color)
+        k |= 0x80000000u | (uint32_t)sp->chan << 20 | (uint32_t)sp->vrgb << 21 | (uint32_t)sp->va << 22;
+    return k | (uint32_t)own << 23;
+}
+
+/* Work space for building one: the part of the vertex buffer this frame has not
+ * reached yet. The heap has no 100 KiB in one piece once a scene is loaded. */
+static uint8_t *s_work, *s_workend;
+
+static void *work(uint32_t n)
+{
+    n = (n + 7) & ~7u;
+    if ((uint32_t)(s_workend - s_work) < n)
+        return NULL;
+    s_work += n;
+    return s_work - n;
+}
+
+static int model_build(Model *m, const uint8_t *src, const TLSpec *want, int has_color, int own)
+{
+    GXList li;
+    uint32_t seen = gx_wr_gen();
+    m->nparts = 0;
+    if (!gx_list_scan(m->addr, src, m->size, &li, 1) || li.nverts > 0xFFFF)
+        return 0;
+    /* only the vertices' own part of the color: the rest is a uniform */
+    TLSpec sp = *want;
+    sp.scale = 0;
+    memset(sp.mcol, 255, 4);
+    memset(sp.amb, 255, 4);
+    uint32_t stride = 12 + (has_color ? 4 : 0) + (own ? 4 : 0), flat = 0, use = 0;
+    for (int u = 0; u < 3; u++) {
+        if (sp.row[u] == 0xFF)
+            continue;
+        use |= 1u << u;
+        if (!sp.z[u])
+            flat |= 1u << u;
+        stride += sp.z[u] ? 12 : 8;
+    }
+    uint32_t tsize = 256;
+    while (tsize < li.nverts * 2)
+        tsize <<= 1;
+    /* the packed vertices, then the table that finds one again, then indices */
+    uint32_t nw = stride / 4;
+    TLVert *tl = NULL;
+    uint32_t tlcap = 0, nv = 0, ni = 0;
+    s_work = (uint8_t *)&s_vbuf[s_vpos];
+    s_workend = (uint8_t *)&s_vbuf[VBUF_VERTS];
+    ModelPart *part = work((li.nparts + 1) * sizeof *part), *pt = part;
+    uint32_t *load = work((li.nloads + 1) * 8), nl = 0, np = 0;
+    uint32_t *pack = work((li.nverts + 1) * stride);
+    u16 *table = work(tsize * 2), *ind = work(li.nidx * 2);
+    int ok = pack && table && ind && part && load;
+    if (ok) {
+        memset(table, 0xFF, tsize * 2);
+        memset(part, 0, (li.nparts + 1) * sizeof *part);
+    }
+    const uint8_t *p = src;
+    GXListItem it;
+    int fresh = 1;
+    while (ok && gx_list_next(&li, &p, src + m->size, &it)) {
+        if (it.load) {
+            load[nl * 2] = it.load;
+            load[nl++ * 2 + 1] = it.val;
+            fresh = 1;
+            continue;
+        }
+        const uint8_t *data = it.data;
+        uint32_t count = it.count;
+        int prim = it.prim;
+        if (prim > 4 || count < 3)
+            continue;
+        if (fresh) {
+            /* the loads since the last part (np: how many went to earlier ones) */
+            fresh = 0;
+            pt = part + m->nparts++;
+            pt->first = ni;
+            pt->nloads = nl - np;
+            np = nl;
+        }
+        if (own) {
+            uint64_t rows[2];
+            gx_tl_rows(li.pl, &sp, data, count, rows);
+            pt->rows[0] |= rows[0];
+            pt->rows[1] |= rows[1];
+        }
+        if (count > tlcap) {
+            tlcap = count + 64;
+            tl = work(tlcap * (sizeof *tl + 2));
+            if (!tl) {
+                ok = 0;
+                break;
+            }
+        }
+        u16 *no = (u16 *)(tl + tlcap);
+        gx_tl_write(li.pl, &sp, data, count, tl);
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t *w = pack + nv * nw, *o = w, h = 0;
+            memcpy(o, tl[i].pos, 12);
+            o += 3;
+            if (has_color)
+                memcpy(o++, tl[i].col, 4);
+            if (own)
+                memcpy(o++, tl[i].mtx, 4);
+            for (int u = 0; u < 3; u++) {
+                if (!((use >> u) & 1))
+                    continue;
+                uint32_t n = (flat >> u) & 1 ? 2 : 3;
+                memcpy(o, tl[i].src[u], n * 4);
+                o += n;
+            }
+            for (uint32_t k = 0; k < nw; k++)
+                h = (h ^ w[k]) * 0x9E3779B1u, h ^= h >> 15;
+            uint32_t t = h & (tsize - 1);
+            while (table[t] != 0xFFFF && memcmp(pack + table[t] * nw, w, stride))
+                t = (t + 1) & (tsize - 1);
+            if (table[t] == 0xFFFF)
+                table[t] = (u16)nv++;
+            no[i] = table[t];
+        }
+        uint32_t ntri;
+        switch (prim) {
+        case 0: case 1:
+            for (uint32_t q = 0; q + 3 < count; q += 4) {
+                ind[ni++] = no[q]; ind[ni++] = no[q + 1]; ind[ni++] = no[q + 2];
+                ind[ni++] = no[q]; ind[ni++] = no[q + 2]; ind[ni++] = no[q + 3];
+            }
+            break;
+        case 2:
+            for (uint32_t i = 0; i < count / 3 * 3; i++)
+                ind[ni++] = no[i];
+            break;
+        case 3: case 4:
+            ntri = count >= 3 ? count - 2 : 0;
+            for (uint32_t i = 0; i < ntri; i++) {
+                u16 a = prim == 4 ? no[0] : no[i + (i & 1)], b = prim == 4 ? no[i + 1] : no[i + 1 - (i & 1)], c = no[i + 2];
+                if (a == b || b == c || a == c)
+                    continue;             /* joins two strips, covers nothing */
+                ind[ni++] = a; ind[ni++] = b; ind[ni++] = c;
+            }
+            break;
+        }
+        pt->nidx = ni - pt->first;
+    }
+    /* Two thirds of the size: coordinates as the 16 bit integers they were, and
+     * normals, which only look a light up in a small texture, in 8 bits. */
+    GPU_FORMATS sfmt[3] = {GPU_FLOAT, GPU_FLOAT, GPU_FLOAT};
+    uint32_t out = 12 + (has_color ? 4 : 0) + (own ? 4 : 0), at = out / 4;
+    for (int u = 0; ok && u < 3; u++) {
+        m->scale[u] = 1.0f;
+        if (!((use >> u) & 1))
+            continue;
+        uint32_t n = (flat >> u) & 1 ? 2 : 3;
+        float unit = gx_plan_src_scale(li.pl, sp.row[u]);
+        int nrm = n == 3 && sp.row[u] >= 1 && sp.row[u] < 5, fit = nrm || (n == 2 && unit > 0);
+        for (uint32_t i = 0; fit && i < nv; i++) {
+            const float *f = (const float *)(void *)(pack + i * nw + at);
+            for (uint32_t k = 0; k < n && fit; k++) {
+                float q = nrm ? f[k] : f[k] / unit;
+                fit = nrm ? q >= -1.001f && q <= 1.001f : q >= -32768.0f && q <= 32767.0f && q == (float)(int)q;
+            }
+        }
+        if (fit) {
+            sfmt[u] = nrm ? GPU_BYTE : GPU_SHORT;
+            m->scale[u] = nrm ? 1 / 127.0f : unit;
+        }
+        out += fit ? 4 : n * 4;
+        at += n;
+    }
+    uint32_t vbytes = nv * out, pat = (vbytes + ni * 2 + 7) & ~7u, lat = pat + m->nparts * sizeof *part;
+    uint32_t bytes = lat + nl * 8;
+    if (ok && ni && models_trim(bytes) && linearSpaceFree() >= bytes + MODEL_RESERVE && (m->data = linearAlloc(bytes))) {
+        for (uint32_t i = 0; i < nv; i++) {
+            const uint32_t *w = pack + i * nw;
+            uint8_t *o = m->data + i * out;
+            uint32_t n = 12 + (has_color ? 4 : 0) + (own ? 4 : 0);
+            memcpy(o, w, n);
+            o += n;
+            w += n / 4;
+            for (int u = 0; u < 3; u++) {
+                if (!((use >> u) & 1))
+                    continue;
+                const float *f = (const float *)(const void *)w;
+                n = (flat >> u) & 1 ? 2 : 3;
+                w += n;
+                if (sfmt[u] == GPU_FLOAT) {
+                    memcpy(o, f, n * 4);
+                    o += n * 4;
+                } else if (sfmt[u] == GPU_SHORT) {
+                    int16_t h[2] = {(int16_t)(f[0] / m->scale[u]), (int16_t)(f[1] / m->scale[u])};
+                    memcpy(o, h, 4);
+                    o += 4;
+                } else {
+                    for (int k = 0; k < 3; k++) {
+                        float q = f[k] < -1 ? -1 : f[k] > 1 ? 1 : f[k];
+                        *o++ = (uint8_t)(int8_t)(int)(q * 127.0f + (q < 0 ? -0.5f : 0.5f));
+                    }
+                    *o++ = 0;
+                }
+            }
+        }
+        m->idx = (u16 *)(void *)(m->data + vbytes);
+        memcpy(m->idx, ind, ni * 2);
+        m->part = (ModelPart *)(void *)(m->data + pat);
+        memcpy(m->part, part, m->nparts * sizeof *part);
+        m->load = (uint32_t *)(void *)(m->data + lat);
+        memcpy(m->load, load, nl * 8);
+        m->nloads = nl;
+        m->own = (uint8_t)own;
+        m->bytes = bytes;
+        s_model_bytes += bytes;
+        m->nverts = nv;
+        m->nprims = li.nprims;
+        m->stride = (uint8_t)out;
+        m->use = (uint8_t)use;
+        m->flat = (uint8_t)flat;
+        m->nranges = li.nranges;
+        memcpy(m->range, li.range, sizeof m->range);
+        AttrInfo_Init(&m->attr);
+        AttrInfo_AddLoader(&m->attr, 0, GPU_FLOAT, 3);
+        int na = 1;
+        if (has_color) {
+            AttrInfo_AddLoader(&m->attr, 1, GPU_UNSIGNED_BYTE, 4);
+            na++;
+        }
+        if (own) {
+            AttrInfo_AddLoader(&m->attr, 2, GPU_UNSIGNED_BYTE, 4);
+            na++;
+        }
+        for (int u = 0; u < 3; u++)
+            if ((use >> u) & 1) {
+                AttrInfo_AddLoader(&m->attr, 3 + u, sfmt[u], sfmt[u] == GPU_BYTE ? 4 : (flat >> u) & 1 ? 2 : 3);
+                na++;
+            }
+        m->nattr = (uint8_t)na;
+        m->fmtx = own ? 0xFF : (uint8_t)AttrInfo_AddFixed(&m->attr, 2);
+        m->fcol = has_color ? 0xFF : (uint8_t)AttrInfo_AddFixed(&m->attr, 1);
+        m->seen = seen;
+        m->hash = model_hash(m);
+        s_mstat[2]++;
+    }
+    return m->data != NULL;
+}
+
+/* is what the model was built from still what is there? */
+static int model_valid(Model *m)
+{
+    uint32_t now = gx_wr_gen();
+    int look = ((s_frame + (uint32_t)(m - s_models[0])) & 63) == 0 && m->last_use != s_frame;
+    if (m->seen != now)
+        for (uint32_t i = 0; i < m->nranges && !look; i++)
+            look = gx_written_since(m->range[i].addr, m->range[i].len, m->seen);
+    if (look) {
+        s_mstat[4]++;
+        if (model_hash(m) != m->hash)
+            return 0;
+    }
+    m->seen = now;
+    return 1;
+}
+
+int gfx_draw_list(uint32_t addr, const uint8_t *src, uint32_t size)
+{
+    static int allowed = -1;
+    if (allowed < 0)
+        allowed = !rt_debug_flag("no_models") && !rt_debug_flag("no_direct_verts") && !gfx_cpu_tl();
+    int vat;
+    if (!allowed || size < 128 || g_gfx_keep < 16 || (vat = gx_list_vat(src, size)) < 0)
+        return 0;
+    if (g_gfx_skip_frame) {                /* nothing is drawn: only step over it */
+        GXList li;
+        if (!gx_list_scan(addr, src, size, &li, 0))
+            return 0;
+        const uint8_t *p = src;
+        GXListItem it;
+        while (li.nloads && gx_list_next(&li, &p, src + size, &it))
+            if (it.load) {                 /* later lists may use the matrices */
+                gx_indexed_load(it.load, it.val);
+                li.nloads--;
+            }
+        g_gfx_prims_seen += li.nprims;
+        return 1;
+    }
+    const struct VtxPlan *pl;
+    uint32_t plan = gx_plan_key(vat, &pl);
+    int own = gx_plan_own_mtx(pl);
+    begin_frame();
+    g_gfx_stage = 6;
+    batch_flush();
+    ensure_space(0, 0);
+    Batch *b = &s_batch;
+    int keep = s_state_ok && sig_matches(1);
+    if (!keep) {
+        if (!tl_setup(b))
+            return 0;
+        b->sp.on = 0;
+        tl_spec(b);
+    }
+    if (!b->sp.on || !gx_tl_can(pl, &b->sp))
+        return 0;
+    for (int u = 0; u < b->ds.nunits; u++)
+        if (b->mode[u] != 1)
+            return 0;
+
+    int has_color = (b->sp.vrgb | b->sp.va) && gx_plan_has_color(pl, b->sp.chan);
+    uint32_t spec = model_spec(&b->sp, has_color, own);
+    uint32_t mw = gx_tl_mtx(&b->sp), mkey = own ? mw : 0;
+    uint32_t h = (addr ^ spec * 0x85EBCA77u ^ plan) * 0x9E3779B1u;
+    Model *set = s_models[h >> 25], *m = NULL, *old = &set[0];
+    for (int w = 0; w < MODEL_WAYS; w++) {
+        Model *c = &set[w];
+        if (c->size == size && c->addr == addr && c->plan == plan && c->spec == spec && c->mtx == mkey) {
+            m = c;
+            break;
+        }
+        if (c->last_use < old->last_use)
+            old = c;
+    }
+    if (!m) {                              /* new: build it if it comes again */
+        model_drop(old, 0);
+        memset(old, 0, sizeof *old);
+        old->addr = addr;
+        old->size = size;
+        old->plan = plan;
+        old->spec = spec;
+        old->mtx = mkey;
+        old->last_use = s_frame;
+        old->retry = s_frame + 1;
+        s_mstat[3]++;
+        return 0;
+    }
+    if (m->data && !model_valid(m)) {
+        /* what changes all the time is better read from its arrays */
+        model_drop(m, 0);
+        if (++m->changes > 1)
+            m->retry = s_frame + (30u << (m->changes < 7 ? m->changes : 7));
+    }
+    if (!m->data) {
+        m->last_use = s_frame;
+        if (s_frame < m->retry || !model_build(m, src, &b->sp, has_color, own)) {
+            if (s_frame >= m->retry)
+                m->retry = s_frame + 60;
+            s_mstat[3]++;
+            return 0;
+        }
+    }
+    m->last_use = s_frame;
+
+    if (!keep) {
+        tl_uniforms(b);
+        apply_program(cached_program(&b->ds));
+        apply_fragment_ops();
+        set_scissor();
+        sig_save();
+        s_state_ok = 1;
+    }
+    float cs[4];
+    for (int k = 0; k < 4; k++)
+        cs[k] = ((k < 3 ? b->sp.vrgb : b->sp.va) ? b->sp.amb[k] : b->sp.mcol[k]) * (1 / 65025.0f);
+    tl_layout(m->use, m->flat, cs, m->scale);
+    if (s_cur_prog == 0)
+        C3D_BindProgram(&s_prog_tl);
+    s_cur_prog = 2;
+    C3D_SetAttrInfo(&m->attr);
+    uint64_t rows[2];
+    if (!own) {
+        uint8_t mtx[4];
+        memcpy(mtx, &mw, 4);
+        C3D_FixedAttribSet(m->fmtx, mtx[0], mtx[1], mtx[2], mtx[3]);
+        gx_tl_rows(pl, &b->sp, src, 0, rows);
+    }
+    if (!has_color)
+        C3D_FixedAttribSet(m->fcol, 255.0f, 255.0f, 255.0f, 255.0f);
+    C3D_BufInfo *bi = C3D_GetBufInfo();
+    BufInfo_Init(bi);
+    BufInfo_Add(bi, m->data, m->stride, m->nattr, 0x543210 & ((1u << m->nattr * 4) - 1));
+    const uint32_t *ld = m->load, *ldend = ld + m->nloads * 2;
+    for (uint32_t i = 0; i < m->nparts; i++) {
+        const ModelPart *pt = &m->part[i];
+        for (uint32_t k = 0; k < pt->nloads; k++, ld += 2)
+            gx_indexed_load((uint8_t)ld[0], ld[1]);
+        if (!pt->nidx)
+            continue;
+        if (i)
+            ensure_space(0, 0);
+        rows_upload(own ? pt->rows : rows);
+        C3D_DrawElements(GPU_TRIANGLES, (int)pt->nidx, C3D_UNSIGNED_SHORT, m->idx + pt->first);
+        s_tl_count[6]++;
+    }
+    for (; ld < ldend; ld += 2)            /* for lists after this one */
+        gx_indexed_load((uint8_t)ld[0], ld[1]);
+    s_mstat[0]++;
+    s_mstat[1] += m->nverts;
+    s_tl_count[0] += m->nprims;
+    s_prims_cur += m->nprims;
+    g_gfx_prims_seen += m->nprims;
     return 1;
 }
 
@@ -2492,6 +3201,7 @@ static void clear_rect(int x0, int y0, int w, int h)
 void gfx_efb_copy(uint32_t trigger)
 {
     batch_flush();
+    s_state_ok = 0;
     g_gfx_stage = 8;              /* EFB copy */
     uint32_t tl = g_gx.bp[BP_EFB_TL], sz = g_gx.bp[BP_EFB_SIZE];
     int x0 = (int)BITS(tl, 0, 10), y0 = (int)BITS(tl, 10, 10);
@@ -2744,8 +3454,13 @@ frame_done:
             rt_log("[tl] texgen types that forced the CPU transform:%s%s",
                    (s_tl_gentype & 2) ? " emboss" : "",
                    (s_tl_gentype & 0xC) ? " colour" : "");
-        rt_log("[tl] %lu vertices per frame, %lu with an indirect lookup", (unsigned long)(s_tl_verts[0] / nf),
-               (unsigned long)(s_tl_verts[1] / nf));
+        rt_log("[tl] %lu vertices per frame, %lu with an indirect lookup, %lu written directly",
+               (unsigned long)(s_tl_verts[0] / nf), (unsigned long)(s_tl_verts[1] / nf),
+               (unsigned long)(s_tl_verts[2] / nf));
+        rt_log("[models] per frame: %lu drawn with %lu vertices, %lu not kept; %lu built, %lu checked, %lu KiB",
+               (unsigned long)(s_mstat[0] / nf), (unsigned long)(s_mstat[1] / nf), (unsigned long)(s_mstat[3] / nf),
+               (unsigned long)s_mstat[2], (unsigned long)s_mstat[4], (unsigned long)(s_model_bytes >> 10));
+        memset(s_mstat, 0, sizeof s_mstat);
         if (s_drawn + s_skipped) {
             rt_log("[skip] %lu of %lu frames drawn (%lu%%); geometry %d/16",
                    (unsigned long)s_drawn, (unsigned long)(s_drawn + s_skipped),
@@ -2811,6 +3526,7 @@ frame_done:
         s_tl_gentype = 0;
     }
     free_retired(0);
+    models_retired();
     gx_texture_frame();
 }
 #endif
