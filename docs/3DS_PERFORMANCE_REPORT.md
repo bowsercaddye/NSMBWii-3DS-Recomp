@@ -1794,3 +1794,92 @@ Thinning harder does not get there either. `thin_floor:1` brings core 2 to
 50.6 ms, and the map stays at 15.0 fps (16.7 with `vi_period_us:17500`)
 because the guest is then the wall -- and at 1/16 the map is scattered
 fragments under the HUD. Closed.
+
+## 23. Full speed: steps apart from pictures, and work nobody looks at
+
+The aim changed in this session from "more fps" to "no slow motion, and then
+as many pictures as fit". All figures are from Azahar with New 3DS clocks,
+default settings, no thinning, scripted input (`pad_script`): the world 1 map
+and the first run of level 1-1. Nothing here has been timed on a console.
+
+### 23.1 Several steps for one picture
+
+The game does one logic step and one picture per frame and is written for 60 a
+second: at 15 fps it ran at 25% speed. `runtime/src/hle_main.c` replaces the
+main loop. It keeps a bank of real time, runs a step for every 16.7 ms in it,
+and paints only after the last one (at most 4 steps a picture, 8 while the
+renderer is still busy). The `[step]` log line gives the split:
+
+    [step] game at 100% speed: 60.0 steps/s, 20.3 pictures/s; step 6.0 ms, picture 30.6 ms + ...
+
+`one_step` restores the original loop. Everything below is judged by that
+line: what a step costs decides whether the game slows down, what a picture
+costs decides how many there are.
+
+### 23.2 What changed, and what each part gave
+
+| change | effect |
+|---|---|
+| display lists kept as GPU meshes (`gx.c`, `gfx_c3d.c`) | the map's triangles all drawn, thinning no longer needed |
+| scratch registers in C locals (`recomp/lanes.py`), native maths | map step 11.3 -> 7.3 ms |
+| at most one picture of renderer lag, sync on large heap frees | fixed corrupted levels once the guest outran the renderer |
+| lists lit by the ambient color alone are retained too | renderer 62 -> 43 ms a picture (map) |
+| model matrices only for drawn steps, light maps every third picture | map step 7.3 -> 6.0 ms, renderer 43 -> 33 ms |
+| display wait without the 1 ms tick | 3.5 -> 1 ms a picture |
+| small leaves inlined, native sin/cos, sqrt, box overlap, tile quads | 1-1 step about 8.0 -> 7.5 ms, picture 23.3 -> 22.3 ms |
+
+Points worth knowing before touching any of it:
+
+- **Lighting with no lights.** Much of a scene sets the lighting bit with an
+  empty light mask. That is material times ambient, a constant, but the lit
+  path worked it out per vertex on the CPU and kept the list from being
+  retained.
+- **Lazy matrices** (`runtime/src/hle_lazy.c`). `m3d::mdl_c::calcWorld` was a
+  quarter of the time on the map and ran in every step. In a step no picture
+  follows, it is left until something asks for a bone through
+  `getMatrixForNode`, the only function that reads them directly, or until the next
+  drawn step. A model is only skipped if it was also worked out the step
+  before. Pose blending therefore advances on drawn steps only.
+  `calc_always` and `light_always` restore the originals.
+- **Conditional hooks.** `config/hle.txt` accepts `+hook_x` (runs first, then
+  the original) and `+skip_x` (returns to the caller if the C function returns
+  1).
+- `802E8620`, near the symbol `fmod`, is the C library's `sqrt`.
+
+### 23.3 Two rendering bugs
+
+**Black skies.** The sky of the map and of the levels is one TEV stage blending
+two constant colors. A PICA stage has one constant, so the second went in the
+combiner buffer -- but the register that sets the buffer's color is only
+visible from the *second* stage on; the first reads black. A stage that does
+nothing is now put in front when the first one needs the buffer.
+
+**Light maps** needed a grid for their indirect quads and the wrap mode of the
+normal map; see the commit.
+
+**Fog is not implemented.** The map sets linear fog (color DCFFFF) that by the
+registers starts at 16,700 units of a 20,000 unit view, so it can only touch the
+most distant hills. Level 1-1 sets none.
+
+### 23.4 Where it stands
+
+| scene | before the split loop | now |
+|---|---|---|
+| world 1 map | ~25% speed, 15 pictures/s | **100% speed, 20.5 pictures/s** |
+| level 1-1, most of it | not measured before; 52% and 10 early in this session | **100% speed, 23.5-24.5 pictures/s** |
+| level 1-1, worst stretch (many enemies) | | **84% speed, 12.6 pictures/s** |
+| item screen on the map | | 100% speed, 15 pictures/s |
+| loading a scene | | 45-85% over the 5 s window it falls in |
+
+A 330 s scripted run (level, death, map, level again, item screen) had no crash
+and no stream errors. Finishing a level, other worlds and multiplayer were not
+exercised, nor was a real console.
+
+Core 0 is the limit everywhere now; the renderer is busy two thirds of the
+time. In the worst stretch a step takes 14 ms, most of it enemies testing the
+ground and walls around them, spread thin: no single function has more than
+3.3%. The picture's 30 ms on the map is nw4r walking its models and layouts;
+layouts are the largest single part and are drawn from scratch every time.
+
+Tools added: `gx_profile` with a `TRACE=1 GXPROF=1` build profiles the renderer
+by C function (`[gxf]` lines).
