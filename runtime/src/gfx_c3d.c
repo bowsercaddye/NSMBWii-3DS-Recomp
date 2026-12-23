@@ -1020,6 +1020,7 @@ typedef struct {
     uint32_t val, mask;           /* stage constant and the bytes in use */
     uint32_t *bval, *bmask;       /* buffer color, for the whole program */
     int buf_ok;                   /* the buffer still holds its color */
+    int buf_used;                 /* some operand reads it there */
 } Consts;
 
 static uint32_t operand_bytes(int is_alpha, int op)
@@ -1063,7 +1064,7 @@ static void resolve(const In *in, int inv, int is_alpha, Consts *k, GPU_TEVSRC *
     uint32_t bytes = operand_bytes(is_alpha, base_op);
     *src = GPU_CONSTANT;
     if (!fits(&k->val, &k->mask, want, bytes) && k->buf_ok && fits(k->bval, k->bmask, want, bytes))
-        *src = GPU_PREVIOUS_BUFFER;
+        *src = GPU_PREVIOUS_BUFFER, k->buf_used = 1;
     /* else: both colors taken, keep the stage constant (approximation) */
     *op = base_op + (inv ? 1 : 0);
 }
@@ -1101,14 +1102,21 @@ static void known_constant(In *in, int is_alpha)
         in->kind = IN_ONE;
 }
 
-static void build_program(const DrawSetup *ds, Program *p)
+/* 1: the first PICA stage reads the buffer color */
+static int translate(const DrawSetup *ds, Program *p, int lead)
 {
+    int early = 0;
     uint32_t gen = g_gx.bp[BP_GENMODE];
     int nstages = (int)BITS(gen, 10, 4) + 1;
     RegState rs_rgb[4], rs_a[4];
     for (int i = 0; i < 4; i++)
         rs_rgb[i].pica_stage = rs_a[i].pica_stage = -1;
     memset(p, 0, sizeof *p);
+    if (lead) {                 /* a stage that does nothing */
+        C3D_TexEnvInit(&p->env[0]);
+        C3D_TexEnvSrc(&p->env[0], C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
+        p->n = 1;
+    }
     int buffered = -1;          /* PICA stage whose output the buffer holds */
     uint32_t buf_bytes = 0;     /* bytes of the buffer color in use */
 
@@ -1158,12 +1166,14 @@ static void build_program(const DrawSetup *ds, Program *p)
         for (int k = 0; k < steps; k++) {
             C3D_TexEnv *env = &p->env[p->n];
             C3D_TexEnvInit(env);
-            Consts consts = {0, 0, &p->buf_color, &buf_bytes, !p->buf_mask_rgb && !p->buf_mask_a};
+            Consts consts = {0, 0, &p->buf_color, &buf_bytes, !p->buf_mask_rgb && !p->buf_mask_a, 0};
             if (k < nc) emit_op(env, &cop[k], 0, &consts);
             else { C3D_TexEnvSrc(env, C3D_RGB, GPU_PREVIOUS, 0, 0); C3D_TexEnvFunc(env, C3D_RGB, GPU_REPLACE); }
             if (k < na) emit_op(env, &aop[k], 1, &consts);
             else { C3D_TexEnvSrc(env, C3D_Alpha, GPU_PREVIOUS, 0, 0); C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE); }
             C3D_TexEnvColor(env, consts.val);
+            if (!p->n)
+                early = consts.buf_used;
             if (k == steps - 1) {
                 static const GPU_TEVSCALE sc_map[4] = {GPU_TEVSCALE_1, GPU_TEVSCALE_2, GPU_TEVSCALE_4, GPU_TEVSCALE_1};
                 C3D_TexEnvScale(env, C3D_RGB, sc_map[BITS(cenv, 20, 2)]);
@@ -1179,6 +1189,16 @@ static void build_program(const DrawSetup *ds, Program *p)
         C3D_TexEnvSrc(&p->env[0], C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
         p->n = 1;
     }
+    return early;
+}
+
+/* The buffer color set by register is what the second stage on reads: the
+ * first one gets black. The skies of the map and of the levels are one stage
+ * blending two colors, and the one kept in the buffer was lost. */
+static void build_program(const DrawSetup *ds, Program *p)
+{
+    if (translate(ds, p, 0) && p->n < 6)
+        translate(ds, p, 1);
 }
 
 /* the TEV -> combiner translation only depends on registers that change
