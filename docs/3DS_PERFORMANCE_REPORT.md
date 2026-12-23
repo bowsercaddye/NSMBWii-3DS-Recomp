@@ -1674,6 +1674,15 @@ whole as before; `tex_full_verify` restores the old rule.
   citro3d's own copy first: draw call 5.5 -> 4.9 ms, uniform setting 0.9 ->
   1.2 ms for the compares. `gx_unif_always` restores it.
 
+- **Vertex writing decided per primitive.** `tl_write_verts` re-tested the
+  colour mode and matrix mode and switched on each unit's texgen source row
+  for every vertex. In the common case -- one matrix for the primitive, no
+  CPU lighting, units constant or regular texgens -- those are fixed, so the
+  row becomes an offset and a count up front and the loop only copies.
+  `tl_verify` runs both writers and compares bytes: 0 of 6,051,004 vertices
+  differed. Appends 13.6 -> 11.8 ms, core 2 67.2 -> 65.4 ms, map 14.8 ->
+  15.4 fps. `tl_general` turns it off.
+
 ### 22.4 The parser fast path, and a race it surfaced once
 
 `parse_whole` (commit 8fa9019) handles a whole GX command where it lies --
@@ -1760,9 +1769,10 @@ and no level could be reached for measurement (autoplay did not enter one in
 | start of session | 76-77 ms | 13.1 fps | 15.0 fps |
 | textures sampled | 67.7 ms | 14.7 fps | 15.0 fps |
 | CP and uniform filters | 67.2 ms | 14.8 fps | 15.0 fps |
-| + `vi_period_us:17500` | 67.1 ms | 14.8 fps | 17.0 fps |
+| vertex writer, decisions per primitive | 65.4 ms | 15.4 fps | 15.0 fps |
+| + `vi_period_us:17500` (opt-in) | 67.1 ms | 14.8 fps | 17.0 fps |
 
-The map at defaults is now held by **both** sides at once: core 2 at 67 ms
+The map at defaults is now held by **both** sides at once: core 2 at 65 ms
 and the guest at 51-52 ms, against the 50 ms the 20 fps rung needs. Core 2's
 frame is about 20 ms of parsing (`gx_skip_all`), 17 ms of vertex loading
 (`gx_no_submit` minus that) and 30 ms of submission, of which converting
