@@ -1789,3 +1789,8 @@ vertices for the GPU is about 16 ms. A fused loader that writes the GPU's
 vertex format directly, skipping the intermediate `GXRawVertex`, is the
 largest remaining piece on that side. On the guest side, 1-2 ms is all the
 20 fps rung needs, so the GX SDK HLE of section 21 is worth doing next.
+
+Thinning harder does not get there either. `thin_floor:1` brings core 2 to
+50.6 ms, and the map stays at 15.0 fps (16.7 with `vi_period_us:17500`)
+because the guest is then the wall -- and at 1/16 the map is scattered
+fragments under the HUD. Closed.
