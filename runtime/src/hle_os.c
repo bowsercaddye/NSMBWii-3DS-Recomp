@@ -1039,7 +1039,8 @@ static void check_interrupts(PPCContext *c)
         s_n_blocked++;
         return;
     }
-    g_rt_pending = 0;
+    extern volatile int g_vi_hurry;
+    g_rt_pending = g_vi_hurry;       /* waiting only for the display: do not wait for the tick */
     hw_update();
     int delivered = 0;
     /* IOS replies first: requests complete when they are made (disc reads

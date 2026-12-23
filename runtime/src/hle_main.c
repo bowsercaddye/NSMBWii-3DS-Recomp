@@ -76,8 +76,8 @@ void hle_main_step(PPCContext *c)
     if (last)
         bank += t0 - last;
     last = t0;
-    if (bank > (uint64_t)max_steps * STEP_US)         /* time lost is lost: no racing to catch up */
-        bank = (uint64_t)max_steps * STEP_US;
+    if (bank > (uint64_t)(max_steps + 2) * STEP_US)   /* time lost is lost: no racing to catch up */
+        bank = (uint64_t)(max_steps + 2) * STEP_US;
 
     uint32_t sp = c->r[1];
     c->r[1] = sp - 16;
