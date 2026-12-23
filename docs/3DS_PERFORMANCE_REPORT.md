@@ -135,7 +135,7 @@ register set by the function before them.
 **Sound on an Old 3DS** (`enable_audio`). Mixing on the processor took too long, and followed
 the game's slowed clock: the output ran dry 34 - 105 times in every 640 blocks. Now the sound
 chip decodes, resamples and mixes (`voices.c`), and the processor passes on pitch and volume
-every 15 ms. Samples stay in the Wii's 4-bit ADPCM; only loops that do not start on a frame of
+every 30 ms. Samples stay in the Wii's 4-bit ADPCM; only loops that do not start on a frame of
 14 samples are decoded, once. Up to 640 KiB of sounds are kept. Measured in Azahar, game steps
 a second on the world 1 map:
 
@@ -146,8 +146,29 @@ a second on the world 1 map:
 
 In a run through the map into a course every sound found a channel. The music ran dry only
 during the first loading, 8 times in some runs. Compared with the mixer on Windows, 2 s
-windows of the two recordings correlate at 0.94 (median, spectrum over time). Not yet measured
-on a console.
+windows of the two recordings correlate at 0.94 (median, spectrum over time).
+
+The first version of this ran on a real Old 3DS on 23 December: 4 - 7 fps against 10 without
+sound, then a crash. Its log shows what Azahar cannot, the cache (16 KB, nothing behind it):
+
+- 66 turns a second at 2.7 ms each for the voices alone, 15 - 20% of the time. All 96 voices
+  of the library, silent or not, were looked up in a list of 96 large records. They are now
+  found with one read (`s_at` in `voices.c`).
+- The game's own sound library comes on top, an estimated 3 ms a turn. It now runs every 30 ms
+  instead of 15: against the software mixer both recordings correlate the same (0.90).
+- The crash: at the end of a song the game moves the end of the voice, which could then be
+  behind what had already been handed over. The copy went on until there was no memory. It now
+  stops at each block the game loads, and a song whose end has been passed is over.
+
+| Azahar, 100%, same run, median | before | after |
+|---|---|---|
+| a turn, voices only | 0.35 ms | 0.12 ms |
+| all of the sound, `[sound]` in the log | 9% | 4% |
+
+The frame rate in Azahar stays the same: there the game waits for the graphics anyway.
+
+**The new version has not been measured on a console yet**; an estimate from the log above is
+1 - 1.5 fps less than without sound.
 
 The sound library's step has to be as long as the real time. Counted as 3 ms, every sound
 lasted several times too long, and the game seemed frozen after "Select Players", where it
@@ -193,7 +214,8 @@ free then, but in small pieces.
 - The coloured noise with a model cache of 4 MB (see §5) is avoided, not understood.
 - On a New 3DS one 1024x1024 texture finds no memory while course 1-1 loads; no picture showed
   anything missing.
-- Sound on the 3DS has never been tested on a console.
+- Sound costs an Old 3DS part of its frame rate (see §4); the last measurement on a console is
+  from before it was made cheaper.
 - Emboss texture coordinates are still done by the CPU. No scene that uses them was found.
 
 ## 8. What is next
@@ -218,6 +240,7 @@ speed.
 | `[prof] N fps: ...` | frame rate and the share of each kind of work. The threads run at the same time, so shares overlap |
 | `[prof] guest thread blocked on the GX thread` | over 25%: graphics is the limit. Under 5%: the game is |
 | `[gx] N ms per VI frame on the GX thread` | how busy the graphics thread is |
+| `[sound]` | turns of the sound library, what each costs the game's core, and how much of it is `voices.c` |
 | `[tl]` | draws, primitives, and what fell back to the CPU |
 | `[models]` | models drawn from the cache, refused, rebuilt, checked again |
 | `[mem]`, `[ram]` | free memory of each kind; guest memory in use |

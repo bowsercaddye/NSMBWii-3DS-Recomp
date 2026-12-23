@@ -145,7 +145,7 @@ It starts and draws the game, but it is far too slow to play, and it will stay w
 full speed. The console gives a program 80 MB (with more, the HOME Menu crashes) and has a
 third of the clock of a New one, so large textures are at half size and in 16-bit color, and
 the sound is off. An empty file `enable_audio` turns it on: the console's sound chip then
-plays the sounds by itself, without reverb, at little cost to the game.
+plays the sounds by itself, without reverb. It still costs some of the frame rate.
 </details>
 
 <details>

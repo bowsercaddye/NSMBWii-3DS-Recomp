@@ -6,7 +6,7 @@
  * Old 3DS has neither the time for it nor the time to do it on time: whenever
  * the game was busy, the sound stopped. Here a sound is handed over once, as
  * compressed as it is on the disc, and plays to its end whatever the game
- * does. What is left is to pass on pitch and volume every 15 ms.
+ * does. What is left is to pass on pitch and volume every 30 ms.
  *
  * - Effects and instruments are copied to memory the chip can read, and stay
  *   there for the next time. The chip can only repeat a sound from the start
@@ -37,6 +37,7 @@
 #define CHUNK 128u                         /* frames of music in a piece */
 #define NCHUNKS 7                          /* pieces of a ring */
 #define AHEAD 6                            /* of them waiting or playing */
+#define BLOCK 0x4000u                      /* nibbles of music the game loads at a time */
 #define FRAME 14u                          /* samples, in 8 bytes */
 
 typedef struct {
@@ -49,18 +50,49 @@ typedef struct {
     uint16_t format;
 } Sound;
 
+typedef struct { uint32_t pb, cur, seen; } Voice;      /* pb 0: free or only ringing out */
+
 typedef struct {
-    uint32_t pb, cur, seen;                /* pb 0: free or only ringing out */
     Sound *snd;
     ndspWaveBuf wb[NCHUNKS];
     ndspAdpcmData ctx;
     uint8_t *ring;                         /* music */
-    int next, stream, fresh;
+    int next, stream;
+    uint32_t base;                         /* where the ring starts */
     float rate, l, r;
 } Chan;
 
 static Sound s_snd[NSOUNDS];
-static Chan s_ch[NVOICES];
+static Voice s_v[NVOICES];                 /* the first NCHN: what s_ch plays */
+static Chan s_ch[NCHN];
+static uint32_t s_fresh;                   /* a bit a channel: starts with this turn */
+
+/* Where a voice is, by its parameter block. The library asks for all its 96
+ * voices every turn, most of them silent, and an Old 3DS has 16 KiB of cache
+ * and nothing behind it: looking for each in a list cost more than mixing in
+ * software did. The blocks are 0x140 bytes apart, which AT makes neighbours. */
+#define AT(pb) (((pb) >> 6) * 205u & 511)
+static uint8_t s_at[512];                  /* 1 + index in s_v, 0 for none */
+
+static int chan_of(uint32_t pb)
+{
+    int id = s_at[AT(pb)] - 1;
+    return id >= 0 && s_v[id].pb == pb ? id : -1;
+}
+
+static void voice_is(int id, uint32_t pb, uint32_t cur, uint32_t seen)
+{
+    s_v[id] = (Voice){pb, cur, seen};
+    s_at[AT(pb)] = (uint8_t)(id + 1);
+}
+
+static void voice_gone(int id)
+{
+    uint8_t *at = &s_at[AT(s_v[id].pb)];
+    if (*at == id + 1)
+        *at = 0;
+    s_v[id].pb = 0;
+}
 static uint32_t s_bytes, s_clock, s_turn;
 static float s_master = 1.0f;
 static uint32_t s_n_started, s_n_full, s_n_room, s_n_made, s_n_dry;
@@ -82,7 +114,7 @@ static void chan_stop(int id);
 static uint8_t *sound_room(uint32_t bytes)
 {
     for (int i = 0; i < NCHN; i++)         /* let go of what has rung out */
-        if (s_ch[i].snd && !s_ch[i].pb && !ndspChnIsPlaying(i))
+        if (s_ch[i].snd && !s_v[i].pb && !ndspChnIsPlaying(i))
             chan_stop(i);
     for (;;) {
         uint8_t *p = s_bytes + bytes <= BUDGET ? linearAlloc(bytes) : NULL;
@@ -199,13 +231,15 @@ static Sound *sound_get(const VoiceDesc *d, uint32_t rate)
 
 static void chan_stop(int id)
 {
+    if (s_v[id].pb)
+        voice_gone(id);
+    if (id >= NCHN)
+        return;
     Chan *c = &s_ch[id];
-    if (id < NCHN)
-        ndspChnWaveBufClear(id);
+    ndspChnWaveBufClear(id);
     if (c->snd)
         c->snd->refs--;
     c->snd = NULL;
-    c->pb = 0;
     c->stream = 0;
 }
 
@@ -213,10 +247,8 @@ static void chan_stop(int id)
 static void go_unheard(uint32_t pb, uint32_t cur, uint32_t seen)
 {
     for (int i = NCHN; i < NVOICES; i++)
-        if (!s_ch[i].pb) {
-            s_ch[i].pb = pb;
-            s_ch[i].cur = cur;
-            s_ch[i].seen = seen;
+        if (!s_v[i].pb) {
+            voice_is(i, pb, cur, seen);
             return;
         }
 }
@@ -227,7 +259,7 @@ static int chan_get(float loud)
     int quiet = -1;
     for (int i = 0; i < NCHN; i++) {
         Chan *c = &s_ch[i];
-        if (!c->pb && !ndspChnIsPlaying(i)) {
+        if (!s_v[i].pb && !ndspChnIsPlaying(i)) {
             chan_stop(i);
             return i;
         }
@@ -238,9 +270,10 @@ static int chan_get(float loud)
         }
     }
     if (quiet >= 0) {
-        if (s_ch[quiet].pb)
-            go_unheard(s_ch[quiet].pb, s_ch[quiet].cur, s_ch[quiet].seen);
+        Voice was = s_v[quiet];
         chan_stop(quiet);
+        if (was.pb)
+            go_unheard(was.pb, was.cur, was.seen);
     }
     return quiet;
 }
@@ -271,31 +304,24 @@ static void chan_open(int id, const VoiceDesc *d, uint16_t format)
         ndspChnSetAdpcmCoefs(id, coefs);
     }
     memset(c->wb, 0, sizeof c->wb);
-    c->pb = d->pb;
-    c->fresh = 1;
+    voice_is(id, d->pb, d->cur, s_turn);
+    s_fresh |= 1u << id;
     s_n_started++;
 }
 
-static int chan_of(uint32_t pb)
-{
-    for (int i = 0; i < NVOICES; i++)
-        if (s_ch[i].pb == pb)
-            return i;
-    return -1;
-}
-
 /* a sound that was there before: 1 if the game did not start it anew */
-static int known(int id, const VoiceDesc *d) { return id >= 0 && s_ch[id].cur == d->cur; }
+static int known(int id, const VoiceDesc *d) { return id >= 0 && s_v[id].cur == d->cur; }
 
 int voice_play(const VoiceDesc *d)
 {
     int id = chan_of(d->pb);
     float l = d->l * s_master, r = d->r * s_master;
     if (known(id, d)) {
-        Chan *c = &s_ch[id];
-        c->seen = s_turn;
-        if (id < NCHN)
-            chan_set(id, c->snd && c->snd->half ? d->rate / 2 : d->rate, l, r, 0);
+        s_v[id].seen = s_turn;
+        if (id < NCHN) {
+            const Sound *s = s_ch[id].snd;
+            chan_set(id, s && s->half ? d->rate / 2 : d->rate, l, r, 0);
+        }
         return 1;
     }
     if (id >= 0)
@@ -315,7 +341,6 @@ int voice_play(const VoiceDesc *d)
     chan_open(id, d, s->format);
     chan_set(id, s->half ? d->rate / 2 : d->rate, l, r, 1);
     c->snd = s;
-    c->seen = s_turn;
     s->refs++;
     int k = 0;
     if (!s->loop_n || s->loop_at) {        /* once as far as the end, then the loop */
@@ -346,15 +371,37 @@ int voice_play(const VoiceDesc *d)
     return 0;
 }
 
+/* the game's memory holds all of this */
+static int there(uint32_t at, uint32_t bytes)
+{
+#ifdef RT_LAZY_RAM
+    return gram_backed(vaddr(at)) && gram_backed(vaddr(at + bytes - 1));
+#else
+    (void)at; (void)bytes;
+    return 1;
+#endif
+}
+
 /* Music: hand over what the ring holds next, as far as there is room. Moves
- * d->cur on; 1 when the end has been handed over. */
+ * d->cur on; 1 when the end has been handed over.
+ *
+ * The game fills the ring a block at a time, and when it finds the last block
+ * of a song being played it sets the end of the voice there. So what is handed
+ * over stops soon after each new block until the next turn: past that end there is
+ * nothing to stop at, and it went on through the game's memory until there was
+ * none. Should the end be behind all the same, the song is over. */
 int voice_stream(VoiceDesc *d)
 {
     int id = chan_of(d->pb), first = 0;
     float l = d->l * s_master, r = d->r * s_master;
-    if (d->format != 0 || d->end <= d->start)
+    if (d->format != 0 || (d->looping && d->end <= d->start))
         return 1;
-    if (!known(id, d) || !s_ch[id].stream) {
+    if (d->cur > d->end) {
+        if (!d->looping)
+            return 1;
+        d->cur = d->start;
+    }
+    if (!known(id, d) || id >= NCHN || !s_ch[id].stream) {
         if (id >= 0)
             chan_stop(id);
         id = chan_get(9.0f);
@@ -368,14 +415,16 @@ int voice_stream(VoiceDesc *d)
         c->next = 0;
     }
     Chan *c = &s_ch[id];
-    c->seen = s_turn;
+    s_v[id].seen = s_turn;
     chan_set(id, d->rate, l, r, first);
+    if (first || d->looping)               /* later its last block, and what follows it */
+        c->base = d->looping ? d->start : d->cur;
     int queued = 0, end = 0;
     for (int i = 0; i < NCHUNKS; i++)
         queued += c->wb[i].status == NDSP_WBUF_QUEUED || c->wb[i].status == NDSP_WBUF_PLAYING;
     if (!queued && !first)
         s_n_dry++;
-    while (queued < AHEAD && !end) {
+    for (int block = 0; queued < (block ? 2 : AHEAD) && !end;) {
         ndspWaveBuf *w = &c->wb[c->next];
         uint8_t *to = c->ring + (uint32_t)c->next * CHUNK * 8;
         uint32_t from = d->cur & ~15u, n = index_of(d->end + 1) - index_of(from);
@@ -383,6 +432,10 @@ int voice_stream(VoiceDesc *d)
         if (!last)
             n = CHUNK * FRAME;
         uint32_t bytes = (n + FRAME - 1) / FRAME * 8;
+        if (!there(from >> 1, bytes)) {
+            rt_log("[voices] music at %08lX is not there (ends at %08lX)", (unsigned long)vaddr(from >> 1), (unsigned long)vaddr(d->end >> 1));
+            return 1;
+        }
         memcpy(to, host_ptr(vaddr(from >> 1)), bytes);
         DSP_FlushDataCache(to, bytes);
         memset(w, 0, sizeof *w);
@@ -399,6 +452,7 @@ int voice_stream(VoiceDesc *d)
         c->next = (c->next + 1) % NCHUNKS;
         queued++;
         d->cur = from + n / FRAME * 16 + 2;
+        block |= last || (d->cur - c->base) / BLOCK != (from + 2 - c->base) / BLOCK;
         if (last) {
             d->cur = d->start;
             end = !d->looping;
@@ -414,11 +468,11 @@ void voice_left(uint32_t pb, uint32_t cur, int over)
     int id = chan_of(pb);
     if (id < 0)
         return;
-    s_ch[id].cur = cur;
-    if (over && s_ch[id].snd && s_ch[id].snd->loop_n)
+    s_v[id].cur = cur;
+    if (over && id < NCHN && s_ch[id].snd && s_ch[id].snd->loop_n)
         chan_stop(id);                     /* the chip would go on for ever */
     else if (over)
-        s_ch[id].pb = 0;
+        voice_gone(id);
 }
 
 void voice_stop(uint32_t pb)
@@ -433,13 +487,11 @@ void voices_begin(void) { s_turn++; }
 void voices_end(void)
 {
     for (int i = 0; i < NVOICES; i++)
-        if (s_ch[i].pb && s_ch[i].seen != s_turn)
+        if (s_v[i].pb && s_v[i].seen != s_turn)
             chan_stop(i);
-    for (int i = 0; i < NCHN; i++)
-        if (s_ch[i].fresh) {
-            s_ch[i].fresh = 0;
+    for (int i = 0; s_fresh; i++, s_fresh >>= 1)
+        if (s_fresh & 1)
             ndspChnSetPaused(i, false);
-        }
     if (s_turn % 2000 == 0) {
         rt_log("[voices] %lu started, %lu found no channel and %lu no room, %lu sounds prepared, music ran dry %lu times; %lu KiB kept",
                (unsigned long)s_n_started, (unsigned long)s_n_full, (unsigned long)s_n_room, (unsigned long)s_n_made, (unsigned long)s_n_dry,

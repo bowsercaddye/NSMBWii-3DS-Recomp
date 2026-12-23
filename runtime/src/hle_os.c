@@ -273,6 +273,11 @@ static void timer_thread(void *arg)
 
 void rt_raise(void) { g_rt_pending = 1; }
 
+/* What the sound costs the game's core, all in all: from the interrupt until
+ * the game goes on, with the library's own thread in between. */
+uint32_t g_snd_turns;                      /* dsp.c */
+static uint64_t g_snd_us;
+
 #ifdef __3DS__
 uint64_t g_prof_us[PROF_SLOTS];
 uint32_t g_prof_tick;
@@ -333,6 +338,12 @@ uint32_t rt_prof_frame(void)
            (unsigned long)s_bucket[0], (unsigned long)s_bucket[1], (unsigned long)s_bucket[2],
            (unsigned long)s_bucket[3], (unsigned long)s_bucket[4], (unsigned long)s_bucket[5],
            (unsigned long)s_bucket[6], (unsigned long)s_bucket[7]);
+    if (g_snd_turns)
+        rt_log("[sound] %.0f turns of the sound library a second, %.2f ms each, %.2f of them for the voices: %.0f%% of the time",
+               g_snd_turns * 1e6 / total, g_snd_us / 1000.0 / g_snd_turns, g_prof_us[PROF_AUDIO] / 1000.0 / g_snd_turns,
+               100 * g_snd_us / total);
+    g_snd_turns = 0;
+    g_snd_us = 0;
     uint32_t frames = n;
     memset(g_prof_us, 0, sizeof g_prof_us);
     memset(s_bucket, 0, sizeof s_bucket);
@@ -1014,6 +1025,11 @@ static void check_interrupts(PPCContext *c)
 #endif
     hw_update();
     int delivered = 0;
+    int dsp_interrupt_pending(void);
+    static uint64_t snd_since;
+    int snd = !snd_since && dsp_interrupt_pending();
+    if (snd)
+        snd_since = plat_time_us();
     /* IOS replies first: requests complete when they are made (disc reads
      * are synchronous), before any timer that ran out during a slow read.
      * Otherwise the DVD library's timeout alarm can fire ahead of the reply
@@ -1033,6 +1049,10 @@ static void check_interrupts(PPCContext *c)
     }
     if (delivered)
         reschedule(c);
+    if (snd) {
+        g_snd_us += plat_time_us() - snd_since;
+        snd_since = 0;
+    }
 }
 
 /* A link-register sampler used to run here. It was removed: one sample a

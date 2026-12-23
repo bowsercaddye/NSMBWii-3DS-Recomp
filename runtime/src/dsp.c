@@ -244,6 +244,7 @@ int dsp_interrupt_pending(void)
  * sequence, the envelope and the vibrato of a note -- and process_voice in
  * ax_hle.c moves the samples on by as much. */
 uint32_t g_aud_ticks = 1;
+extern uint32_t g_snd_turns;              /* hle_os.c, for the log */
 void snd_Clock(PPCContext *c, void (*orig)(PPCContext *))
 {
     c->r[4] *= g_aud_ticks;
@@ -263,8 +264,8 @@ int dsp_audio_off(void)
     static int v = -1;
     if (v < 0)
         /* Old 3DS: off unless there is a file "enable_audio". With the sound
-         * chip doing the work (dsp_direct) it costs little, but that has only
-         * been measured in Azahar so far. */
+         * chip doing the work (dsp_direct) it costs little in Azahar, but the
+         * first version took a console from 10 frames a second to 5. */
         v = (g_old3ds && !rt_debug_flag("enable_audio")) || rt_debug_flag("no_audio") || !plat_audio_init();
     return v;
 }
@@ -311,8 +312,10 @@ void snd_Delay(PPCContext *c, void (*orig)(PPCContext *))     { (void)orig; aux_
 
 /* The chip keeps real time, whatever has become of the game's own clock
  * (frame_clock in hle_os.c), so the sound library has to as well: a turn every
- * 15 ms, or as soon as the game lets it, for all the time since the last. */
-#define DIRECT_US 15000u
+ * 30 ms, or as soon as the game lets it, for all the time since the last. A
+ * turn costs an Old 3DS some 3 ms, however long the time it stands for; at
+ * 15 ms a recording is no closer to the software mixer's than at 30. */
+#define DIRECT_US 30000u
 static void direct_turn(void)
 {
     static uint64_t due, done;
@@ -333,6 +336,7 @@ static void direct_turn(void)
     g_aud_ticks = n ? n : 1;
     s_dma_cur = ((uint32_t)s_dma_hi << 16 | s_dma_lo) & 0x03FFFFE0u;
     s_dma_left = len;
+    g_snd_turns++;
     s_csr |= CSR_AIDINT;
     rt_raise();
 }
@@ -494,6 +498,7 @@ void dsp_update(void)
      * after the player-count screen, because the transition waits for a sound
      * to finish and the voice never completed. Muting belongs above, in the
      * submit, not here in the guest's timing. */
+    g_snd_turns++;
     s_csr |= CSR_AIDINT;
     rt_raise();
 }

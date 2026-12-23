@@ -36,7 +36,7 @@ left are in [3DS_PERFORMANCE_REPORT.md](3DS_PERFORMANCE_REPORT.md).
   the game waits for some sounds to end, but once per frame, in one step as long as the
   time that has passed. On an Old 3DS with the sound on nothing is mixed: each voice goes to
   a channel of the 3DS's sound chip, which reads the same ADPCM as the Wii (`voices.c`), and
-  the sound library runs every 15 ms of real time.
+  the sound library runs every 30 ms of real time.
 - **Pictures**: when the console is late the game goes on without drawing some of them, and
   leaves out the work that only a picture needs (`frame_skip.c`, `hle_lazy.c`). A new scene
   opens once what it needs is loaded.
