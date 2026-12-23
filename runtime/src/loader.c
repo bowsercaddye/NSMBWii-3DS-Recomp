@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "runtime.h"
+#include "platform.h"
 
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 
@@ -28,6 +29,47 @@ int load_dol_from_iso(uint32_t *entry)
     return 0;
 }
 
+/* A file "course.arc" in sdmc:/3ds/nsmbw/ takes the place of the first course
+ * of the map (01-01), for looking at any level, or any spot of one, without a
+ * save that has reached it. Its entry in the file table is pointed at an
+ * offset past the end of a disc, which iso_read serves from the file. */
+static void replace_course(uint8_t *fst, uint32_t size)
+{
+    char path[128];
+    snprintf(path, sizeof path, "%scourse.arc", plat_data_dir());
+    uint32_t len = iso_open_course(path), n = be32(fst + 8);
+    for (uint32_t i = 1; len && i < n && n * 12 < size; i++) {
+        uint8_t *e = fst + i * 12;
+        uint32_t off = n * 12 + (be32(e) & 0xFFFFFF);
+        if (e[0] || off >= size || strcmp((const char *)fst + off, "01-01.arc"))
+            continue;
+        uint32_t v[2] = {(uint32_t)(ISO_COURSE_OFFSET >> 2), len};
+        for (int k = 0; k < 8; k++)
+            e[4 + k] = (uint8_t)(v[k >> 2] >> (24 - 8 * (k & 3)));
+        rt_log("[course] 01-01 is %s", path);
+    }
+}
+
+/* The files that tell the title screen, the cake movie and the world map
+ * apart, for intro_skip in hle_input.c; and the font with the buttons. */
+static void watch_opening(const uint8_t *fst, uint32_t size)
+{
+    uint32_t n = be32(fst + 8);
+    for (uint32_t i = 1; i < n && n * 12 < size; i++) {
+        const uint8_t *e = fst + i * 12;
+        uint32_t off = n * 12 + (be32(e) & 0xFFFFFF);
+        if (e[0] || off >= size)
+            continue;
+        const char *name = (const char *)fst + off;
+        int part = !strcmp(name, "openingTitle.arc") ? OPENING_TITLE
+                 : !strcmp(name, "Cake.arc") ? OPENING_MOVIE
+                 : !strcmp(name, "mj2d00_PictureFont_32_RGBA8.brfnt") && be32(e + 8) == PICTURE_FONT_SIZE ? ISO_PICTURE_FONT
+                 : !strncmp(name, "CS_W", 4) && strlen(name) == 9 ? OPENING_MAP : -1;
+        if (part >= 0)
+            iso_watch((uint64_t)be32(e + 4) << 2, be32(e + 8), part);
+    }
+}
+
 /* What the apploader does besides loading the DOL: copy the FST and bi2.bin to
  * the top of MEM1 and publish them in low memory. Returns the new MEM1 top. */
 int load_fst_from_iso(void)
@@ -48,6 +90,8 @@ int load_fst_from_iso(void)
     if (!buf)
         return -1;
     iso_read(fst_off, buf, fst_size);
+    replace_course(buf, fst_size);
+    watch_opening(buf, fst_size);
     guest_write(fst_addr, buf, fst_size);
     iso_read(0x440, buf, 0x2000);
     guest_write(bi2_addr, buf, 0x2000);

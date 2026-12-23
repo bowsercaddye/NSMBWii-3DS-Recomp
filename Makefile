@@ -25,8 +25,8 @@ SOURCES     := runtime/src build/gen
 DATA        :=
 INCLUDES    := runtime/include build/gen
 
-APP_TITLE       := NSMBW 3DS
-APP_DESCRIPTION := New Super Mario Bros. Wii static recompilation
+APP_TITLE       := New Super Mario Bros. Wii
+APP_DESCRIPTION := Nintendo 3DS port
 APP_AUTHOR      := nsmbw3ds
 
 # One program for the Old and the New 3DS: it sees at start how much memory it got
@@ -49,6 +49,12 @@ endif
 # reports: make TRACE=1 brings it back.
 ifneq ($(TRACE),1)
 CFLAGS  += -DRT_NO_TRACE
+endif
+# GXPROF=1: entry/exit hooks on the renderer's sources, sampled by gx_profile
+# to say which C function core 2 is in. Slows it by about a third.
+ifeq ($(GXPROF),1)
+CFLAGS  += -DRT_GXPROF
+gfx_c3d.o gx_vertex.o gx.o gx_texture.o: CFLAGS += -finstrument-functions
 endif
 # Per-primitive profiling timestamps. plat_time_us() is an SVC, so dropping
 # them (-DRT_PROF_EVERY=0, via NOPROF=1) looks like free speed -- and measured
@@ -87,7 +93,7 @@ export HFILES   := $(PICAFILES:.v.pica=_shbin.h)
 export INCLUDE  := $(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
                    $(foreach dir,$(LIBDIRS),-I$(dir)/include) -I$(CURDIR)/$(BUILD)
 export LIBPATHS := $(foreach dir,$(LIBDIRS),-L$(dir)/lib)
-export APP_ICON := $(CTRULIB)/default_icon.png
+export APP_ICON := $(CURDIR)/assets/icon.png
 export _3DSXFLAGS += --smdh=$(CURDIR)/$(TARGET).smdh
 
 .PHONY: all clean recomp cxi cia cia-full
@@ -100,7 +106,7 @@ all: $(BUILD)
 MAKEROM ?= $(CURDIR)/tools/bin/makerom.exe
 
 cxi: all
-	$(MAKEROM) -f cxi -o $(TARGET).cxi -rsf $(RSF) -target t -elf $(TARGET).elf -icon $(TARGET).smdh
+	$(MAKEROM) -f cxi -o $(TARGET).cxi -rsf $(RSF) -target t -elf $(TARGET).elf -icon $(TARGET).smdh -banner assets/banner.bnr
 
 cia: cxi
 	$(MAKEROM) -f cia -o $(TARGET).cia -content $(TARGET).cxi:0:0
@@ -110,7 +116,7 @@ cia: cxi
 cia-full: all
 	@rm -rf build/romfs && mkdir -p build/romfs
 	cp pcdata/game.iso pcdata/rel_image.bin build/romfs/
-	$(MAKEROM) -f cxi -o $(TARGET)_full.cxi -rsf config/nsmbw3ds_full.rsf -target t -elf $(TARGET).elf -icon $(TARGET).smdh
+	$(MAKEROM) -f cxi -o $(TARGET)_full.cxi -rsf config/nsmbw3ds_full.rsf -target t -elf $(TARGET).elf -icon $(TARGET).smdh -banner assets/banner.bnr
 	$(MAKEROM) -f cia -o $(TARGET)_full.cia -content $(TARGET)_full.cxi:0:0
 
 $(BUILD):

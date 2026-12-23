@@ -118,7 +118,8 @@ An empty file with one of these names in `SD:/3ds/nsmbw/`:
 | `map_anim` | moving bushes, water and flowers (slower) |
 | `aspect_4_3` | the old 4:3 layout |
 | `no_skip_intro` | watch the opening instead of skipping it |
-| `enable_audio` | sound, on a New 3DS with `SD:/3ds/dspfirm.cdc` (slower, untested) |
+| `no_audio` | no sound. It is on by default on a New 3DS, with `SD:/3ds/dspfirm.cdc` |
+| `fps_limit` | holds a number, 15 to 60: most pictures a second (default 25) |
 
 The full list is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#switches-on-the-3ds).
 
