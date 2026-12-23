@@ -31,9 +31,39 @@ static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 1
 extern int g_gx_vtx_dirty;   /* gx_vertex.c: per-draw setup must be recomputed */
 
 uint32_t g_gx_state_gen, g_gx_xfmem_gen;
+uint32_t g_gx_vfmt_gen = 1;  /* bumped when VCD or VAT -- the vertex size -- changes */
+
+/* The game rewrites CP registers for every shape it draws, mostly with the
+ * values already there, and each write used to mark the per-draw vertex
+ * setup dirty: the next primitive reran setup_xf and rebuilt a vertex plan.
+ * That includes the primitives thinning then throws away, which only needed
+ * the vertex size to be skipped. A write that changes nothing now changes
+ * nothing. */
+static uint32_t *cp_reg_slot(uint8_t reg)
+{
+    if (reg == 0x30) return &g_gx.cp_matidx_a;
+    if (reg == 0x40) return &g_gx.cp_matidx_b;
+    if (reg == 0x50) return &g_gx.cp_vcd_lo;
+    if (reg == 0x60) return &g_gx.cp_vcd_hi;
+    if (reg >= 0x70 && reg < 0xA0) return &g_gx.cp_vat[(reg - 0x70) >> 4][reg & 7];
+    if (reg >= 0xA0 && reg < 0xB0) return &g_gx.cp_array_base[reg & 15];
+    if (reg >= 0xB0 && reg < 0xC0) return &g_gx.cp_array_stride[reg & 15];
+    return NULL;
+}
 
 static void cp_write(uint8_t reg, uint32_t v)
 {
+    static int always = -1;
+    if (always < 0)
+        always = rt_debug_flag("gx_cp_always_dirty");
+    {
+        uint32_t *slot = cp_reg_slot(reg);
+        uint32_t stored = reg >= 0xA0 && reg < 0xB0 ? v & 0x3FFFFFFF : reg >= 0xB0 && reg < 0xC0 ? v & 0xFF : v;
+        if (slot && *slot == stored && !always)
+            return;
+        if (reg >= 0x50 && reg < 0xA0)
+            g_gx_vfmt_gen++;
+    }
     g_gx_vtx_dirty = 1;
     if (reg == 0x30) {
         if (g_gx.cp_matidx_a != v)

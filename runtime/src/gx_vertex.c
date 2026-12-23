@@ -423,7 +423,19 @@ static const VtxPlan *draw_setup(int vat)
     return &s_vplan[vat];
 }
 
-uint32_t gx_vertex_size(int vat) { return draw_setup(vat)->vsize; }
+/* The size alone, for primitives the parser skips: it depends only on VCD
+ * and VAT, so it is cached against their own generation and never pays for
+ * the full draw_setup a drawn primitive needs. */
+uint32_t gx_vertex_size(int vat)
+{
+    extern uint32_t g_gx_vfmt_gen;
+    static uint32_t size[8], gen[8];
+    if (gen[vat] != g_gx_vfmt_gen) {
+        gen[vat] = g_gx_vfmt_gen;
+        size[vat] = compute_vertex_size(vat);
+    }
+    return size[vat];
+}
 
 static const uint8_t *load_vertex(const VtxPlan *pl, const uint8_t *p, RawVertex *v)
 {

@@ -1671,7 +1671,29 @@ void gfx_draw_indexed(const GXVertex *v, uint32_t nverts, const uint32_t *idx, u
 
 /* ------------------------------------------------------- GPU transform */
 
-static void unif4(int loc, const float *f) { C3D_FVUnifSet(GPU_VERTEX_SHADER, loc, f[0], f[1], f[2], f[3]); }
+/* citro3d marks a uniform dirty on every set, whatever the value, and the
+ * draw call then writes every dirty register to the command buffer. Most of
+ * what a batch sets -- the projection, the texture-coordinate scales, the
+ * three bool flags per unit -- is what the batch before it set, so the
+ * redundant sets were uploads with nothing to upload. Compared against
+ * citro3d's own copy, so a program switch, which re-dirties the lot, still
+ * sends the right values. "gx_unif_always" sets unconditionally again. */
+static int s_unif_always = -1;
+static void unif4(int loc, const float *f)
+{
+    const C3D_FVec *u = &C3D_FVUnif[GPU_VERTEX_SHADER][loc];
+    if (s_unif_always <= 0 && u->x == f[0] && u->y == f[1] && u->z == f[2] && u->w == f[3])
+        return;
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, loc, f[0], f[1], f[2], f[3]);
+}
+
+static void bool_unif(int id, int value)
+{
+    int bit = (C3D_BoolUnifs[GPU_VERTEX_SHADER] >> (id - 0x68)) & 1;
+    if (s_unif_always <= 0 && bit == (value != 0))
+        return;
+    C3D_BoolUnifSet(GPU_VERTEX_SHADER, id, value != 0);
+}
 
 static void unpack_color(uint32_t c, float *out)
 {
@@ -1992,6 +2014,8 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
 
     if (s_subprof < 0)
         s_subprof = rt_debug_flag("sub_prof");
+    if (s_unif_always < 0)
+        s_unif_always = rt_debug_flag("gx_unif_always");
     SUB_T0(tnew);
     Batch *b = &s_batch;
     uint32_t nchan = g_gx.xf_regs[XF_NUM_COLORS] & 3, ngen = g_gx.xf_regs[XF_NUM_TEXGENS] & 15;
@@ -2076,9 +2100,9 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
                     unif4(s_tl.post + u * 3 + r, &g_gx.xf_memf[0x500 + BITS(post, 0, 6) * 4 + r * 4]);
             }
         }
-        C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_tl.b_proj + u, proj);
-        C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_tl.b_dual + u, dl);
-        C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_tl.b_norm + u, nrm);
+        bool_unif(s_tl.b_proj + u, proj);
+        bool_unif(s_tl.b_dual + u, dl);
+        bool_unif(s_tl.b_norm + u, nrm);
         int flip = u < b->ds.nunits && b->ds.unit_flip[u];
         float t[4] = {b->scale[u][0], flip ? -b->scale[u][1] : b->scale[u][1], flip ? 1.0f : 0.0f, 0};
         unif4(s_tl.tcs + u, t);
