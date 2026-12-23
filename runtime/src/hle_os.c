@@ -427,7 +427,7 @@ static int frame_clock(void)
 {
     static int on = -1;
     if (on < 0) {
-        on = !rt_debug_flag("free_clock");
+        on = g_old3ds && !rt_debug_flag("free_clock");     /* a New one: hle_main.c */
         if (on) {
             uint64_t r = plat_time_us();
             s_vt_base = rt_time_us();
@@ -479,6 +479,11 @@ void rt_time_adapt(void)
     if (frame_clock())
         return;
 #endif
+    /* The main loop paces itself by real time, and having no idle time to
+     * spare is its normal state, not a sign of falling behind. */
+    extern int g_step_pacing;
+    if (g_step_pacing)
+        return;
     static uint64_t t0;
     uint64_t now = plat_time_us();
     if (!t0 || now <= t0) {
@@ -538,6 +543,7 @@ static HostThread *s_cur;        /* baton holder */
 
 /* cpu is the first member: the baton holder's guest registers */
 static HostThread *s_cur_for_dump(void) { return s_cur; }
+uint32_t rt_guest_sp(void) { return s_cur ? ((PPCContext *)s_cur)->r[1] : 0; }
 
 /* for a host crash handler: the guest thread running and the last guest
  * functions entered, oldest first */
@@ -999,7 +1005,8 @@ static void check_interrupts(PPCContext *c)
     }
     if (!(c->msr & MSR_EE) || s_in_irq)
         return;
-    g_rt_pending = 0;
+    extern volatile int g_vi_hurry;
+    g_rt_pending = g_vi_hurry;           /* waiting only for the display: not for the tick */
 #ifdef __3DS__
     if (ld32(0x800000E4) == 0 && idle_skip())
         g_rt_pending = 1;                /* and look again at once */

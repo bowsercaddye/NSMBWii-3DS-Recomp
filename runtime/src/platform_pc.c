@@ -303,6 +303,11 @@ void plat_sleep_us(uint32_t us)
         Sleep(us / 1000);
 }
 
+int plat_audio_thread_start(void (*fn)(void *), void *arg, uint32_t stack_size)
+{
+    return plat_thread_start(fn, arg, stack_size);
+}
+
 int plat_gx_thread_start(void (*fn)(void *), void *arg, uint32_t stack_size)
 {
     return plat_thread_start(fn, arg, stack_size);
@@ -445,6 +450,9 @@ static HWAVEOUT s_wave;
 static WAVEHDR s_hdr[AUDIO_NBUF];
 static int16_t s_pcm[AUDIO_NBUF][AUDIO_BLOCK * 2];
 static int s_fill_buf, s_fill_pos, s_audio_ok = -1;
+
+int plat_audio_init(void) { return 1; }
+int plat_audio_queued(void) { return -1; }        /* not known */
 
 void plat_audio_submit(const uint8_t *be, uint32_t n)
 {

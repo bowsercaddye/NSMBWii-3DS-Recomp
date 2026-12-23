@@ -7,6 +7,27 @@ Every command runs from the project folder.
 > Everything this guide produces (extracted files, generated code, programs, CIAs) comes
 > from your disc and **must not be shared**.
 
+## The short way
+
+Install the tools (step 1), put the disc image in the project folder as
+`nsmbwii.iso`, and double-click **`build.bat`**. It does everything below, and the
+next time only what changed. No devkitPro shell needed. From a terminal in the
+project folder (in PowerShell write `.\build`):
+
+| Command | You get |
+|---|---|
+| `build` | `nsmbw3ds.cia` and `nsmbw3ds_full.cia` |
+| `build quick` | `nsmbw3ds.cia` only |
+| `build install` | `nsmbw3ds.cia`, installed in Azahar |
+| `build trace` | `nsmbw3ds_trace.cia`, for readable crash reports |
+| `build pc` | `build\pc\nsmbw_pc.exe` |
+
+To send your changes to GitHub, double-click **`push.bat`**: it lists them, asks what
+you changed, then commits and pushes the current branch. `push fixed the map` does it
+without asking. Game files, builds and logs are left out.
+
+The rest of this guide is the same thing by hand.
+
 **Contents**
 1. [Install the tools](#1-install-the-tools)
 2. [Prepare the game](#2-prepare-the-game) (both platforms)
@@ -120,9 +141,9 @@ SD:/3ds/nsmbw/
 
 **④ Install** the `.cia` with **FBI** and start it from the HOME Menu.
 
-**Sound (New 3DS only).** It is off by default. To turn it on you need
-`SD:/3ds/dspfirm.cdc` (dump it from your console with **DSP1**) and an empty file named
-`enable_audio` in `SD:/3ds/nsmbw/`. It costs speed and has not been tested on a console.
+**Sound (New 3DS only).** It is on when `SD:/3ds/dspfirm.cdc` is there (dump it from your
+console with **DSP1**); an empty file named `no_audio` in `SD:/3ds/nsmbw/` turns it off. It
+has not been tested on a console.
 
 Saves go to `SD:/3ds/nsmbw/save/`, the log to `SD:/3ds/nsmbw/log.txt`.
 
@@ -171,7 +192,7 @@ the list of the last game functions called, for crash reports.
 | `bad header (rebuild with the same recompiler version)` | copy `rel_image.bin` again from `build/gen/` |
 | "not enough memory" on 3DS | you started the `.3dsx`; use the `.cia` or `.cxi` |
 | very slow on 3DS | expected for now, see the [performance report](3DS_PERFORMANCE_REPORT.md) |
-| no sound on 3DS | off by default, see [step 4](#4-3ds) |
+| no sound on 3DS | `dspfirm.cdc` is missing, see [step 4](#4-3ds) |
 | the log says `transform on the CPU (cpu_tl)` | delete the file `cpu_tl` from the data folder |
 
 To boil a `log.txt` down to the numbers that say how fast it ran:

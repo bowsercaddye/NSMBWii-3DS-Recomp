@@ -11,6 +11,7 @@
 #include "runtime.h"
 
 typedef void (*orig_t)(PPCContext *c);
+int skip_mdl_calc(PPCContext *c);        /* hle_lazy.c: no picture follows this step */
 
 int g_world_map;                         /* the world map has run: ends the intro skipper */
 
@@ -19,7 +20,7 @@ void map_Calc(PPCContext *c, orig_t orig) { g_world_map = 1; orig(c); }
 void map_TexSrt(PPCContext *c, orig_t orig) { orig(c); }
 void map_MdlSetup(PPCContext *c, orig_t orig) { orig(c); }
 void flower_Exec(PPCContext *c, orig_t orig) { orig(c); }
-void map_CalcWorld(PPCContext *c, orig_t orig) { orig(c); }
+void map_CalcWorld(PPCContext *c, orig_t orig) { if (!skip_mdl_calc(c)) orig(c); }
 #else
 /* file "map_anim" in sdmc:/3ds/nsmbw/: leave everything moving */
 static int still(void)
@@ -77,6 +78,8 @@ void map_Calc(PPCContext *c, orig_t orig)
 
 void map_CalcWorld(PPCContext *c, orig_t orig)
 {
+    if (skip_mdl_calc(c))
+        return;
     if (!still() || !s_model || c->r[3] != s_model) {
         orig(c);
         return;

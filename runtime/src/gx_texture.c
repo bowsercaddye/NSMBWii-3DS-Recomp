@@ -2,6 +2,9 @@
  * Formats: I4 I8 IA4 IA8 RGB565 RGB5A3 RGBA8 C4 C8 C14X2 CMPR (only level 0). */
 #include <stdlib.h>
 #include "guest_ram.h"
+#ifdef __3DS__
+#include <3ds.h>
+#endif
 #include "runtime.h"
 #include "gx_state.h"
 
@@ -271,6 +274,10 @@ static void *pix_alloc(uint32_t n)
         s_reserve_used = 1;
         p = s_reserve;
     }
+#ifdef __3DS__
+    if (!p && !g_old3ds)
+        p = linearAlloc(n);              /* the heap is small, a New 3DS has room there */
+#endif
     return p;
 }
 
@@ -278,6 +285,10 @@ static void pix_free(void *p)
 {
     if (p == s_reserve)
         s_reserve_used = 0;
+#ifdef __3DS__
+    else if ((uintptr_t)p >= OS_FCRAM_VADDR || ((uintptr_t)p >= OS_OLD_FCRAM_VADDR && (uintptr_t)p < OS_OLD_FCRAM_VADDR + OS_OLD_FCRAM_SIZE))
+        linearFree(p);
+#endif
     else
         free(p);
 }
