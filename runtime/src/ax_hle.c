@@ -142,6 +142,44 @@ static int16_t acc_read(Acc *a)
     return val;
 }
 
+/* The accelerator with nobody listening: move the cursor over n samples
+ * without decoding them. Same positions, same loop and same end-of-sound as n
+ * calls of acc_read, which is all the guest can see of a muted voice. */
+static void acc_skip(Acc *a, uint32_t n)
+{
+    int adpcm = a->format == 0x00;
+    if (!adpcm && a->format != 0x0A && a->format != 0x19)
+        return;
+    uint32_t stop = a->end + (a->format == 0x19 ? 0 : 1);
+    while (n) {
+        uint32_t k = n;
+        if (adpcm) {
+            if ((a->cur & 15) == 0) {
+                a->pred_scale = mem8(a->cur >> 1);
+                a->cur += 2;
+            }
+            uint32_t left = 16 - (a->cur & 15);
+            if (k > left)
+                k = left;
+        }
+        if (stop > a->cur && k > stop - a->cur)
+            k = stop - a->cur;
+        a->cur += k;
+        n -= k;
+        if (a->cur == stop) {
+            a->cur = a->start;
+            if (rw(a->pb, PB_LOOPING)) {
+                a->pred_scale = rw(a->pb, PB_LOOP_PS);
+            } else {
+                ww(a->pb, PB_RUNNING, 0);
+                a->stopped = 1;
+                if (stop <= a->start)
+                    return;                /* nothing sane to walk */
+            }
+        }
+    }
+}
+
 /* ---------------------------------------------------------------- voice */
 
 static void process_voice(uint32_t pb)
@@ -167,7 +205,16 @@ static void process_voice(uint32_t pb)
         last[i] = (int16_t)rw(pb, PB_LAST + i);
     uint32_t ratio = rl(pb, PB_RATIO), pos = rw(pb, PB_FRAC);
     uint16_t src_type = rw(pb, PB_SRC_TYPE);
-    if (src_type == 2) {                   /* none */
+    if (dsp_audio_off()) {
+        uint32_t n = SAMPLES;
+        if (src_type != 2) {
+            uint64_t t = pos + (uint64_t)ratio * SAMPLES;
+            n = (uint32_t)(t >> 16);
+            pos = (uint32_t)t & 0xFFFF;
+        }
+        memset(last, 0, sizeof last);
+        acc_skip(&a, n);
+    } else if (src_type == 2) {                   /* none */
         for (int i = 0; i < SAMPLES; i++)
             samples[i] = acc_read(&a);
         memcpy(last, samples + SAMPLES - 4, sizeof last);
@@ -298,6 +345,8 @@ static void process_voice(uint32_t pb)
 
 static void setup(uint32_t addr)
 {
+    if (dsp_audio_off())
+        return;
     /* 20 buffers x (value hi, value lo, delta); the first 12 are ours */
     for (int b = 0; b < NBUF; b++) {
         int32_t value = (int32_t)((uint32_t)ld16(phys(addr + b * 6)) << 16 | ld16(phys(addr + b * 6 + 2)));
@@ -318,6 +367,8 @@ static void ramp(uint16_t *out, uint16_t from, uint16_t to)
 
 static void mix_aux(int aux, uint32_t write_addr, uint32_t read_addr, uint16_t volume)
 {
+    if (dsp_audio_off())
+        return;
     uint16_t r[SAMPLES];
     ramp(r, s_last_aux_volume[aux], volume);
     s_last_aux_volume[aux] = volume;
@@ -336,6 +387,8 @@ static void mix_aux(int aux, uint32_t write_addr, uint32_t read_addr, uint16_t v
 
 static void upload_aux_mix_lrsc(int aux_b, const uint32_t *addr, uint16_t volume)
 {
+    if (dsp_audio_off())
+        return;
     int l = aux_b ? BUF_AUXB_L : BUF_AUXA_L;
     int c_buf = aux_b ? BUF_AUXC_S : BUF_AUXC_R;
     for (int c = 0; c < 3; c++)
@@ -356,6 +409,10 @@ static void upload_aux_mix_lrsc(int aux_b, const uint32_t *addr, uint16_t volume
 
 static void output(uint32_t lr_addr, uint32_t surround_addr, uint16_t volume)
 {
+    if (dsp_audio_off()) {
+        dsp_push_mail(0xDCD10004, 1);                       /* DSP_SYNC */
+        return;
+    }
     uint16_t r[SAMPLES];
     ramp(r, s_last_main_volume, volume);
     s_last_main_volume = volume;

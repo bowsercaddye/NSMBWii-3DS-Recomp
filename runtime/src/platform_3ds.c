@@ -150,7 +150,7 @@ static void prof_report(void)
         return;
     }
     rt_log("[guest] %lu samples, busiest guest functions:", (unsigned long)s_psamp_total);
-    for (int rank = 0; rank < 15; rank++) {
+    for (int rank = 0; rank < 70; rank++) {
         uint32_t best = 0, besti = PROF_SLOTS;
         for (uint32_t i = 0; i < PROF_SLOTS; i++)
             if (s_psamp[i].hits > best) { best = s_psamp[i].hits; besti = i; }

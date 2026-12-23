@@ -101,3 +101,25 @@ _savefpr_23   hle_savefpr_23
 _savefpr_28   hle_savefpr_28
 _restfpr_23   hle_restfpr_23
 _restfpr_28   hle_restfpr_28
+
+# Hot leaves with native versions (runtime/src/hle_math.c)
+PSMTXConcat hle_PSMTXConcat
+PSMTXCopy hle_PSMTXCopy
+PSMTXIdentity hle_PSMTXIdentity
+PSMTXRotRad hle_PSMTXRotRad
+801C09F0 hle_PSMTXRotTrig
+PSMTXTrans hle_PSMTXTrans
+PSMTXTransApply hle_PSMTXTransApply
+PSMTXScale hle_PSMTXScale
+PSMTXScaleApply hle_PSMTXScaleApply
+PSMTXMultVec hle_PSMTXMultVec
+80238200 hle_MTX34MultTrans
+802382B0 hle_MTX34RotXYZFIdx
+802403C0 hle_AnmCurve12
+801C9A80 hle_GXLoadTexMtxImm
+801C9940 hle_GXLoadPosMtxImm
+8026C210 hle_AuxReverb
+801C99C0 hle_GXLoadNrmMtxImm
+
+# Entry hooks: + runs the C function first, then the original
+801D4710 +hook_heap_free

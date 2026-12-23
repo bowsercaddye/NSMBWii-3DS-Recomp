@@ -14,6 +14,10 @@
  * anything, and a picture must follow every step that did. The process manager
  * has a stop bit for each of its phases; bit 4 is the drawing phase.
  *
+ * The renderer has a core of its own and is often the slower side. While it is
+ * more than a picture behind there is no use in painting another, so the time
+ * goes into steps instead, up to HARD_STEPS.
+ *
  *   max_steps    most steps for one picture (default below)
  *   one_step     the original pairing: one step, one picture
  */
@@ -21,7 +25,8 @@
 #include "platform.h"
 #include "ppc_funcs.h"
 
-#define MAX_STEPS 3
+#define MAX_STEPS 4
+#define HARD_STEPS 8             /* while the renderer is busy with the last picture */
 #define STEP_US 16683u
 
 /* small data, off r13 */
@@ -36,6 +41,9 @@
 
 int g_step_pacing;            /* hle_os.c leaves the guest clock alone when set */
 volatile int g_vi_hurry;      /* hw.c: the next retrace need not wait for its time */
+
+void gx_picture_mark(void);
+int gx_pictures_behind(void);
 
 #define CALL(fn, ret) (c->lr = 0x##ret##u, f_##fn(c))
 
@@ -53,7 +61,7 @@ void hle_main_step(PPCContext *c)
 {
     static int max_steps, registered = 1, run;
     static uint64_t last, bank;
-    static uint64_t t_paint, t_step, t_wait, t_win;
+    static uint64_t t_paint, t_step, t_wait, t_gx, t_win;
     static uint32_t n_step, n_paint;
     if (!max_steps) {
         max_steps = rt_debug_flag("one_step") ? 1 : rt_debug_num("max_steps", MAX_STEPS);
@@ -80,10 +88,15 @@ void hle_main_step(PPCContext *c)
 
     int paint = registered;
     if (paint) {
+        while (gx_pictures_behind() > 1)              /* one in flight at most */
+            plat_sleep_us(100);
+        uint64_t t1 = plat_time_us();
+        t_gx += t1 - t0;
+        t0 = t1;
         g_vi_hurry = g_step_pacing && bank >= STEP_US;
         CALL(800E46E0, 800E4E78);                     /* wait for the display, begin the picture */
         g_vi_hurry = 0;
-        uint64_t t1 = plat_time_us();
+        t1 = plat_time_us();
         t_wait += t1 - t0;
         t0 = t1;
         CALL(80164D50, 800E4E7C);                     /* CalcMaterial */
@@ -141,7 +154,8 @@ void hle_main_step(PPCContext *c)
      * error -- keeps the original pairing. */
     bank = bank > STEP_US ? bank - STEP_US : 0;
     run++;
-    int draw = bank < STEP_US || run >= max_steps || menu || dvd_now || registered;
+    int busy = max_steps > 1 && gx_pictures_behind() > 1 && run < HARD_STEPS && bank >= STEP_US;
+    int draw = (!busy && (bank < STEP_US || run >= max_steps)) || menu || dvd_now || registered;
     if (!menu && !dvd_now) {
         c->r[3] = c->r[13] + 0xFFFFAA20u;
         c->r[4] = 0;
@@ -160,8 +174,10 @@ void hle_main_step(PPCContext *c)
     }
     CALL(800E4820, 800E4F7C);                         /* dAudio::execute */
     CALL(800D08A0, 800E4F80);                         /* dPad::endPad_BR */
-    if (paint)
+    if (paint) {
         CALL(800E4740, 800E4F84);                     /* end the picture, hand it over */
+        gx_picture_mark();
+    }
     if (draw) {
         registered = 1;
         run = 0;
@@ -178,11 +194,11 @@ void hle_main_step(PPCContext *c)
     if (t1 - t_win >= 5000000) {
         double w = (double)(t1 - t_win);
         rt_log("[step] game at %.0f%% speed: %.1f steps/s, %.1f pictures/s; "
-               "step %.1f ms, picture %.1f ms + %.1f ms waiting for the display",
+               "step %.1f ms, picture %.1f ms + %.1f ms waiting for the display, %.1f ms for the renderer",
                n_step * (double)STEP_US * 100 / w, n_step * 1e6 / w, n_paint * 1e6 / w,
                t_step / 1000.0 / n_step, n_paint ? t_paint / 1000.0 / n_paint : 0,
-               n_paint ? t_wait / 1000.0 / n_paint : 0);
-        t_step = t_paint = t_wait = 0;
+               n_paint ? t_wait / 1000.0 / n_paint : 0, n_paint ? t_gx / 1000.0 / n_paint : 0);
+        t_gx = t_step = t_paint = t_wait = 0;
         n_step = n_paint = 0;
         t_win = t1;
     }

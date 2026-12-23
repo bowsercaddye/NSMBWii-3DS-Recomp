@@ -209,23 +209,21 @@ static void ps_store_one(uint32_t ea, int type, int scale, double v)
 
 static int ps_size(int type) { return type == 4 || type == 6 ? 1 : type == 5 || type == 7 ? 2 : 4; }
 
-void ppc_psq_l(PPCContext *c, uint32_t ea, int w, int gqr, int frd)
+ps_pair_t ppc_psq_l(uint32_t g, uint32_t ea, int w)
 {
-    uint32_t g = c->gqr[gqr];
     int type = (g >> 16) & 7, scale = (g >> 24) & 63;
-    double p0 = ps_load_one(ea, type, scale);
-    double p1 = w ? 1.0 : ps_load_one(ea + ps_size(type), type, scale);
-    c->f[frd].d = p0;
-    c->ps1[frd] = p1;
+    ps_pair_t p;
+    p.p0 = ps_load_one(ea, type, scale);
+    p.p1 = w ? 1.0 : ps_load_one(ea + ps_size(type), type, scale);
+    return p;
 }
 
-void ppc_psq_st(PPCContext *c, uint32_t ea, int w, int gqr, int frs)
+void ppc_psq_st(uint32_t g, uint32_t ea, int w, double p0, double p1)
 {
-    uint32_t g = c->gqr[gqr];
     int type = g & 7, scale = (g >> 8) & 63;
-    ps_store_one(ea, type, scale, c->f[frs].d);
+    ps_store_one(ea, type, scale, p0);
     if (!w)
-        ps_store_one(ea + ps_size(type), type, scale, c->ps1[frs]);
+        ps_store_one(ea + ps_size(type), type, scale, p1);
 }
 
 void ppc_lswi(PPCContext *c, uint32_t ea, int rd, int n)

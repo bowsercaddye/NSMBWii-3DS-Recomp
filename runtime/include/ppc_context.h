@@ -114,6 +114,9 @@ RT_INLINE void st32_o(uint32_t b, int32_t o, uint32_t v) { WR(uint32_t, host_ptr
 RT_INLINE void st64_o(uint32_t b, int32_t o, uint64_t v) { WR(uint64_t, host_ptr_o(b, o), bswap64(v)); }
 
 RT_INLINE double ldf32(uint32_t a) { uint32_t v = ld32(a); float f; memcpy(&f, &v, 4); return f; }
+RT_INLINE double u2d(uint64_t v) { double d; memcpy(&d, &v, 8); return d; }
+RT_INLINE uint64_t d2u(double d) { uint64_t v; memcpy(&v, &d, 8); return v; }
+RT_INLINE double ldf64_o(uint32_t b, int32_t o) { return u2d(ld64_o(b, o)); }
 RT_INLINE void stf32(uint32_t a, double d) { float f = (float)d; uint32_t v; memcpy(&v, &f, 4); st32(a, v); }
 RT_INLINE double ldf32_o(uint32_t b, int32_t o) { uint32_t v = ld32_o(b, o); float f; memcpy(&f, &v, 4); return f; }
 RT_INLINE void stf32_o(uint32_t b, int32_t o, double d) { float f = (float)d; uint32_t v; memcpy(&v, &f, 4); st32_o(b, o, v); }
@@ -216,12 +219,15 @@ static inline void ppc_set_cr(PPCContext *c, uint32_t v, uint32_t fxm) {
 static inline uint32_t ppc_get_xer(PPCContext *c) { return c->so << 31 | c->ov << 30 | c->ca << 29; }
 static inline void ppc_set_xer(PPCContext *c, uint32_t v) { c->so = v >> 31 & 1; c->ov = v >> 30 & 1; c->ca = v >> 29 & 1; }
 
-static inline uint32_t ppc_sraw(PPCContext *c, uint32_t s, uint32_t n) {
-    int32_t v = (int32_t)s;
-    if (n & 0x20) { c->ca = v < 0; return v < 0 ? 0xFFFFFFFFu : 0; }
+static inline uint32_t ppc_sraw(uint32_t s, uint32_t n) {
+    return (uint32_t)((int32_t)s >> ((n & 0x20) ? 31 : (n & 31)));
+}
+/* the carry it leaves, apart from the result so that it can be dropped */
+static inline uint32_t ppc_sraw_ca(uint32_t s, uint32_t n) {
+    if (!(s >> 31)) return 0;
+    if (n & 0x20) return 1;
     n &= 31;
-    c->ca = v < 0 && n && (s & ((1u << n) - 1));
-    return (uint32_t)(v >> n);
+    return n && (s & ((1u << n) - 1));
 }
 static inline uint32_t ppc_divw(uint32_t a, uint32_t b) {
     if (b == 0 || (a == 0x80000000u && b == 0xFFFFFFFFu)) return ((int32_t)a < 0 && b == 0) ? 0xFFFFFFFFu : 0;
@@ -281,8 +287,19 @@ void ppc_mtmsr(PPCContext *c, uint32_t v);
 uint32_t ppc_mfspr(PPCContext *c, int spr);
 void ppc_mtspr(PPCContext *c, int spr, uint32_t v);
 uint32_t ppc_mftb(PPCContext *c, int spr);
-void ppc_psq_l(PPCContext *c, uint32_t ea, int w, int gqr, int frd);
-void ppc_psq_st(PPCContext *c, uint32_t ea, int w, int gqr, int frs);
+/* quantized paired-single load/store; gqr is the register's value */
+typedef struct { double p0, p1; } ps_pair_t;
+ps_pair_t ppc_psq_l(uint32_t gqr, uint32_t ea, int w);
+void ppc_psq_st(uint32_t gqr, uint32_t ea, int w, double p0, double p1);
+/* the write-gather pipe, for stores the lifter knows go there */
+void gx_fifo_write8(uint8_t v);
+void gx_fifo_write16(uint16_t v);
+void gx_fifo_write32(uint32_t v);
+#define WGPIPE 0xCC008000u
+RT_INLINE void wg_st8(uint32_t a, uint8_t v)   { if (a == WGPIPE) gx_fifo_write8(v);  else mmio_st8(a, v); }
+RT_INLINE void wg_st16(uint32_t a, uint16_t v) { if (a == WGPIPE) gx_fifo_write16(v); else mmio_st16(a, v); }
+RT_INLINE void wg_st32(uint32_t a, uint32_t v) { if (a == WGPIPE) gx_fifo_write32(v); else mmio_st32(a, v); }
+RT_INLINE void wg_stf32(uint32_t a, double d)  { float f = (float)d; uint32_t v; memcpy(&v, &f, 4); wg_st32(a, v); }
 void ppc_lswi(PPCContext *c, uint32_t ea, int rd, int n);
 void ppc_stswi(PPCContext *c, uint32_t ea, int rs, int n);
 

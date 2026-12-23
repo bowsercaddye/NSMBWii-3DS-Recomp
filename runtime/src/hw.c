@@ -420,6 +420,38 @@ void gx_sync(void)
     }
 }
 
+/* How far the GX thread is behind, in pictures. The ring holds dozens of them,
+ * and with the guest the faster side it used to fill: a second and more of
+ * latency, and the guest long since free to reuse the memory those pictures
+ * were still going to be drawn from. The main loop keeps it to one picture. */
+static uint32_t s_picture_end[2];              /* ring position after the last two */
+
+void gx_picture_mark(void)
+{
+    gx_publish();
+    s_picture_end[0] = s_picture_end[1];
+    s_picture_end[1] = s_ring_wl;
+}
+
+int gx_pictures_behind(void)
+{
+    if (s_gx_threaded <= 0)
+        return 0;
+    uint32_t r = s_ring_r;
+    return ((int32_t)(s_picture_end[0] - r) > 0) + ((int32_t)(s_picture_end[1] - r) > 0);
+}
+
+/* MEMFreeToExpHeap(heap, block): a big block going back is a display list, a
+ * texture, a vertex buffer or a heap full of them, and what is queued may
+ * still draw from it. The hardware's fence is GXDrawDone, which is answered
+ * early here (see sniff_draw_done), so the wait has to happen at this end. */
+void hook_heap_free(PPCContext *c)
+{
+    uint32_t p = c->r[4];
+    if (p && ld32(p - 12) >= 4096 && s_ring_r != s_ring_wl)
+        gx_sync();
+}
+
 static uint32_t s_cp_base, s_cp_end;    /* GP (read side) FIFO, from CP registers */
 static uint16_t s_cp_regs[0x40];
 
@@ -701,11 +733,13 @@ void fifo_put(const uint8_t *b, uint32_t n)
     uint32_t w = s_fifo_wptr & 0x1BFFFFFFu;
     if (base && end > base && w >= base && n && w + n < end &&
         (w >> 16) == ((w + n - 1) >> 16)) {
-        if (!s_defer_mirror)
+        /* unlinked is a display list being recorded: the block never sees it */
+        int linked = gp_linked();
+        if (!s_defer_mirror || !linked)
             memcpy(host_ptr(w), b, n);
         s_fifo_wptr += n;
         s_stat_gx_bytes += n;
-        if (gp_linked())
+        if (linked)
             stage_add(b, n, w);
         s_stat_fifo_calls++;
         return;
@@ -714,6 +748,9 @@ void fifo_put(const uint8_t *b, uint32_t n)
 }
 
 void gx_fifo_write8(uint8_t v) { fifo_put(&v, 1); }
+
+/* a whole matrix at once, for the native uploads in hle_math.c */
+void gx_fifo_write_block(const uint8_t *b, uint32_t n) { fifo_put(b, n); }
 
 void gx_fifo_write16(uint16_t v)
 {
