@@ -333,6 +333,7 @@ void gl_efb_copy(uint32_t trigger)
 
 void gl_present(void)
 {
+    g_progress++;
     static int slow = -1;
     if (slow < 0)
         slow = getenv("NSMBW_SLOW_US") ? atoi(getenv("NSMBW_SLOW_US")) : 0;

@@ -222,13 +222,24 @@ static void gtex_free(GpuTex *g)
     memset(g, 0, sizeof *g);
 }
 
+/* A texture can be decoded again; a copy of the screen exists nowhere else.
+ * The still picture behind the map's menu is copied once, and the menu may
+ * take several pictures to load its own textures before it first shows it. So
+ * copies count as used for this many frames longer than they were. */
+#define COPY_KEEP_FRAMES 600
+
+static uint32_t evict_age(const GpuTex *g)
+{
+    return g->last_use + (g->efb_copy ? COPY_KEEP_FRAMES : 0);
+}
+
 static GpuTex *gtex_alloc(void)
 {
     GpuTex *best = NULL;
     for (int i = 0; i < GPU_TEX_SLOTS; i++) {
         if (!s_gtex[i].used)
             return &s_gtex[i];
-        if (!best || s_gtex[i].last_use < best->last_use)
+        if (!best || evict_age(&s_gtex[i]) < evict_age(best))
             best = &s_gtex[i];
     }
     gtex_free(best);
@@ -239,13 +250,27 @@ static void evict_to_budget(void)
 {
     while (s_gtex_bytes > GPU_TEX_BUDGET) {
         GpuTex *old = NULL;
-        for (int i = 0; i < GPU_TEX_SLOTS; i++)
-            if (s_gtex[i].used && s_gtex[i].last_use + 2 < s_frame && (!old || s_gtex[i].last_use < old->last_use))
-                old = &s_gtex[i];
+        for (int i = 0; i < GPU_TEX_SLOTS; i++) {
+            GpuTex *g = &s_gtex[i];
+            if (g->used && evict_age(g) + 2 < s_frame && (!old || evict_age(g) < evict_age(old)))
+                old = g;
+        }
         if (!old)
             break;
         gtex_free(old);
     }
+}
+
+/* Makes room in VRAM for a new copy: the copy unused for longest goes. */
+static int evict_copy(void)
+{
+    GpuTex *old = NULL;
+    for (int i = 0; i < GPU_TEX_SLOTS; i++)
+        if (s_gtex[i].used && s_gtex[i].efb_copy && s_gtex[i].last_use + 2 < s_frame && (!old || s_gtex[i].last_use < old->last_use))
+            old = &s_gtex[i];
+    if (old)
+        gtex_free(old);
+    return old != NULL;
 }
 
 static inline uint32_t morton8(uint32_t x, uint32_t y)
@@ -1436,8 +1461,8 @@ static void setup_textures(DrawSetup *ds, float scale[3][2])
                          (minf == 1 || minf == 3 || minf == 5) ? GPU_LINEAR : GPU_NEAREST);
         C3D_TexBind(u, &g->tex);
         ds->unit_flip[u] = !g->efb_copy;
-        scale[u][0] = (float)g->w / g->tex.width;
-        scale[u][1] = (float)g->h / g->tex.height;
+        scale[u][0] = (float)g->w / ((g->fx ? g->fx : 1) * g->tex.width);
+        scale[u][1] = (float)g->h / ((g->fy ? g->fy : 1) * g->tex.height);
     }
 }
 
@@ -3013,6 +3038,51 @@ static void quad(CVert *q, float x0, float y0, float x1, float y1, float z,
     }
 }
 
+/* The screen is black for as long as the game loads, up to the title: the
+ * port's own text stands there instead. Binds it and returns 1 until then, or
+ * until a time that says something is wrong and should be seen. */
+static int splash_begin(void)
+{
+    static C3D_Tex tex;
+    static int state;                 /* 1 made, 2 over */
+    static uint32_t over;
+    if (state == 2) {
+        if (tex.data && s_frame > over + 3) {
+            C3D_TexDelete(&tex);
+            tex.data = NULL;
+        }
+        return 0;
+    }
+    static uint64_t since;
+    static int off;
+    if (!since) {
+        since = plat_time_us();
+        off = rt_debug_flag("no_skip_intro");      /* the wrist strap notice is wanted */
+    }
+    if (g_opening != OPENING_BOOT || off || g_old3ds || plat_time_us() - since > 60000000u) {
+        state = 2;
+        over = s_frame;
+        return 0;
+    }
+    if (!state) {
+        uint32_t *px = calloc(400 * 240, 4);
+        if (!px || !C3D_TexInit(&tex, 512, 256, GPU_RGBA8)) {
+            free(px);
+            tex.data = NULL;
+            state = 2;
+            return 0;
+        }
+        for (int i = 0; i < 400 * 240; i++)
+            px[i] = 0xFF000000u | port_splash(i % 400, i / 400) * 0x010101u;
+        upload_rgba(&tex, px, 400, 240, 1, 1);
+        free(px);
+        C3D_TexSetFilter(&tex, GPU_NEAREST, GPU_NEAREST);
+        state = 1;
+    }
+    C3D_TexBind(0, &tex);
+    return 1;
+}
+
 static void simple_env(int textured)
 {
     C3D_TexEnv *env = C3D_GetTexEnv(0);
@@ -3095,17 +3165,31 @@ static void copy_to_texture(int x0, int y0, int w, int h, int half, uint32_t cop
         return;
     }
     if (!g) {
+        /* Whole-screen copies are kept at half size: at full size each is a
+         * 2 MB texture, two of them do not fit in VRAM, and only a texture in
+         * VRAM can be drawn into. The one that went to linear memory instead
+         * was never drawn and showed whatever had been there before. They are
+         * masks and blurs, on a screen 400 pixels wide. */
+        int sk = tw > 256 || th > 256 ? 2 : 1;
         g = gtex_alloc();
-        if (!C3D_TexInitVRAM(&g->tex, (u16)pow2(tw), (u16)pow2(th), GPU_RGBA8) &&
-            !C3D_TexInit(&g->tex, (u16)pow2(tw), (u16)pow2(th), GPU_RGBA8))
-            return;
+        while (!C3D_TexInitVRAM(&g->tex, (u16)(pow2(tw) / sk), (u16)(pow2(th) / sk), GPU_RGBA8)) {
+            if (evict_copy())
+                continue;
+            sk *= 2;
+            if (pow2(tw) / sk < 8 || pow2(th) / sk < 8 || sk > 8) {
+                static int warned;
+                if (!warned++)
+                    rt_log("gfx: no VRAM for a %dx%d EFB copy", tw, th);
+                return;
+            }
+        }
         g->rt = C3D_RenderTargetCreateFromTex(&g->tex, GPU_TEXFACE_2D, 0, -1);
         g->used = 1;
         g->efb_copy = 1;
         g->key = dest;
         g->w = (uint16_t)tw;
         g->h = (uint16_t)th;
-        g->fx = g->fy = 1;
+        g->fx = g->fy = (uint8_t)sk;
         ghash_insert(g);
         s_gtex_bytes += g->tex.size;
     }
@@ -3117,7 +3201,7 @@ static void copy_to_texture(int x0, int y0, int w, int h, int half, uint32_t cop
     float sx0, st0, sx1, st1;
     efb_tc(x0, y0, &sx0, &st0);
     efb_tc(x0 + w, y0 + h, &sx1, &st1);
-    float x1n = 2.0f * tw / g->tex.width - 1.0f, y1n = 2.0f * th / g->tex.height - 1.0f;
+    float x1n = 2.0f * tw / g->fx / g->tex.width - 1.0f, y1n = 2.0f * th / g->fy / g->tex.height - 1.0f;
     static const float white[4] = {1, 1, 1, 1};
     quad(q, -1, -1, x1n, y1n, -0.5f, sx0, st0, sx1, st1, white);
     C3D_FrameDrawOn(g->rt);
@@ -3177,7 +3261,7 @@ static void patch_textures(GpuTex *src, uint32_t dest, uint32_t copy_fmt)
         float x0 = 2.0f * x * sx - 1.0f, x1 = 2.0f * (x + src->w) * sx - 1.0f;
         float ytop = 1.0f - 2.0f * y * sy, ybot = 1.0f - 2.0f * (y + src->h) * sy;
         static const float white[4] = {1, 1, 1, 1};
-        quad(q, x0, ybot, x1, ytop, -0.5f, 0, (float)src->h / src->tex.height, (float)src->w / src->tex.width, 0, white);
+        quad(q, x0, ybot, x1, ytop, -0.5f, 0, (float)src->h / src->fy / src->tex.height, (float)src->w / src->fx / src->tex.width, 0, white);
         C3D_FrameDrawOn(g->rt);
         simple_env(1);
         C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
@@ -3303,7 +3387,9 @@ void gfx_present(void)
          * an empty buffer to the display. begin_frame() now refuses to open
          * one while a frame is being skipped. Set frameskip to 1 to switch
          * the pacing off, or N > 1 to force a draw every Nth frame. */
-        s_skip_n = rt_debug_num("frameskip", 0);
+        /* On a New 3DS the main loop (hle_main.c) decides what is drawn. */
+        extern int g_step_pacing;
+        s_skip_n = rt_debug_num("frameskip", g_step_pacing || !g_old3ds ? 1 : 0);
         /* Off by default: dropping primitives to hit a frame-rate target
          * fragments whatever it touches, and on the world map that cost the
          * castle and left holes in the terrain. Correct pictures win. Put a
@@ -3359,6 +3445,11 @@ void gfx_present(void)
         simple_env(1);
         C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
         C3D_TexBind(0, &s_efb_tex);
+        if (splash_begin())
+            for (int i = 0; i < 6; i++) {
+                q[i].tc[0][0] = xs[i] > 0 ? 400 / 512.0f : 0;
+                q[i].tc[0][1] = ys[i] > 0 ? 1 : 1 - 240 / 256.0f;
+            }
         draw_verts(q, 6);
     }
     g_gfx_stage = 9;              /* present */

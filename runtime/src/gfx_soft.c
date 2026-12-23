@@ -772,6 +772,7 @@ void soft_efb_copy(uint32_t trigger)
 
 void soft_present(void)
 {
+    g_progress++;
     flush();
     s_frames++;
     gx_texture_frame();

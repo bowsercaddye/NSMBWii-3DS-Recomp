@@ -24,31 +24,32 @@ replaces are in the git history of this file.
 | Version | Azahar, 100% clock | Real console |
 |---|---|---|
 | first one that started | 2.7 | 0.6 - 0.7 |
-| model cache and the rest of the graphics work (`251d74c`) | 11.3 | **3.5** |
-| this one: lighter generated code | **about 18** | **5 - 7** |
+| model cache and the rest of the graphics work (`251d74c`) | 11.3 | 3.5 |
+| lighter generated code (`79423ad`) | about 18 | **5 - 7** |
+| this one: registers in C variables, game and graphics side by side | **24 - 29** | not measured |
 
-The birthday scene of the opening also runs at 5 - 7 on the console.
+On the console the version before this one ran the opening at 5 - 7, the world 1 map at
+4 - 5 and course 1-1 at about 6, with moments at 10 - 12.
 
 Other scenes of this version on an Old 3DS, Azahar at 100%:
 
 | Scene | fps |
 |---|---|
-| opening, first and heaviest scene | 8 - 10 |
-| opening, the rest | 14 - 29 |
-| world 1 map | 10 - 11 |
-| the "World 1-1" card | 58 |
-| course 1-1 | 23 - 29 |
+| opening | about 25 |
+| world 1 map | 21 - 41, mostly 24 |
+| course 1-1 | 35 - 50 |
+| course 1-1 with 15 more Goombas on screen | 34 - 37 |
 
-**New 3DS**, Azahar at 300% clock: 47 - 57 on the title screen, 55 - 57 on the
-world 1 map and in course 1-1, with stops of up to two seconds while a scene loads. It has
-not been measured on a console.
+**New 3DS**, Azahar at 300% clock, with sound: the game at 95 - 98% of its speed and about
+50 pictures a second on the title screen, on the map and in course 1-1, less while a scene
+loads. It has not been measured on a console.
 
 ## 2. How far to trust the numbers
 
 Azahar counts instructions, not cache misses. The Old 3DS has 16 KiB of data cache,
 16 KiB of instruction cache and nothing behind them, so on a console every miss waits for
 main memory and the game runs about **three times slower** than Azahar says: on the title
-screen 11.5 against 3.5 for the version before, 18 against 5 - 7 for this one.
+screen 11.5 against 3.5 for one version, 18 against 5 - 7 for the next.
 
 - Azahar is good for comparing two versions, and for finding which thread is waiting.
 - Only the console says how fast the game is.
@@ -60,21 +61,22 @@ Two threads matter: the game on core 0, and graphics (reading the GX commands, d
 vertices, talking to the GPU) on core 1, or core 2 of a New 3DS. A frame takes as long as
 the slower one, plus the times they wait for each other.
 
-Title screen, Old 3DS, one frame of about 58 ms in Azahar:
+Opening, Old 3DS, one picture in Azahar:
 
-| | ms |
-|---|---|
-| the game computes | 33 |
-| the game waits for graphics to finish | 20 |
-| wait for the display | 6 |
-| graphics thread busy, at the same time as the above | 50 |
+| | before | now |
+|---|---|---|
+| a step of the game | 7 ms | 7 ms |
+| the game prepares the picture | 15 | 12 |
+| the game waits for graphics | 31 | 21 |
+| together | **53** | **40** |
 
-So on the title screen **graphics is the limit**. The GPU itself is nearly idle (under 1 ms
-of drawing per frame in Azahar): the cost is the CPU work of feeding it. Lowering the
-resolution would not help.
+Before, the game sat still until its picture was drawn; now it goes on with the next one,
+at most one ahead. **Graphics is still the limit there in Azahar.** On a console the game's
+code suffers more from the small caches than graphics does, so the two should be closer.
 
-The game's own 33 ms are spread over thousands of small functions with no hot spot, which
-is why the last round worked on the code the recompiler writes and not on single functions.
+The GPU itself is nearly idle (under 1 ms of drawing per frame in Azahar): the cost is the
+CPU work of feeding it. Lowering the resolution would not help. The game's own time is
+spread over thousands of small functions with no hot spot.
 
 ## 4. What made it faster
 
@@ -95,7 +97,7 @@ Before those, still in place: draws batched by state (about 12,200 primitives in
 heaviest scene), all vertex transforms and most lighting on the GPU, the graphics thread on
 its own core.
 
-### Generated code (this version)
+### Generated code (`79423ad`)
 
 | Change | Effect |
 |---|---|
@@ -115,11 +117,25 @@ same random registers and memory, comparing registers, memory and every access i
 real difference. Three functions were reported and explained: fragments that expect a
 register set by the function before them.
 
+### This version
+
+| Change | Effect |
+|---|---|
+| guest registers live in C variables, and only those somebody reads are written back (`regflow.py`) | less memory traffic in every function |
+| the game does not wait for its picture to be drawn (`early_done` in `hw.c`), until now only on a New 3DS | opening 18 → 21 - 25, title 19 → 24 - 29 |
+| a picture that is left out is not prepared either, down to the models' matrices (`frame_skip.c`, `hle_lazy.c`) | crowded courses |
+| matrix functions in C (`hle_math.c`) | |
+| with the sound off, the sound library runs once per frame, in one step as long as the time that has passed | a fifth of its cost, and sounds end on time |
+| a scene opens once it is loaded | the slow first seconds are behind the black screen |
+
+The sound library's step has to be as long as the real time. Counted as 3 ms, every sound
+lasted several times too long, and the game seemed frozen after "Select Players", where it
+waits for one to end.
+
 ## 5. Closed ideas: do not try again
 
 | Idea | Why not |
 |---|---|
-| guest registers in C variables | 452 → 450 instructions on the test kernels: `restrict` already gives the compiler that |
 | dropping the second half of single-precision results (`ps1`) | the real CPU writes both halves; dropping it is a bug, not a saving |
 | storing the two halves side by side | byte-identical code |
 | `-O3`, `-fno-trapping-math`, `-fno-math-errno`, `-fno-signed-zeros`, `-fipa-pta`, a branch hint on `rt_poll` | identical code |
@@ -127,9 +143,12 @@ register set by the function before them.
 | removing the profiling timestamps | 5 times *slower* in Azahar, which switches threads there |
 | rendering at a lower resolution | the GPU is waiting already |
 | doing the last CPU vertex transforms on the GPU | taking 4,646 primitives a frame to zero gave 1.0 → 1.1 fps |
-| letting the game go on while graphics finishes the frame before | no gain on the title screen: graphics is the slower one and the game waits for it anyway |
-| a 4 MB model cache on the Old 3DS | coloured noise over the scene from the world map on, cause unknown; 2 MB is clean |
+| a 4 MB model cache on the Old 3DS | coloured noise over the scene from the world map on, cause unknown; 3.5 MB is clean in every scene tried |
 | 96 MB of memory on the Old 3DS | the HOME Menu crashes and takes the console with it; no emulator shows it |
+
+Two ideas have left this list. Keeping registers in C variables gains nothing one function
+at a time, but does over the whole program. Letting the game run ahead of graphics gained
+nothing while graphics took twice as long as the game, and does now that they are close.
 
 `-Os` for the generated code used to be in this list, on the evidence of small kernels. On
 the whole program it is what the build uses: the Old 3DS needs the memory.
@@ -150,7 +169,7 @@ free then, but in small pieces.
 ## 7. Known problems
 
 - A 128x128 texture can fail to load while a course starts; it is loaded a moment later.
-- The coloured noise with a model cache over 2 MB (see §5) is avoided, not understood.
+- The coloured noise with a model cache of 4 MB (see §5) is avoided, not understood.
 - On a New 3DS one 1024x1024 texture finds no memory while course 1-1 loads; no picture showed
   anything missing.
 - Sound on the 3DS has never been tested on a console.
@@ -158,16 +177,13 @@ free then, but in small pieces.
 
 ## 8. What is next
 
-1. **Measure the map and course 1-1 on a real Old 3DS**, and keep the console's `log.txt`:
-   it says which of the two threads is the limit there. Everything below depends on it.
-2. **The graphics thread**, the limit on the title screen and on the map (the game waits
-   for it 60% of the time there): find what its 50 ms are
-   made of. `gx_profile` does not show it, it samples the functions of the game: this needs
-   timers in the graphics code, read on the console.
-3. **Memory order of the code**: put the functions that run every frame next to each other,
-   for the small instruction cache. Azahar cannot show the gain; it needs a list of hot
-   functions and a console.
-4. **Native versions** of the matrix functions the scene graph calls the most.
+1. **Measure this version on a real Old 3DS**, and keep the console's `log.txt`: the `[step]`
+   lines say whether the game or graphics is the limit there. Everything below depends on it.
+2. **The graphics thread**: find what its time is made of. `gx_profile` does not show it, it
+   samples the functions of the game: this needs timers in the graphics code, read on the
+   console.
+3. **Memory order of the code** (`config/func_order.ld`): Azahar cannot show the gain, it
+   needs the console.
 
 60 fps is not a realistic goal for either console, and the Old 3DS will stay far from full
 speed.

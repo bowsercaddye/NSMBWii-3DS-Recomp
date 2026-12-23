@@ -53,6 +53,12 @@ AccessControlInfo:
   RunnableOnSleep               : false
   SpecialMemoryArrange          : true
   CanAccessCore2                : true
+  # the sound driver works in these: without them the first sound faults
+  MemoryMapping:
+    - 0x1f000000-0x1f5fffff:r        # VRAM
+  IORegisterMapping:
+    - 1ff00000-1ff7ffff              # DSP memory
+
   SystemCallAccess:
     ControlMemory: 1
     QueryMemory: 2

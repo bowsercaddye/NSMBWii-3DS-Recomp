@@ -1,4 +1,6 @@
 #pragma once
+#include <stdint.h>
+uint32_t rt_guest_sp(void);          /* the running guest thread's r1, for profiling */
 #include "ppc_context.h"
 
 #define REL_BASE 0x93400000u
@@ -12,8 +14,15 @@
 extern uint8_t *g_mem1, *g_mem2;
 
 #if defined(_MSC_VER)
+#include <intrin.h>
 #define RT_NORETURN __declspec(noreturn)
 #define RT_PRINTF(a, b)
+/* the few of GCC's atomics the runtime uses, on 32-bit values */
+#define __ATOMIC_SEQ_CST 0
+#define __sync_synchronize() _mm_mfence()
+#define __atomic_add_fetch(p, n, o) (_InterlockedExchangeAdd((volatile long *)(p), (n)) + (n))
+#define __atomic_sub_fetch(p, n, o) (_InterlockedExchangeAdd((volatile long *)(p), -(n)) - (n))
+#define __atomic_load_n(p, o) _InterlockedOr((volatile long *)(p), 0)
 #else
 #define RT_NORETURN __attribute__((noreturn))
 #define RT_PRINTF(a, b) __attribute__((format(printf, a, b)))
@@ -29,6 +38,16 @@ void guest_read(void *dst, uint32_t addr, uint32_t len);
 /* iso.c: unencrypted Wii disc image, game partition */
 int iso_open(const char *path);
 int iso_read(uint64_t part_offset, void *dst, uint32_t len);   /* partition-relative */
+/* Which part of the opening the game last loaded files for. */
+enum { OPENING_BOOT, OPENING_TITLE, OPENING_MOVIE, OPENING_MAP };
+extern volatile int g_opening;
+void iso_watch(uint64_t off, uint32_t len, int part);           /* reads there set g_opening */
+enum { ISO_PICTURE_FONT = 100 };                                /* ... or are patched */
+#define PICTURE_FONT_SIZE 262568u
+uint8_t port_splash(int x, int y);                              /* port_art.c */
+void port_patch_font(uint32_t off, uint8_t *p, uint32_t len);
+uint32_t iso_open_course(const char *path);                     /* its size, 0 without one */
+#define ISO_COURSE_OFFSET 0x3C0000000ull                        /* where iso_read serves it */
 int iso_read_raw(uint64_t disc_offset, void *dst, uint32_t len);
 /* sound_3ds.c: samples read from the disc when first played */
 int samples_skip(uint64_t off, uint32_t guest, const uint8_t *data, uint32_t n);
@@ -61,9 +80,26 @@ uint64_t rt_guest_to_real_us(uint64_t guest);
 void rt_time_adapt(void);
 /* coarse time accounting per subsystem (3DS builds; logged every 120 frames) */
 /* PROF_RINGFULL and PROF_GXSYNC are the two places the guest thread blocks on
- * the GX thread. Without them that time falls into the "game+rest" residual,
+ * the GX thread. Without them that time falls into the guest's residual,
  * which makes the game look expensive when it is only waiting -- and they are
- * what says whether core 0 or core 2 is the critical path. */
+ * what says whether core 0 or core 2 is the critical path.
+ *
+ * Which thread each bucket is charged to matters, because the two run at the
+ * same time and a percentage only means anything against one thread's wall
+ * clock:
+ *   core 0, the guest:    PROF_AUDIO, PROF_IDLE, PROF_RINGFULL, PROF_GXSYNC
+ *   core 2, the renderer: PROF_TL, PROF_SUBMIT, PROF_TEX, PROF_GPUWAIT
+ * PROF_TEX is a part of PROF_SUBMIT, not a bucket beside it.
+ *
+ * There is deliberately no bucket for the write-gather pipe. One was tried:
+ * plat_time_us is an SVC and costs more than the few dozen instructions of
+ * fifo_put, so sampling one call in 256 and scaling reported that path as
+ * 93% of core 0 where game code was 87%, with one window at 481%. A section
+ * too short to bracket has to be weighed by cutting it and watching the
+ * frame rate, not by timing it from the inside. rt_prof_frame
+ * reports the two threads on two lines for this reason; the single line it
+ * used to print subtracted core 2's time from core 0's wall clock and
+ * reported a "game+rest" of -31%. */
 enum { PROF_TL, PROF_SUBMIT, PROF_TEX, PROF_AUDIO, PROF_GPUWAIT, PROF_IDLE,
        PROF_RINGFULL, PROF_GXSYNC, PROF_SLOTS };
 #ifdef __3DS__
@@ -104,12 +140,27 @@ int rt_debug_num(const char *name, int def);
 void rt_crash_report(void (*out)(const char *line));
 /* 3DS hang/crash reports: where the graphics backend is, and frames shown */
 extern volatile uint32_t g_gfx_stage, g_progress;
+/* g_progress counts logical frames, drawn or skipped. g_frames_drawn counts
+ * only those a picture was actually produced for, which is what the player
+ * sees. Reporting g_progress alone overstates the visible frame rate by the
+ * reciprocal of the drawn fraction -- threefold under the default pacing,
+ * which draws one frame in three. */
+extern volatile uint32_t g_frames_drawn;
+/* sound mixing beside the game (aud_worker.c) */
+enum { AUD_LIST, AUD_REVERB, AUD_DELAY };
+void aud_give(int kind, uint32_t fx, const uint32_t *buf);
+int aud_async(void);
+uint32_t aud_lists_done(void);
+void aud_drain(void);
+
 void rt_raise(void);               /* something became deliverable */
 
 /* hw.c: hardware registers */
 void hw_init(void);
 void hw_update(void);              /* time-driven devices (VI retrace) */
 int hw_external_pending(void);     /* PI cause & mask */
+void hw_state_log(void);           /* PE/PI/ring state, for a stall report */
+void rt_irq_log(void);             /* interrupt delivery state and counts */
 void gx_fifo_write8(uint8_t v);
 void gx_fifo_write16(uint16_t v);
 void gx_fifo_write32(uint32_t v);

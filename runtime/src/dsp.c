@@ -27,8 +27,13 @@
 #define CSR_DSPINTMSK 0x0100
 #define CSR_INT_BITS  (CSR_AIDINT | CSR_ARINT | CSR_DSPINT)
 
-void ax_process_cmdlist(uint32_t addr);   /* ax_hle.c */
-int audio_off(void);                      /* defined above dsp_update */
+#ifdef __3DS__
+#define ON_CONSOLE 1
+#else
+#define ON_CONSOLE 0
+#endif
+
+int dsp_audio_off(void);                  /* defined above dsp_update; ax_hle.c asks too */
 
 enum { DSP_OFF, DSP_ROM, DSP_UCODE };
 enum { AX_WAIT_SIZE, AX_WAIT_ADDR, AX_WAIT_TASK };
@@ -65,10 +70,31 @@ void dsp_push_mail(uint32_t m, int interrupt)
     }
 }
 
+/* What the mixer has to say is kept until its list is done: it may be running
+ * on another core. */
+static volatile uint32_t s_syncs;
+static uint32_t s_lists_given, s_lists_seen;
+
+void dsp_ax_sync(void) { s_syncs++; }
+
+static void list_finished(void)
+{
+    if (s_lists_seen == s_lists_given || aud_lists_done() != s_lists_given)
+        return;
+    __sync_synchronize();
+    s_lists_seen = s_lists_given;
+    for (; s_syncs; s_syncs--)
+        dsp_push_mail(0xDCD10004, 1);          /* DSP_SYNC */
+    dsp_push_mail(0xDCD10002, 1);              /* DSP_YIELD: frame done */
+}
+
 static int out_pending(void) { return s_out_head != s_out_tail; }
 
 static void dsp_reset(void)
 {
+    aud_drain();
+    s_lists_seen = s_lists_given;
+    s_syncs = 0;
     s_out_head = s_out_tail = 0;
     s_in_count = 0;
     s_ax_state = AX_WAIT_SIZE;
@@ -103,9 +129,10 @@ static void received_mail(uint32_t m)
          * it also advances the voice state the guest reads back, and the game
          * waits on that: skipping it left the attract demo stuck in light
          * scenes (2,480 primitives a frame against 12,350 with it). */
-        ax_process_cmdlist(m);
-        dsp_push_mail(0xDCD10002, 1);          /* DSP_YIELD: frame done */
         s_ax_state = AX_WAIT_TASK;
+        s_lists_given++;
+        aud_give(AUD_LIST, m, NULL);
+        list_finished();
         break;
     case AX_WAIT_TASK:
         switch (m | 0xCDD10000u) {
@@ -120,6 +147,8 @@ static void received_mail(uint32_t m)
             s_ax_state = AX_WAIT_SIZE;
             break;
         }
+        if (!ON_CONSOLE)
+            rt_raise();                        /* the next block may be due: dsp_update */
         break;
     }
 }
@@ -209,16 +238,32 @@ int dsp_interrupt_pending(void)
 
 /* ------------------------------------------------------------- AI DMA */
 
-/* Muted: a file named "mute" in sdmc:/3ds/nsmbw/. The channel swap, peak meter
- * and host submit below are skipped and the voices not worked out. Everything
- * the guest can observe still runs -- the AX command list in ax_hle.c and the
- * AI completion interrupt in dsp_update -- because the game waits on both, and
- * cutting either one hangs it (see the notes at each). */
-int audio_off(void)
+/* Sound off: how many of its 3 ms turns the sound library does in one. Its
+ * clock is an argument of the three routines wrapped here -- the tempo of a
+ * sequence, the envelope and the vibrato of a note -- and process_voice in
+ * ax_hle.c moves the samples on by as much. */
+uint32_t g_aud_ticks = 1;
+void snd_Clock(PPCContext *c, void (*orig)(PPCContext *))
+{
+    c->r[4] *= g_aud_ticks;
+    orig(c);
+}
+
+/* With a file named "no_audio" in sdmc:/3ds/nsmbw/, or with nothing to play
+ * it on (no dspfirm.cdc), sound is off: the channel swap, peak meter and host
+ * submit below are skipped, so nothing is audible. Everything the guest can
+ * observe still runs -- the AX command list in ax_hle.c and the AI completion
+ * interrupt in dsp_update -- because the game waits on both, and cutting
+ * either one hangs it (see the notes at each). That leaves this worth only a
+ * few per cent, not the 15% first measured at a 300% clock when the interrupt
+ * was suppressed too. */
+int dsp_audio_off(void)
 {
     static int v = -1;
     if (v < 0)
-        v = rt_debug_flag("mute");
+        /* Old 3DS: playing in real time costs it too much of its one core. A
+         * file "enable_audio" tries it all the same. */
+        v = (g_old3ds && !rt_debug_flag("enable_audio")) || rt_debug_flag("no_audio") || !plat_audio_init();
     return v;
 }
 
@@ -229,23 +274,29 @@ int audio_off(void)
  * request bit and return. `at` is where each keeps those bits. */
 static void aux_effect(PPCContext *c, void (*orig)(PPCContext *), uint32_t at)
 {
-#ifndef __3DS__
-    if (!audio_off()) {
+    if (!dsp_audio_off() && !g_old3ds) {     /* too much for an Old 3DS */
         orig(c);
         return;
     }
-#endif
-    (void)orig;
     uint32_t busy = ld32(c->r[4] + at);
     if (busy)
         st32(c->r[4] + at, busy & ~2u);
 }
-void snd_ReverbHi(PPCContext *c, void (*orig)(PPCContext *))  { aux_effect(c, orig, 268); }
-void snd_ReverbStd(PPCContext *c, void (*orig)(PPCContext *)) { aux_effect(c, orig, 316); }
-void snd_Delay(PPCContext *c, void (*orig)(PPCContext *))     { aux_effect(c, orig, 52); }
+/* heard: natively, on the mixer's core (aux_fx.c) */
+void hle_ReverbProcess(PPCContext *c);
+void hle_DelayProcess(PPCContext *c);
+void snd_ReverbHi(PPCContext *c, void (*orig)(PPCContext *))  { (void)orig; aux_effect(c, hle_ReverbProcess, 268); }
+void snd_ReverbStd(PPCContext *c, void (*orig)(PPCContext *))
+{
+    if (!dsp_audio_off())
+        aud_drain();
+    aux_effect(c, orig, 316);
+}
+void snd_Delay(PPCContext *c, void (*orig)(PPCContext *))     { (void)orig; aux_effect(c, hle_DelayProcess, 52); }
 
 void dsp_update(void)
 {
+    list_finished();
     if (!(s_dma_ctrl & 0x8000))
         return;
     uint64_t now = rt_time_us();
@@ -256,23 +307,45 @@ void dsp_update(void)
     uint64_t period = (uint64_t)samples * 1000000 / 32000;
     if (!period)
         period = 5000;
-    s_next_aid_us += period;
-    if (s_next_aid_us < now)                            /* fell behind: don't burst */
+    if (!dsp_audio_off()) {
+        /* Heard, a block may come late but none may be left out: those that
+         * fell due while the game was busy follow one another as soon as it is
+         * done with each. The queue on the host decides the pace in the end:
+         * a little faster while it is short, slower while it is long. */
+        static uint64_t s_free_us;           /* since when the last block is done with */
+        if ((s_csr & CSR_AIDINT) || s_ax_state != AX_WAIT_SIZE) {
+            s_free_us = 0;
+            return;
+        }
+        /* the game gets a turn between any two, however late the sound is; a
+         * PC has the time, and may not look here again for a whole frame */
+        if (!s_free_us)
+            s_free_us = now;
+        if (ON_CONSOLE && now - s_free_us < 500)
+            return;
+        s_free_us = 0;
+        int queued = plat_audio_queued();
+        if (queued >= 0)
+            period = queued < 2048 ? period - period / 50 : queued > 4096 ? period + period / 50 : period;
+        s_next_aid_us += period;
+        if (s_next_aid_us + 100000 < now)
+            s_next_aid_us = now - 100000;
+    } else if ((s_next_aid_us += period) < now)                            /* fell behind: don't burst */
         s_next_aid_us = now + period;
     /* play the current buffer, then latch the (possibly new) start address */
     uint32_t addr = ((uint32_t)s_dma_hi << 16 | s_dma_lo) & 0x03FFFFE0u;
-    if (!audio_off() && len && len <= 0x4000) {
+    if (!dsp_audio_off() && len && len <= 0x4000) {
         /* the AI plays (right, left) pairs; the host wants (left, right) */
         static uint8_t lr[0x4000];
-        const uint8_t *src = (const uint8_t *)guest_ptr(addr | 0x80000000u);
+        const uint32_t *src = (const uint32_t *)guest_ptr(addr | 0x80000000u);
         for (uint32_t i = 0; i < samples; i++) {
-            memcpy(lr + i * 4, src + i * 4 + 2, 2);
-            memcpy(lr + i * 4 + 2, src + i * 4, 2);
+            uint32_t v = src[i] << 16 | src[i] >> 16;
+            memcpy(lr + i * 4, &v, 4);
         }
         plat_audio_submit(lr, samples);
         /* peak meter for debugging (NSMBW_DEBUG_DSP) */
         static int peak, blocks;
-        for (uint32_t i = 0; i < samples * 2; i++) {
+        for (uint32_t i = 0; s_debug > 0 && i < samples * 2; i++) {
             int v = (int16_t)(lr[i * 2] << 8 | lr[i * 2 + 1]);
             if (v < 0) v = -v;
             if (v > peak) peak = v;
@@ -281,6 +354,89 @@ void dsp_update(void)
             if (s_debug > 0)
                 rt_log("[audio] peak %d over %d blocks", peak, blocks);
             peak = blocks = 0;
+        }
+    }
+    /* Keep audio and video in the proportion the game was written for.
+     *
+     * The AI completion interrupt is paced from the guest clock, and the
+     * guest's own sound thread runs on it: nw4r::snd and the AX library,
+     * recompiled PowerPC, counted in "game+rest" rather than in the audio
+     * slice of the [prof] line. On the console that interrupt lands about
+     * every 3 ms against a 16.7 ms video frame, so the sound library runs
+     * five or six times per frame drawn.
+     *
+     * Here the renderer manages a few frames a second while the AI keeps
+     * firing at its own rate, so the ratio ran to about fifty audio frames
+     * per video frame -- nine times the console's, none of it audible with
+     * the output off. Measured by stretching the period eightfold: the same
+     * scene reached presented frame 600 in 58 s instead of 94, and 1800
+     * frames came up in the time the uncapped build took to reach 600.
+     * The cap itself, on the same scene: presented frame 1500 came up in
+     * 188 s where the uncapped build managed about 600 in 200 s, and the
+     * adaptive guest clock in hle_os.c climbed 80 -> 92 -> 100% instead of
+     * sagging to 51-67%, so the game runs at its proper speed as well as
+     * drawing more often. Audio fell from 7-8% of the frame to 1%.
+     *
+     * Capping the ratio is better than stretching the period, because it is
+     * the ratio the game sequences on: a sound then lasts the number of
+     * video frames it was written to last, whatever the frame rate.
+     *
+     * The escape hatch matters. A loading screen presents no frames at all,
+     * and the game does wait on sounds there, so a cap keyed on presented
+     * frames alone would hold the interrupt back for as long as the load
+     * ran. After a second with nothing drawn, video is plainly not the
+     * thing to be in proportion with, and the cap lifts. */
+    {
+        /* One video frame's worth, worked out from the period the game asked
+         * for rather than from a constant: the AX frame is 3 ms on this title,
+         * but the buffer length is the game's to choose and a 5 ms frame wants
+         * a cap of three, not six. aud_per_frame overrides it for measuring;
+         * lower is faster and more slurred, and 2 bought about another 20%. */
+        uint32_t cap = (uint32_t)(16683 / period);
+        /* That derived cap keeps the console's audio-to-video ratio, which
+         * is right when anyone can hear the result. In this build the output
+         * is muted, so the only reason to run the sound library at all is
+         * that the game waits on it. One turn per video frame is enough for
+         * that, and at the derived cap the sound library was still the
+         * largest single cost in the guest profile: 15.6% of samples against
+         * 2.0% at one. That turn has to stand for all the time since the
+         * last, though (g_aud_ticks): counted as 3 ms it made every sound
+         * last five times as long, and the game does wait for some of them:
+         * after "Select Players", for one. */
+        if (dsp_audio_off())
+            cap = 1;
+        static int over = -1;
+        if (over < 0)
+            over = rt_debug_num("aud_per_frame", 0);
+        if (over > 0)
+            cap = (uint32_t)over;
+        if (cap < 1)
+            cap = 1;
+        /* heard, the queue above sets the pace, also while nothing is drawn */
+        if (dsp_audio_off() || over > 0) {
+            static uint32_t frame, used;
+            static uint64_t last_real;
+            uint64_t real = plat_time_us();
+            if (frame != g_progress) {
+                frame = g_progress;
+                used = 0;
+            }
+            int brief = dsp_audio_off() && over <= 0;
+            if (used >= cap && real - last_real < (brief ? 50000u : 1000000u))
+                return;              /* this frame has had its share */
+            used++;
+            last_real = real;
+            if (brief) {
+                static uint64_t s_heard_us;
+                uint32_t n = (uint32_t)((now - s_heard_us) / period);
+                if (now < s_heard_us || n > 16) {
+                    n = 16;
+                    s_heard_us = now;
+                } else {
+                    s_heard_us += n * period;
+                }
+                g_aud_ticks = n ? n : 1;
+            }
         }
     }
     s_dma_cur = addr;

@@ -6,8 +6,10 @@
  * written. Registers with side effects are handled here. */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "runtime.h"
 #include "platform.h"
+#include "guest_ram.h"
 
 /* PI interrupt causes */
 #define PI_RSW      0x00000002u
@@ -88,7 +90,26 @@ void hw_update(void)
         gx_publish();
     dsp_update();
     uint64_t now = rt_time_us();
+    extern volatile int g_vi_hurry;      /* hle_main.c */
+    extern uint64_t g_vi_due_us;
+    static uint64_t s_last_retrace;
+    if (g_vi_due_us) {
+        /* The main loop is early for its next picture: the display is free
+         * for it at that time and not before. The game's other threads and
+         * the sound have the time until then. */
+        if (plat_time_us() < g_vi_due_us)
+            return;
+        g_vi_due_us = 0;
+        g_vi_hurry = 1;
+    }
+    /* The main loop is behind and waiting only for the display to be free.
+     * Nothing here scans out line by line, so the retrace it waits for can
+     * come now. The flag stays up until the main loop has its display: the
+     * wait is for two retraces, not one. */
+    if (g_vi_hurry && now < s_next_retrace_us && now - s_last_retrace >= 200)
+        s_next_retrace_us = now;
     if (now >= s_next_retrace_us) {
+        s_last_retrace = now;
         s_next_retrace_us += FRAME_US;
         if (s_next_retrace_us < now)       /* we fell behind: don't burst */
             s_next_retrace_us = now + FRAME_US;
@@ -289,6 +310,38 @@ void gx_sync(void)
     }
 }
 
+/* How far the GX thread is behind, in pictures. The main loop keeps it to one:
+ * more is only latency, and the game may reuse the memory a queued picture is
+ * still going to be drawn from. */
+static uint32_t s_picture_end[2];              /* ring position after the last two */
+
+void gx_picture_mark(void)
+{
+    gx_publish();
+    s_picture_end[0] = s_picture_end[1];
+    s_picture_end[1] = s_ring_wl;
+}
+
+int gx_pictures_behind(void)
+{
+    if (s_gx_threaded <= 0)
+        return 0;
+    uint32_t r = s_ring_r;
+    return ((int32_t)(s_picture_end[0] - r) > 0) + ((int32_t)(s_picture_end[1] - r) > 0);
+}
+
+/* MEMFreeToExpHeap(heap, block): a big block going back is a display list, a
+ * texture, a vertex buffer or a heap full of them, and what is queued may
+ * still draw from it. The hardware's fence is GXDrawDone, which is answered
+ * early here (see early_done), so the wait has to happen at this end. */
+void hook_heap_free(PPCContext *c, void (*orig)(PPCContext *))
+{
+    uint32_t p = c->r[4];
+    if (p && ld32(p - 12) >= 4096 && s_ring_r != s_ring_wl)
+        gx_sync();
+    orig(c);
+}
+
 /* May an idle guest's clock be moved on? Not while the graphics thread works
  * on a frame, once two retraces have passed since the last one: the guest is
  * waiting for that thread, and more retraces only make it more work. */
@@ -306,6 +359,26 @@ int hw_idle_skip_ok(void)
 static uint32_t s_cp_base, s_cp_end;    /* GP (read side) FIFO, from CP registers */
 static uint16_t s_cp_regs[0x40];
 
+/* GXDrawDone puts the main thread to sleep until everything queued is drawn, so
+ * the game and the renderer would take turns instead of running side by side.
+ * Its interrupt is therefore raised when the game writes the command, not when
+ * the GX thread gets to it; the main loop limits how far that can get ahead,
+ * and hook_heap_free keeps the memory. "no_early_done" turns it off. */
+static int s_early_pending;              /* interrupts raised ahead of the GX thread */
+static int s_bp_next;                    /* the byte before was the BP opcode */
+
+static void early_done(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = !rt_debug_flag("no_early_done");
+    if (!on || s_gx_threaded <= 0)
+        return;
+    __atomic_add_fetch(&s_early_pending, 1, __ATOMIC_SEQ_CST);
+    pe_set(0x8);
+    rt_raise();
+}
+
 /* BP writes with side effects, called by the command processor (gx.c) */
 void hw_bp_event(uint32_t reg, uint32_t val)
 {
@@ -313,6 +386,10 @@ void hw_bp_event(uint32_t reg, uint32_t val)
     case 0x45:                      /* PE_DONE: draw done -> finish interrupt */
         if (val & 2) {
             s_stat_draw_done++;
+            if (__atomic_load_n(&s_early_pending, __ATOMIC_SEQ_CST) > 0) {
+                __atomic_sub_fetch(&s_early_pending, 1, __ATOMIC_SEQ_CST);
+                break;                   /* the game has had this one */
+            }
             pe_set(0x8);
             rt_raise();
         }
@@ -392,6 +469,7 @@ static void wg_refill(void)
 
 void gx_fifo_write8(uint8_t v)
 {
+    s_bp_next = v == 0x61;
     WG_FAST(1, uint8_t, v)
     fifo_put(&v, 1);
     wg_refill();
@@ -399,13 +477,40 @@ void gx_fifo_write8(uint8_t v)
 
 void gx_fifo_write16(uint16_t v)
 {
+    s_bp_next = 0;
     WG_FAST(2, uint16_t, bswap16(v))
     uint8_t b[2] = {(uint8_t)(v >> 8), (uint8_t)v};
     fifo_put(b, 2);
     wg_refill();
 }
 
+/* a whole matrix or quad at once, for hle_math.c */
+void gx_fifo_write_block(const uint8_t *b, uint32_t n)
+{
+    s_bp_next = 0;
+    if (s_wg_room >= n) {                /* wg_refill() kept it clear of every end */
+        memcpy(s_ring + s_ring_wl % RING_SIZE, b, n);
+        s_ring_wl += n;
+        s_fifo_wptr += n;
+        s_stat_gx_bytes += n;
+        s_wg_room -= n;
+        return;
+    }
+    fifo_put(b, n);
+    wg_refill();
+}
+
+static void fifo_word(uint32_t v);
 void gx_fifo_write32(uint32_t v)
+{
+    int done = s_bp_next && v >> 24 == 0x45 && (v & 2) && gp_linked();
+    s_bp_next = 0;
+    fifo_word(v);
+    if (done)
+        early_done();
+}
+
+static void fifo_word(uint32_t v)
 {
     WG_FAST(4, uint32_t, bswap32(v))
     uint8_t b[4] = {(uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v};

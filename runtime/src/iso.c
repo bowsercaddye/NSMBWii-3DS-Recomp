@@ -27,7 +27,55 @@ int iso_read_raw(uint64_t off, void *dst, uint32_t len)
     return 0;
 }
 
-int iso_read(uint64_t off, void *dst, uint32_t len) { return iso_read_raw(s_part_data + off, dst, len); }
+volatile int g_opening;
+static struct { uint64_t off; uint32_t len; int part; } s_watch[24];
+static int s_nwatch;
+
+void iso_watch(uint64_t off, uint32_t len, int part)
+{
+    if (s_nwatch == 24)
+        return;
+    s_watch[s_nwatch].off = off;
+    s_watch[s_nwatch].len = len;
+    s_watch[s_nwatch++].part = part;
+}
+
+/* The replacement course, see replace_course in loader.c. */
+static FILE *s_course;
+
+uint32_t iso_open_course(const char *path)
+{
+    s_course = fopen(path, "rb");
+    if (!s_course)
+        return 0;
+    fseek(s_course, 0, SEEK_END);
+    return (uint32_t)ftell(s_course);
+}
+
+int iso_read(uint64_t off, void *dst, uint32_t len)
+{
+    for (int i = 0; i < s_nwatch; i++)
+        if (off < s_watch[i].off + s_watch[i].len && s_watch[i].off < off + len && s_watch[i].part != ISO_PICTURE_FONT &&
+            g_opening != s_watch[i].part) {
+            g_opening = s_watch[i].part;
+            rt_log("[opening] part %d", g_opening);
+        }
+    if (s_course && off >= ISO_COURSE_OFFSET) {
+        fseek(s_course, (long)(off - ISO_COURSE_OFFSET), SEEK_SET);
+        size_t got = fread(dst, 1, len, s_course);
+        memset((uint8_t *)dst + got, 0, len - got);
+        return 0;
+    }
+    int r = iso_read_raw(s_part_data + off, dst, len);
+    for (int i = 0; i < s_nwatch && !r; i++) {
+        uint64_t f = s_watch[i].off;
+        if (s_watch[i].part != ISO_PICTURE_FONT || off >= f + s_watch[i].len || f >= off + len)
+            continue;
+        uint32_t lead = off < f ? (uint32_t)(f - off) : 0;
+        port_patch_font(off < f ? 0 : (uint32_t)(off - f), (uint8_t *)dst + lead, len - lead);
+    }
+    return r;
+}
 
 uint64_t iso_partition_offset(void) { return s_part_data; }
 

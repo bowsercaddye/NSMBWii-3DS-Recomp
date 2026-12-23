@@ -55,9 +55,9 @@ for c in python python3 py; do command -v "$c" >/dev/null 2>&1 && { PY=$c; break
 [ -n "$PY" ] || die "no python on PATH; install Python 3.10+ and reopen the shell"
 
 # --- 0. makerom, which packs the .cxi ----------------------------------------
-# A third-party tool, so it is not in this repository. Every dependency is
-# vendored in its source tree, so a shallow clone and a plain make is enough --
-# no submodules, no package manager.
+# The Windows program is in the repository. Should it be missing, every
+# dependency is vendored in its source tree, so a shallow clone and a plain
+# make is enough -- no submodules, no package manager.
 if [ ! -f tools/bin/makerom.exe ]; then
     say "building makerom"
     command -v git >/dev/null 2>&1 || die "no git on PATH"

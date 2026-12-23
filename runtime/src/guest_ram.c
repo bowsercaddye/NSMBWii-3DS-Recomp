@@ -257,7 +257,7 @@ PLAIN(ram_FrmCreate) PLAIN(ram_FrmAlloc) PLAIN(ram_FrmRecord) PLAIN(ram_FrmFree)
 PLAIN(ram_memset) PLAIN(ram_NoTouch)
 #else
 
-int audio_off(void);                       /* dsp.c */
+int dsp_audio_off(void);                   /* dsp.c */
 
 /* a block that will hold a child heap: back its header only, the child's own
  * allocations back the rest */
@@ -298,7 +298,7 @@ void ram_ChildHeap(PPCContext *c, orig_t orig)
      * heap will do: the sound archive cannot load its banks, and the player
      * treats every sound as unavailable. r31 is the caller's copy of the size,
      * handed to the sound player right after. */
-    if (g_old3ds && audio_off() && c->lr == 0x80069758u && c->r[31] == 0x00D00000u) {
+    if (g_old3ds && dsp_audio_off() && c->lr == 0x80069758u && c->r[31] == 0x00D00000u) {
         c->r[31] = 0x00180000u;
         c->r[3] = 0x00181000u;
     }

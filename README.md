@@ -19,6 +19,17 @@ and compiled for the console's own processor, no emulator involved.*
 > generated code, `rel_image.bin`, `.cia`/`.cxi` files) stays on your computer and
 > **must not be shared**.
 
+<div align="center">
+
+| | |
+|---|---|
+| <img src="docs/images/title.jpg" width="400" alt="Title screen"> | <img src="docs/images/birthday.jpg" width="400" alt="Princess Peach's birthday, in the opening"> |
+| <img src="docs/images/map.jpg" width="400" alt="World 1 map"> | <img src="docs/images/course.jpg" width="400" alt="Course 1-1"> |
+
+*Pictures from the Windows version. The 3DS draws the same scenes at 400x240.*
+
+</div>
+
 ---
 
 ## What works
@@ -29,24 +40,24 @@ and compiled for the console's own processor, no emulator involved.*
 | World map and levels | ✅ 60 fps | ⚠️ slow | 🐢 very slow |
 | Graphics | ✅ | ✅ mostly | ✅ mostly, smaller textures |
 | 16:9 picture | ✅ | ✅ | ✅ |
-| Sound | ✅ | ⚠️ off by default, untested | ❌ |
+| Sound | ✅ | ⚠️ on, needs `dspfirm.cdc` | ❌ off, too slow |
 | Save data | ✅ | ✅ | ✅ |
 
 The 3DS version is **one `.cia` for every model**: it sees at start which console it is on.
 
 **How fast is it on a 3DS?**
 
-Not fast enough yet. Frames per second:
+Not fast enough yet on an Old one. Pictures per second:
 
 | | Title screen | World 1 map | Course 1-1 |
 |---|---|---|---|
-| **Old 3DS, real console** | **5 - 7** | not measured | not measured |
-| Old 3DS, in the Azahar emulator | 18 | 10 - 11 | 23 - 29 |
-| New 3DS, in the Azahar emulator | 47 - 57 | 55 - 57 | 55 - 57 |
+| Old 3DS, real console, **the version before this one** | 5 - 7 | 4 - 5 | 6 |
+| Old 3DS, this version, in the Azahar emulator | 24 - 29 | 21 - 41 | 35 - 50 |
+| New 3DS, this version with sound, in the Azahar emulator | 50 | 50 | 40 - 50 |
 
 **A real console is slower than the emulator**, which does not count the time spent waiting
-for memory: about three times slower on an Old 3DS. The version before this one ran the
-title screen at 3.5 fps on the console. Nothing has been measured on a real New 3DS yet.
+for memory: about three times slower on an Old 3DS. This version has not been measured on a
+console yet, and nothing has been measured on a real New 3DS.
 
 Where the time goes and what comes next is in the
 [performance report](docs/3DS_PERFORMANCE_REPORT.md).
@@ -73,7 +84,7 @@ make cia                                          #    ...or for the 3DS (devkit
 ## Where the files go
 
 **3DS**: install `nsmbw3ds.cia` with FBI, and put the game data on the SD card. It stays
-there: after an update only the `.cia` (~23 MB) has to be installed again.
+there: after an update only the `.cia` (~12 MB) has to be installed again.
 
 ```
 SD:/3ds/nsmbw/
@@ -118,7 +129,8 @@ An empty file with one of these names in `SD:/3ds/nsmbw/`:
 | `map_anim` | moving bushes, water and flowers (slower) |
 | `aspect_4_3` | the old 4:3 layout |
 | `no_skip_intro` | watch the opening instead of skipping it |
-| `enable_audio` | sound, on a New 3DS with `SD:/3ds/dspfirm.cdc` (slower, untested) |
+| `no_audio` | no sound. It is on by default on a New 3DS, with `SD:/3ds/dspfirm.cdc` |
+| `fps_limit` | holds a number, 15 to 60: most pictures a second (default: no limit) |
 
 The full list is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#switches-on-the-3ds).
 
@@ -129,8 +141,8 @@ The full list is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#switches-on-the-3d
 
 It starts and draws the game, but it is far too slow to play, and it will stay well under
 full speed. The console gives a program 80 MB (with more, the HOME Menu crashes) and has a
-third of the clock of a New one, so there is no sound, and large textures are at half size
-and in 16-bit color.
+third of the clock of a New one, so the sound is off, and large textures are at half size
+and in 16-bit color. The file `enable_audio` turns the sound on, for an even slower game.
 </details>
 
 <details>
@@ -185,6 +197,7 @@ GPU), audio, disc, saves, Wii Remote. Technical details are in
 | | |
 |---|---|
 | [docs/BUILDING.md](docs/BUILDING.md) | building for Windows and 3DS, step by step |
+| [docs/GUIDA_CIA.md](docs/GUIDA_CIA.md) | 🇮🇹 the 3DS `.cia` in short, for players, in Italian |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | how it works, project layout, every option and debug switch |
 | [docs/3DS_PERFORMANCE_REPORT.md](docs/3DS_PERFORMANCE_REPORT.md) | where the 3DS time goes, what was done, what does not work, what is next |
 | [tools/lifter/README.md](tools/lifter/README.md) | testing a change to the generated code |
@@ -196,7 +209,8 @@ GPU), audio, disc, saves, Wii Remote. Technical details are in
 - [Dolphin](https://dolphin-emu.org/), for `totaldb.dsy` (GPL) and its documentation
   of the Wii hardware.
 - [devkitPro](https://devkitpro.org/), libctru and citro3d for the 3DS toolchain;
-  [Project_CTR](https://github.com/3DSGuy/Project_CTR) for makerom.
+  [Project_CTR](https://github.com/3DSGuy/Project_CTR) for makerom, included in
+  `tools/bin/` with [its licenses](tools/bin/makerom-LICENSES.txt).
 
 -claude codex has nothing on cc
 

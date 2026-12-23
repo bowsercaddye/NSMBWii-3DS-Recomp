@@ -32,7 +32,12 @@ left are in [3DS_PERFORMANCE_REPORT.md](3DS_PERFORMANCE_REPORT.md).
   core, and drawn with citro3d on the 3DS and OpenGL on the PC (which also has a software
   renderer, as a reference).
 - **Audio**: the DSP is not executed; AX command lists are interpreted in C and the result
-  goes to the host's audio.
+  goes to the host's audio. With the sound off the game's sound library still runs, because
+  the game waits for some sounds to end, but once per frame, in one step as long as the
+  time that has passed.
+- **Pictures**: when the console is late the game goes on without drawing some of them, and
+  leaves out the work that only a picture needs (`frame_skip.c`, `hle_lazy.c`). A new scene
+  opens once what it needs is loaded.
 - **OS, IOS, disc**: replaced by native code. The disc is read straight from the ISO; the
   NAND (saves) is a folder on the host.
 
@@ -41,8 +46,9 @@ left are in [3DS_PERFORMANCE_REPORT.md](3DS_PERFORMANCE_REPORT.md).
 `recomp/` reads the executable and the RELs, finds the functions (`analyze.py`),
 translates each (`lift.py`) and then looks at all of them together (`crflow.py`).
 
-- **Registers** stay in `PPCContext`. The pointer is `restrict`, so the compiler keeps
-  them in ARM registers by itself.
+- **Registers**: `regflow.py` follows them through the whole program. A function keeps its
+  registers in C variables, and writes back to `PPCContext` only what its callers or the
+  functions it calls read.
 - **Condition register**: a PowerPC compare writes four bits and the branch after it reads
   one. `crflow.py` follows each bit through the whole program, calls and returns included,
   and only the bits something reads are computed, in C variables. The carry is handled in
@@ -84,8 +90,9 @@ One program. At start it looks at how much memory it got (`platform_3ds.c`, `g_o
 | Clock | 268 MHz | 804 MHz, second level cache |
 | Graphics thread | core 1, shared with the system | core 2 |
 | Large textures | up to 256 pixels, 16 bit | up to 512 pixels, 32 bit |
-| Model cache | 2 MB | 10 MB |
-| Sound | never | with the `enable_audio` file |
+| Model cache | 3.5 MB | 10 MB |
+| Steps of the game per picture | one, pictures are skipped when late | as many as are due |
+| Sound | off; `enable_audio` tries it | on, with `dspfirm.cdc`; `no_audio` turns it off |
 
 ## Layout
 
@@ -96,6 +103,7 @@ One program. At start it looks at how much memory it got (`platform_3ds.c`, `g_o
 | `recomp/ppc.py` | PowerPC instruction decoding |
 | `recomp/lift.py` | PowerPC (Gekko/Broadway, paired singles included) → C |
 | `recomp/crflow.py` | which condition bits and carries are read, over the whole program |
+| `recomp/regflow.py` | which registers each function reads and changes, over the whole program |
 | `recomp/symbols.py` | community symbol maps (PAL v1) converted to USA rev 2 |
 | `recomp/sigdb.py` | SDK function recognition with Dolphin's signature database |
 | `config/symbols.txt` | functions identified by hand (with the evidence) |
@@ -106,6 +114,9 @@ One program. At start it looks at how much memory it got (`platform_3ds.c`, `g_o
 | `runtime/src/hle_os.c` | threads, contexts, interrupts, guest clock, debug switches |
 | `runtime/src/hle_ios.c`, `iso.c` | IOS: disc, NAND, ES, STM |
 | `runtime/src/hle_input.c` | Wii Remote (KPAD/WPAD) from host input; skipping the intro |
+| `runtime/src/hle_main.c` | the main loop: steps of the game and pictures |
+| `runtime/src/hle_math.c`, `hle_lazy.c` | matrix functions in C; model work put off until a picture needs it |
+| `runtime/src/frame_skip.c` | pictures left out, scenes held until loaded |
 | `runtime/src/hle_rel.c` | `OSLink` onto the pre-relocated RELs |
 | `runtime/src/map_still.c` | the scenery that stands still on the 3DS |
 | `runtime/src/hw.c` | hardware registers: PI, VI, PE/CP, AI, EXI, the GX FIFO and its thread |
@@ -116,6 +127,8 @@ One program. At start it looks at how much memory it got (`platform_3ds.c`, `g_o
 | `runtime/src/vshader*.v.pica` | the 3DS vertex shaders (`_tl`: transform on the GPU) |
 | `runtime/src/gfx_gl.c`, `gfx_soft.c` | PC renderers: OpenGL 3.3 and software |
 | `runtime/src/dsp.c`, `ax_hle.c` | DSP mailbox and AI DMA; AX microcode in C |
+| `runtime/src/aud_worker.c`, `aux_fx.c` | the mixer on a core of its own; reverb and delay in C |
+| `runtime/src/sound_3ds.c` | sounds left out on the 3DS; samples read when first played |
 | `runtime/src/platform_*.c` | 3DS (libctru) and PC (Win32, with a watchdog and profiler) |
 | `tools/extract_disc.py` | extracts an **unencrypted** Wii disc image |
 | `tools/build_pc.py` | incremental PC build (`--trace` records function entries) |
@@ -137,7 +150,11 @@ have to exist, empty. Those marked *N* hold a number.
 |---|---|
 | `map_anim` | animate the map's scenery, the water and the flowers again |
 | `aspect_4_3` | the old 4:3 layout |
-| `enable_audio` | sound (New 3DS only, needs `dspfirm.cdc`) |
+| `no_audio` | no sound |
+| `enable_audio` | sound on an Old 3DS too (slower, needs `dspfirm.cdc`) |
+| `all_sounds` | also footsteps, wing beats and wind |
+| `fps_limit` *N* | most pictures a second, 15 to 60 (default 60) |
+| `no_preload` | open a scene at once, and load while it plays |
 | `no_skip_intro` | do not skip the opening by itself |
 | `skip_intro` *N* | stop skipping it after N frames (3000) |
 | `frameskip` *N* | 1 draws every frame, N draws one in N; without it, automatic |
@@ -154,6 +171,10 @@ have to exist, empty. Those marked *N* hold a number.
 | `free_clock` | the guest's clock follows real time |
 | `no_sig_split`, `no_need_mask`, `no_narrow_load`, `no_rev_read`, `no_gpu_color_texgen` | the same for smaller ones |
 | `cpu_tl` | all vertices transformed by the CPU |
+| `calc_always`, `light_always` | models and light maps worked out at every step, drawn or not |
+| `one_step`, `max_steps` *N* | one step of the game per picture / at most N (New 3DS) |
+| `audio_sync` | mix the sound on the game's thread |
+| `no_early_done` | the game waits for the graphics of its own frame |
 | `gx_core0` | graphics on the game's core (Old 3DS) |
 | `gx_sync` | wait for the display at every frame, in case of tearing |
 
@@ -162,6 +183,8 @@ have to exist, empty. Those marked *N* hold a number.
 | File | Effect |
 |---|---|
 | `gx_profile` | list the busiest functions of the game every 10 s, by sampling. Only in a build made with `TRACE=1` |
+| `debug_panel` | frame rate and counters on the lower screen |
+| `aud_per_frame` *N* | N turns of the sound library per frame |
 | `vtx_stats`, `gx_dl_hash` | what kind of vertices and display lists go by |
 | `gx_skip_all`, `gx_skip_dl`, `gx_no_submit` | leave out a part of the work, to see its cost |
 | `gx_prim_budget`, `gx_keep_nth`, `gx_min_verts`, `gx_max_verts` *N* | leave out some primitives |
@@ -184,6 +207,8 @@ have to exist, empty. Those marked *N* hold a number.
 | `NSMBW_WATCHDOG=<sec>` | guest thread stacks, for `tools/stacks.py` |
 | `NSMBW_INPUT="vsync:mask,..."` | scripted input (16 = button 2, 512 = A) |
 | `NSMBW_MAX_FRAMES=<N>` | quit after N frames |
+| `NSMBW_SKIP=<N>`, `NSMBW_HOLD=<N>` | draw one picture in N / hold a new scene for N frames, as on the 3DS |
+| `NSMBW_FEW_SOUNDS=1`, `NSMBW_SAMPLES=1` | leave out sounds / read samples when played, as on the 3DS |
 | `NSMBW_GL_DEBUG=<bits>` | OpenGL: 1 no depth, 2 no EFB-copy textures, 4 no blend, 8 no alpha test, 16 log copies, 128 no culling |
 | `NSMBW_FTZ=1`, `NSMBW_SLOW_US=<us>` | emulate the 3DS's flush-to-zero / a slow host |
 | `NSMBW_DEBUG_GX`, `NSMBW_DEBUG_DI`, `NSMBW_DEBUG_DSP`, `NSMBW_TRACE_DEPTH` | subsystem logs |

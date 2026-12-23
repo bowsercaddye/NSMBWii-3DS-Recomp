@@ -11,27 +11,29 @@
 
 typedef void (*orig_t)(PPCContext *c);
 
-#ifdef __3DS__
-extern int g_gfx_skip_frame;
-/* decided when the last picture was finished, and the game has waited for that */
-static int skip_now(void) { return g_gfx_skip_frame; }
-#else
-/* test: NSMBW_SKIP=n draws one frame in n */
-static int skip_now(void)
+extern uint32_t g_paint_no;               /* hle_main.c */
+
+/* Is the picture that comes next one of them? */
+int skip_picture(void)
 {
+#ifdef __3DS__
+    extern int g_gfx_skip_frame;
+    /* decided when the last picture was finished, and the game has waited for that */
+    return g_gfx_skip_frame;
+#else
+    /* test: NSMBW_SKIP=n draws one picture in n */
     static int every = -1;
-    static uint32_t n;
     if (every < 0)
         every = getenv("NSMBW_SKIP") ? atoi(getenv("NSMBW_SKIP")) : 1;
-    return every > 1 && n++ % (uint32_t)every;
-}
+    return every > 1 && g_paint_no % (uint32_t)every;
 #endif
+}
 
 static int s_skip;
 
 void skip_Painter(PPCContext *c, orig_t orig)
 {
-    s_skip = skip_now();
+    s_skip = skip_picture();
     if (!s_skip)
         orig(c);
 }
@@ -89,7 +91,8 @@ void load_FaderCalc(PPCContext *c, orig_t orig)
 /* fManager_c::mainLoop */
 void load_MainLoop(PPCContext *c, orig_t orig)
 {
-    if (g_gfx_hold) {
+    extern int g_step_draws;              /* hle_main.c: a picture follows this step */
+    if (g_gfx_hold && g_step_draws) {
         uint32_t now = g_gfx_loads, made = now - s_hold_loads;
         s_hold_loads = now;
         s_hold_frames++;
