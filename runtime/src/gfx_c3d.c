@@ -2836,6 +2836,7 @@ static int s_thin_floor = 2;
 uint32_t g_gfx_prims_seen;            /* primitives offered this frame, dropped or not */
 uint32_t g_gfx_prims_slow;            /* those not drawn from a retained list */
 static uint32_t s_prims_seen_last, s_prims_slow_last;
+uint32_t g_gfx_prims_offered;         /* s_prims_seen_last, for hle_input.c */
 
 /* Only rates of 60/n exist on a retrace-locked game, so these are the real
  * rungs: 30 is 2 retraces, 20 is 3, 12 is 5.
@@ -3000,7 +3001,7 @@ void gfx_present(void)
 frame_done:
     /* Decide before the next frame's drawing begins: exp_drop() in
      * gx_vertex.c reads the flag for every primitive. */
-    s_prims_seen_last = g_gfx_prims_seen;
+    s_prims_seen_last = g_gfx_prims_offered = g_gfx_prims_seen;
     g_gfx_prims_seen = 0;
     s_prims_slow_last = g_gfx_prims_slow;
     g_gfx_prims_slow = 0;
