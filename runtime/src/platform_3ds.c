@@ -169,6 +169,47 @@ static void prof_report(void)
 }
 #endif /* RT_TRACE_RING */
 
+#ifdef RT_GXPROF
+/* The renderer's call stack, kept by the hooks GXPROF=1 compiles in. */
+static void *volatile s_gxstk[64];
+static volatile int s_gxdep;
+__attribute__((no_instrument_function)) void __cyg_profile_func_enter(void *fn, void *site)
+{
+    (void)site;
+    s_gxstk[++s_gxdep & 63] = fn;
+}
+__attribute__((no_instrument_function)) void __cyg_profile_func_exit(void *fn, void *site)
+{
+    (void)fn; (void)site;
+    if (s_gxdep > 0)
+        s_gxdep--;
+}
+static struct { uint32_t fn, self, all, stamp; } s_gxf[256];
+static void gxprof_sample(void)
+{
+    static uint32_t n;
+    int d = s_gxdep;
+    n++;
+    for (int i = d > 63 ? 63 : d; i >= 1; i--) {
+        uint32_t f = (uint32_t)s_gxstk[i], h = (f >> 2) & 255;
+        for (int k = 0; k < 256; k++, h = (h + 1) & 255)
+            if (s_gxf[h].fn == f || !s_gxf[h].fn) {
+                s_gxf[h].fn = f;
+                s_gxf[h].self += i == d;
+                if (s_gxf[h].stamp != n) { s_gxf[h].stamp = n; s_gxf[h].all++; }
+                break;
+            }
+    }
+    if (n % 10000 == 0) {
+        for (int k = 0; k < 256; k++)
+            if (s_gxf[k].all >= 20)
+                rt_log("[gxf] %08lX %lu %lu", (unsigned long)s_gxf[k].fn, (unsigned long)s_gxf[k].self, (unsigned long)s_gxf[k].all);
+        rt_log("[gxf] end %lu", (unsigned long)n);
+        memset(s_gxf, 0, sizeof s_gxf);
+    }
+}
+#endif
+
 static void profiler(void *arg)
 {
     (void)arg;
@@ -178,6 +219,9 @@ static void profiler(void *arg)
     for (;;) {
         svcSleepThread(1000000LL);            /* 1 ms: about 50 samples a frame */
         prof_note(g_trace_ring[(g_trace_pos - 1) & 1023]);
+#ifdef RT_GXPROF
+        gxprof_sample();
+#endif
         if (plat_time_us() >= next_report) {
             next_report = plat_time_us() + 10000000ull;
             prof_report();

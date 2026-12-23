@@ -45,6 +45,12 @@ endif
 ifeq ($(TRACE),0)
 CFLAGS  += -DRT_NO_TRACE
 endif
+# GXPROF=1: entry/exit hooks on the renderer's sources, sampled by gx_profile
+# to say which C function core 2 is in. Slows it by about a third.
+ifeq ($(GXPROF),1)
+CFLAGS  += -DRT_GXPROF
+gfx_c3d.o gx_vertex.o gx.o gx_texture.o: CFLAGS += -finstrument-functions
+endif
 # Per-primitive profiling timestamps. plat_time_us() is an SVC, so dropping
 # them (-DRT_PROF_EVERY=0, via NOPROF=1) looks like free speed -- and measured
 # as a 5x LOSS: 8.03 -> 1.58 fps in the heaviest scene, with the guest clock

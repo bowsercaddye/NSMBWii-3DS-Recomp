@@ -169,7 +169,7 @@ typedef struct {
 
 /* everything besides the guest's bytes that a retained vertex is made from */
 typedef struct {
-    uint32_t nunits, crgb, vrgb, va, mcol, chan;
+    uint32_t nunits, crgb, vrgb, va, mcol, chan, tint;
     uint32_t mode[3], gen[3], coord[3];
     uint32_t matidx_a, matidx_b;
 } RLFormat;

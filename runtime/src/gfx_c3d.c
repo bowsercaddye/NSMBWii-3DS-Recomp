@@ -1668,6 +1668,8 @@ typedef struct {
     uint32_t gen[3];
     int chan, crgb, vrgb, va, lit;
     u8 mcol[4];
+    u8 tint[4];                   /* vertex colors are multiplied by this */
+    int tinted;                   /* ... unless it is white */
     int reason;                   /* CPU batch: s_tl_count slot of its fallback */
     uint32_t sgen, xgen;          /* g_gx_state_gen / g_gx_xfmem_gen its signature matches */
 } Batch;
@@ -2016,6 +2018,14 @@ static void rows_of(const GXRawVertex *v, uint32_t n, uint64_t *m)
 static int s_tl_fast = -1, s_tl_verify;
 static uint32_t s_tl_mismatch, s_tl_checked;
 
+/* the ambient color over the components that came from the vertex */
+static void tint_color(const Batch *b, u8 *col)
+{
+    for (int k = 0; k < 4; k++)
+        if (k < 3 ? b->vrgb : b->va)
+            col[k] = (u8)((col[k] * b->tint[k] + 127) / 255);
+}
+
 static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
 {
     const Batch *b = &s_batch;
@@ -2091,7 +2101,7 @@ static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
                 }
                 dst = scratch;
             }
-            const int chan = b->chan, crgb = b->crgb, vrgb = b->vrgb, va = b->va;
+            const int chan = b->chan, crgb = b->crgb, vrgb = b->vrgb, va = b->va, tinted = b->tinted;
             for (uint32_t i = 0; i < nverts; i++) {
                 const GXRawVertex *in = &v[i];
                 TLVert *o = &dst[i];
@@ -2103,6 +2113,8 @@ static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
                     if (vrgb) { o->col[0] = vc[0]; o->col[1] = vc[1]; o->col[2] = vc[2]; }
                     else { o->col[0] = b->mcol[0]; o->col[1] = b->mcol[1]; o->col[2] = b->mcol[2]; }
                     o->col[3] = va ? vc[3] : b->mcol[3];
+                    if (tinted)
+                        tint_color(b, o->col);
                 }
                 memcpy(o->mtx, cmtx, 4);
                 for (int u = 0; u < 3; u++) {
@@ -2134,6 +2146,8 @@ static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
             if (b->vrgb) { o->col[0] = vc[0]; o->col[1] = vc[1]; o->col[2] = vc[2]; }
             else { o->col[0] = b->mcol[0]; o->col[1] = b->mcol[1]; o->col[2] = b->mcol[2]; }
             o->col[3] = b->va ? vc[3] : b->mcol[3];
+            if (b->tinted)
+                tint_color(b, o->col);
         }
         o->mtx[0] = const_mtx ? cmtx[0] : tl_row(in->pnmtx);
         for (int u = 0; u < nu; u++) {
@@ -2393,6 +2407,28 @@ static int tl_modes(void)
     b->crgb = (uint32_t)chan < nchan;
     b->vrgb = ccr & 1;
     b->va = cca & 1;
+    /* Lighting enabled with no light in the mask is only the material times the
+     * ambient register, the same for every vertex and every position. The game
+     * draws much of a scene that way, and such a list can be retained. */
+    b->tinted = 0;
+    memset(b->tint, 255, sizeof b->tint);
+    if (b->lit) {
+        const uint32_t masks = 0xFu << 2 | 0xFu << 11;
+        int fixed = (!(ccr & 2) || !(ccr & (masks | 0x40))) && (!(cca & 2) || !(cca & (masks | 0x40)));
+        if (fixed) {
+            float amb[4];
+            unpack_color(g_gx.xf_regs[XF_AMBIENT0 + chan], amb);
+            for (int k = 0; k < 4; k++) {
+                if (!((k < 3 ? ccr : cca) & 2))
+                    continue;
+                mat[k] *= amb[k];
+                b->tint[k] = to_u8(amb[k]);
+                if ((k < 3 ? b->vrgb : b->va) && b->tint[k] != 255)
+                    b->tinted = 1;
+            }
+            b->lit = 0;
+        }
+    }
     for (int k = 0; k < 4; k++)
         b->mcol[k] = to_u8(mat[k]);
     return 1;
@@ -2504,6 +2540,8 @@ int gfx_rl_setup(RLFormat *f)
             f->mcol = b->mcol[0] | (uint32_t)b->mcol[1] << 8 | (uint32_t)b->mcol[2] << 16;
         if (!b->va)
             f->mcol |= (uint32_t)b->mcol[3] << 24;
+        if (b->tinted)
+            memcpy(&f->tint, b->tint, 4);
     }
     f->matidx_a = g_gx.cp_matidx_a;
     f->matidx_b = g_gx.cp_matidx_b;
