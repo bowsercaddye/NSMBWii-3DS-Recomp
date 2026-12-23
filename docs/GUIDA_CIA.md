@@ -72,7 +72,8 @@ I salvataggi finiscono in `SD:/3ds/nsmbw/save/`.
 ## Audio
 
 Sul **New 3DS** è acceso se sulla SD c'è `SD:/3ds/dspfirm.cdc`: si crea aprendo una volta
-**DSP1** sulla console. Su **Old 3DS e 2DS** è spento, perché rallenta troppo il gioco.
+**DSP1** sulla console. Su **Old 3DS e 2DS** è spento: per accenderlo serve anche un
+file vuoto `enable_audio` in `SD:/3ds/nsmbw/`. I suoni li riproduce il chip audio della console.
 
 ## Aggiornare
 
@@ -92,6 +93,7 @@ Per attivarne una, crea un file vuoto con quel nome, senza estensione, in `SD:/3
 | `aspect_4_3` | immagine in 4:3 |
 | `no_skip_intro` | non salta il filmato iniziale |
 | `no_audio` | spegne l'audio |
+| `enable_audio` | accende l'audio anche su Old 3DS (serve `dspfirm.cdc`) |
 
 ## Qualcosa non va?
 

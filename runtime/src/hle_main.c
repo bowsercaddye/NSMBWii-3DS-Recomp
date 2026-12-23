@@ -64,7 +64,7 @@ extern int g_step_draws;      /* hle_lazy.c */
 extern uint32_t g_step_no, g_paint_no;
 
 void gx_picture_mark(void);
-void gx_sync(void);
+int gx_busy(void);
 int skip_picture(void);       /* frame_skip.c */
 int gx_pictures_behind(void);
 
@@ -128,7 +128,10 @@ void hle_main_step(PPCContext *c)
         t1 = plat_time_us();
         t_wait += t1 - t0;
         t0 = t1;
-        gx_sync();                                    /* the last picture is over: see above */
+        while (gx_busy()) {                           /* until the last picture is over: see above */
+            rt_poll(c);                               /* time for the sound and the rest */
+            plat_sleep_us(50);
+        }
         t1 = plat_time_us();
         t_gx += t1 - t0;
         t0 = t1;

@@ -142,9 +142,9 @@ SD:/3ds/nsmbw/
 
 **④ Install** the `.cia` with **FBI** and start it from the HOME Menu.
 
-**Sound (New 3DS only).** It is on when `SD:/3ds/dspfirm.cdc` is there (dump it from your
-console with **DSP1**); an empty file named `no_audio` in `SD:/3ds/nsmbw/` turns it off. It
-has not been tested on a console.
+**Sound.** It needs `SD:/3ds/dspfirm.cdc` (dump it from your console with **DSP1**). On a New
+3DS it is then on, and an empty file named `no_audio` in `SD:/3ds/nsmbw/` turns it off; on an
+Old 3DS an empty file named `enable_audio` turns it on.
 
 Saves go to `SD:/3ds/nsmbw/save/`, the log to `SD:/3ds/nsmbw/log.txt`.
 

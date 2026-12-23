@@ -34,7 +34,9 @@ left are in [3DS_PERFORMANCE_REPORT.md](3DS_PERFORMANCE_REPORT.md).
 - **Audio**: the DSP is not executed; AX command lists are interpreted in C and the result
   goes to the host's audio. With the sound off the game's sound library still runs, because
   the game waits for some sounds to end, but once per frame, in one step as long as the
-  time that has passed.
+  time that has passed. On an Old 3DS with the sound on nothing is mixed: each voice goes to
+  a channel of the 3DS's sound chip, which reads the same ADPCM as the Wii (`voices.c`), and
+  the sound library runs every 15 ms of real time.
 - **Pictures**: when the console is late the game goes on without drawing some of them, and
   leaves out the work that only a picture needs (`frame_skip.c`, `hle_lazy.c`). A new scene
   opens once what it needs is loaded.
@@ -92,7 +94,7 @@ One program. At start it looks at how much memory it got (`platform_3ds.c`, `g_o
 | Large textures | up to 256 pixels, 16 bit | up to 512 pixels, 32 bit |
 | Model cache | 3.5 MB | 10 MB |
 | Steps of the game per picture | one | as many as are due |
-| Sound | off; `enable_audio` tries it | on, with `dspfirm.cdc`; `no_audio` turns it off |
+| Sound | off; `enable_audio` turns it on, played by the sound chip, no reverb | on, with `dspfirm.cdc`; `no_audio` turns it off |
 
 ## Layout
 
@@ -128,6 +130,7 @@ One program. At start it looks at how much memory it got (`platform_3ds.c`, `g_o
 | `runtime/src/gfx_gl.c`, `gfx_soft.c` | PC renderers: OpenGL 3.3 and software |
 | `runtime/src/dsp.c`, `ax_hle.c` | DSP mailbox and AI DMA; AX microcode in C |
 | `runtime/src/aud_worker.c`, `aux_fx.c` | the mixer on a core of its own; reverb and delay in C |
+| `runtime/src/voices.c` | the game's voices on the sound chip's own channels (Old 3DS) |
 | `runtime/src/sound_3ds.c` | sounds left out on the 3DS; samples read when first played |
 | `runtime/src/platform_*.c` | 3DS (libctru) and PC (Win32, with a watchdog and profiler) |
 | `tools/extract_disc.py` | extracts an **unencrypted** Wii disc image |
@@ -151,7 +154,8 @@ have to exist, empty. Those marked *N* hold a number.
 | `map_anim` | animate the map's scenery, the water and the flowers again |
 | `aspect_4_3` | the old 4:3 layout |
 | `no_audio` | no sound |
-| `enable_audio` | sound on an Old 3DS too (slower, needs `dspfirm.cdc`) |
+| `enable_audio` | sound on an Old 3DS too (needs `dspfirm.cdc`) |
+| `soft_mix` | with it, mix on the processor as before, instead of the sound chip |
 | `all_sounds` | also footsteps, wing beats and wind |
 | `fps_limit` *N* | most pictures a second, 15 to 60 (default 60) |
 | `no_preload` | open a scene at once, and load while it plays |

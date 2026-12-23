@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include "runtime.h"
 #include "guest_ram.h"
+#include "voices.h"
 
 #define SAMPLES 96                         /* 3 ms at 32 kHz */
 
@@ -105,6 +106,9 @@ static uint8_t mem8(uint32_t byte_addr) { return *mem(byte_addr, 1); }
 /* The effects (reverb and the like) and the buses that feed them: too much for
  * an Old 3DS. */
 #define LITE g_old3ds
+
+/* nothing is mixed here: the sound is off, or the chip's own channels play it */
+static int no_mix(void) { return dsp_audio_off() || dsp_direct(); }
 
 /* one ADPCM sample from a nibble in the top four bits */
 #define ADPCM(top, y1, y2) \
@@ -353,10 +357,63 @@ static void loop_play(Acc *a, const Loop *l, uint32_t ratio, uint32_t *frac, int
 
 /* ---------------------------------------------------------------- voice */
 
+static Acc s_dec;
+
+void ax_decode_from(const VoiceDesc *d, uint32_t from)
+{
+    s_dec = (Acc){.pb = d->pb, .start = d->start, .end = d->end, .cur = from, .format = d->format,
+                  .pred_scale = d->loop_ps, .yn1 = d->yn1, .yn2 = d->yn2};
+    memcpy(s_dec.coefs, d->coefs, sizeof s_dec.coefs);
+    if (from == d->start) {
+        s_dec.yn1 = d->loop_yn1;
+        s_dec.yn2 = d->loop_yn2;
+    }
+}
+
+void ax_decode(int16_t *out, uint32_t n)
+{
+    uint16_t running = rw(s_dec.pb, PB_RUNNING);
+    acc_read(&s_dec, out, n);
+    ww(s_dec.pb, PB_RUNNING, running);     /* its end in here is not the end of the voice */
+}
+
+/* The voice on the sound chip (voices.c). 1: move it on by the time that has
+ * passed, 0: do not, it starts now or keeps its own time. */
+static int direct_voice(Acc *a, uint32_t ratio)
+{
+    VoiceDesc d = {.pb = a->pb, .start = a->start, .end = a->end, .cur = a->cur, .format = a->format,
+                   .looping = rw(a->pb, PB_LOOPING), .yn1 = a->yn1, .yn2 = a->yn2,
+                   .loop_yn1 = (int16_t)rw(a->pb, PB_LOOP_YN1), .loop_yn2 = (int16_t)rw(a->pb, PB_LOOP_YN2),
+                   .loop_ps = rw(a->pb, PB_LOOP_PS), .rate = (float)ratio * (32000.0f / 65536.0f)};
+    memcpy(d.coefs, a->coefs, sizeof d.coefs);
+    /* where this turn's ramps end */
+    uint16_t vol = (uint16_t)(rw(a->pb, PB_VOL) + (int16_t)rw(a->pb, PB_VOL_DELTA) * SAMPLES);
+    uint32_t mc = rl(a->pb, PB_MIXCTRL);
+    float lr[2] = {0, 0};
+    for (int m = 0; m < 2; m++)
+        if (mc & (k_mix[m].on | k_mix[m].ramp))
+            lr[m] = (uint16_t)(rw(a->pb, PB_MIXER + 2 * m) +
+                               (mc & k_mix[m].ramp ? rw(a->pb, PB_MIXER + 2 * m + 1) * SAMPLES : 0)) *
+                    (float)vol * (1.0f / (32768.0f * 32768.0f));
+    d.l = lr[0];
+    d.r = lr[1];
+    if (rw(a->pb, PB_IS_STREAM) != 1)
+        return voice_play(&d);
+    if (voice_stream(&d)) {
+        ww(a->pb, PB_RUNNING, 0);
+        a->stopped = 1;
+    }
+    a->cur = d.cur;
+    return 0;
+}
+
 static void process_voice(uint32_t pb)
 {
-    if (rw(pb, PB_RUNNING) != 1)
+    if (rw(pb, PB_RUNNING) != 1) {
+        if (dsp_direct())
+            voice_stop(pb);
         return;
+    }
     Acc a;
     a.pb = pb;
     a.start = rl(pb, PB_LOOP_ADDR);
@@ -377,7 +434,7 @@ static void process_voice(uint32_t pb)
     uint32_t ratio = rl(pb, PB_RATIO), pos = rw(pb, PB_FRAC);
     uint16_t src_type = rw(pb, PB_SRC_TYPE);
     const Loop *loop;
-    if (dsp_audio_off()) {
+    if (no_mix()) {
         extern uint32_t g_aud_ticks;           /* dsp.c */
         uint32_t n = SAMPLES * g_aud_ticks;
         if (src_type != 2) {
@@ -386,7 +443,13 @@ static void process_voice(uint32_t pb)
             pos = (uint32_t)t & 0xFFFF;
         }
         memset(last, 0, sizeof last);
-        acc_skip(&a, n);
+        if (!dsp_direct()) {
+            acc_skip(&a, n);
+        } else {
+            if (direct_voice(&a, src_type == 2 ? 0x10000 : ratio))
+                acc_skip(&a, n);
+            voice_left(pb, a.cur, a.stopped);
+        }
     } else if (src_type == 2) {                   /* none */
         acc_read(&a, samples, SAMPLES);
         memcpy(last, samples + SAMPLES - 4, sizeof last);
@@ -440,7 +503,7 @@ static void process_voice(uint32_t pb)
      * what used to stop it dead after the player-count screen (see dsp.c).
      * The filter states are left alone rather than decayed; they are DSP
      * scratch, and silence in means nothing downstream reads them. */
-    if (dsp_audio_off()) {
+    if (no_mix()) {
         ww(pb, PB_VOL, (uint16_t)(rw(pb, PB_VOL) +
                                   (int16_t)rw(pb, PB_VOL_DELTA) * SAMPLES));
         uint32_t mc = rl(pb, PB_MIXCTRL);
@@ -533,7 +596,7 @@ static void process_voice(uint32_t pb)
 
 static void setup(uint32_t addr)
 {
-    if (dsp_audio_off())
+    if (no_mix())
         return;
     /* 20 buffers x (value hi, value lo, delta); the first 12 are ours */
     for (int b = 0; b < NBUF; b++) {
@@ -560,7 +623,7 @@ static void ramp(uint16_t *out, uint16_t from, uint16_t to)
 
 static void mix_aux(int aux, uint32_t write_addr, uint32_t read_addr, uint16_t volume)
 {
-    if (dsp_audio_off() || LITE)
+    if (no_mix() || LITE)
         return;
     uint16_t r[SAMPLES];
     ramp(r, s_last_aux_volume[aux], volume);
@@ -583,7 +646,7 @@ static void mix_aux(int aux, uint32_t write_addr, uint32_t read_addr, uint16_t v
 
 static void upload_aux_mix_lrsc(int aux_b, const uint32_t *addr, uint16_t volume)
 {
-    if (dsp_audio_off() || LITE)
+    if (no_mix() || LITE)
         return;
     int l = aux_b ? BUF_AUXB_L : BUF_AUXA_L;
     int c_buf = aux_b ? BUF_AUXC_S : BUF_AUXC_R;
@@ -605,7 +668,8 @@ static void upload_aux_mix_lrsc(int aux_b, const uint32_t *addr, uint16_t volume
 
 static void output(uint32_t lr_addr, uint32_t surround_addr, uint16_t volume)
 {
-    if (dsp_audio_off()) {
+    if (no_mix()) {
+        voices_master(volume / 32768.0f);
         dsp_ax_sync();                       /* DSP_SYNC */
         return;
     }
@@ -659,7 +723,10 @@ void ax_process_cmdlist(uint32_t addr)
         return;
     }
     PROF_BEGIN(ax);
+    voices_begin();
     ax_process_cmdlist_impl(addr);
+    if (dsp_direct())
+        voices_end();
     PROF_END(ax, PROF_AUDIO);
 }
 

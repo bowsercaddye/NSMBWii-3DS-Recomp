@@ -12,6 +12,7 @@
 #include "runtime.h"
 #include "guest_ram.h"
 #include "platform.h"
+#include "voices.h"
 
 #define NJOBS 32
 
@@ -58,9 +59,9 @@ int aud_async(void)
 {
     if (s_on < 0) {
         s_on = 0;
-        /* an Old 3DS reads samples from the disc image as it mixes, which is
-         * the game thread's to do */
-        if (plat_cpu_count() > 1 && !g_old3ds && !rt_debug_flag("audio_sync")) {
+        /* an Old 3DS reads samples from the disc image as it goes, which is
+         * the game thread's to do; and with voices.c there is nothing to mix */
+        if (plat_cpu_count() > 1 && !g_old3ds && !dsp_direct() && !rt_debug_flag("audio_sync")) {
             s_wake = plat_sem_create();
             s_on = s_wake && plat_audio_thread_start(worker, NULL, 32 * 1024) == 0;
         }

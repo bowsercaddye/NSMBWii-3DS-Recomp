@@ -123,6 +123,13 @@ static void evict(void)
         gram_idle(at, PG);
 }
 
+/* part of the archive, which stays the same all the time? */
+int samples_on_disc(uint32_t guest)
+{
+    uint32_t a = (guest & 0x3FFFFFFFu) | 0x80000000u;
+    return s_at && a >= s_at + HEAD && a < s_at + s_len;
+}
+
 void samples_need(uint32_t guest, uint32_t n)
 {
     uint32_t base = s_at & ~(PG - 1), a = (guest & 0x3FFFFFFFu) | 0x80000000u;
@@ -178,5 +185,6 @@ int samples_skip(uint64_t off, uint32_t guest, const uint8_t *data, uint32_t n)
     return 0;
 }
 void samples_need(uint32_t guest, uint32_t n) { (void)guest; (void)n; }
+int samples_on_disc(uint32_t guest) { (void)guest; return 0; }
 void snd_WaveHeader(PPCContext *c, orig_t orig) { orig(c); }
 #endif

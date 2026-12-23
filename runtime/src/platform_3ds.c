@@ -588,7 +588,7 @@ static void panel_port(void)
     panel_line("");
     int dsp_audio_off(void);
     if (g_old3ds && dsp_audio_off())
-        panel_line("    Sound needs a New 3DS.");
+        panel_line("    Sound off: add enable_audio");
     else if (!plat_audio_init())
         panel_line("  No sound: run the DSP1 app once");
     else

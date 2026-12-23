@@ -310,6 +310,15 @@ void gx_sync(void)
     }
 }
 
+/* has it still something to do? For a caller with better things to do than wait */
+int gx_busy(void)
+{
+    if (s_gx_threaded <= 0)
+        return 0;
+    gx_publish();
+    return s_ring_r != s_ring_wl;
+}
+
 /* How far the GX thread is behind, in pictures. The main loop keeps it to one:
  * more is only latency, and the game may reuse the memory a queued picture is
  * still going to be drawn from. */

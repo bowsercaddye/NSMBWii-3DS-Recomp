@@ -15,6 +15,7 @@
 #include "runtime.h"
 #include "guest_ram.h"
 #include "platform.h"
+#include "voices.h"
 
 #define CSR_RES       0x0001
 #define CSR_PIINT     0x0002
@@ -261,9 +262,23 @@ int dsp_audio_off(void)
 {
     static int v = -1;
     if (v < 0)
-        /* Old 3DS: playing in real time costs it too much of its one core. A
-         * file "enable_audio" tries it all the same. */
+        /* Old 3DS: off unless there is a file "enable_audio". With the sound
+         * chip doing the work (dsp_direct) it costs little, but that has only
+         * been measured in Azahar so far. */
         v = (g_old3ds && !rt_debug_flag("enable_audio")) || rt_debug_flag("no_audio") || !plat_audio_init();
+    return v;
+}
+
+/* The sound chip plays the voices itself (voices.c). On an Old 3DS, which has
+ * no core to spare for mixing; a file "soft_mix" goes back to that. */
+int dsp_direct(void)
+{
+    static int v = -1;
+#ifdef RT_FAKE_NDSP
+    v = 1;                                 /* a test on the PC */
+#endif
+    if (v < 0)
+        v = g_old3ds && !dsp_audio_off() && !rt_debug_flag("soft_mix");
     return v;
 }
 
@@ -274,7 +289,7 @@ int dsp_audio_off(void)
  * request bit and return. `at` is where each keeps those bits. */
 static void aux_effect(PPCContext *c, void (*orig)(PPCContext *), uint32_t at)
 {
-    if (!dsp_audio_off() && !g_old3ds) {     /* too much for an Old 3DS */
+    if (!dsp_audio_off() && !g_old3ds && !dsp_direct()) {     /* too much for an Old 3DS */
         orig(c);
         return;
     }
@@ -294,11 +309,43 @@ void snd_ReverbStd(PPCContext *c, void (*orig)(PPCContext *))
 }
 void snd_Delay(PPCContext *c, void (*orig)(PPCContext *))     { (void)orig; aux_effect(c, hle_DelayProcess, 52); }
 
+/* The chip keeps real time, whatever has become of the game's own clock
+ * (frame_clock in hle_os.c), so the sound library has to as well: a turn every
+ * 15 ms, or as soon as the game lets it, for all the time since the last. */
+#define DIRECT_US 15000u
+static void direct_turn(void)
+{
+    static uint64_t due, done;
+    uint64_t now = plat_time_us();
+    if (now < due || (s_csr & CSR_AIDINT) || s_ax_state != AX_WAIT_SIZE)
+        return;
+    uint32_t len = (uint32_t)(s_dma_ctrl & 0x7FFF) * 32, period = len / 4 * 1000 / 32;
+    if (!period)
+        period = 3000;
+    uint32_t n = (uint32_t)((now - done) / period);
+    if (!done || n > 64) {                 /* it has been away: not all of that at once */
+        n = 1;
+        done = now;
+    } else {
+        done += (uint64_t)n * period;
+    }
+    due = now + DIRECT_US;
+    g_aud_ticks = n ? n : 1;
+    s_dma_cur = ((uint32_t)s_dma_hi << 16 | s_dma_lo) & 0x03FFFFE0u;
+    s_dma_left = len;
+    s_csr |= CSR_AIDINT;
+    rt_raise();
+}
+
 void dsp_update(void)
 {
     list_finished();
     if (!(s_dma_ctrl & 0x8000))
         return;
+    if (dsp_direct()) {
+        direct_turn();
+        return;
+    }
     uint64_t now = rt_time_us();
     if (now < s_next_aid_us)
         return;

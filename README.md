@@ -131,6 +131,7 @@ An empty file with one of these names in `SD:/3ds/nsmbw/`:
 | `aspect_4_3` | the old 4:3 layout |
 | `no_skip_intro` | watch the opening instead of skipping it |
 | `no_audio` | no sound. It is on by default on a New 3DS, with `SD:/3ds/dspfirm.cdc` |
+| `enable_audio` | sound on an Old 3DS too, with `SD:/3ds/dspfirm.cdc` |
 | `fps_limit` | holds a number, 15 to 60: most pictures a second (default: no limit) |
 
 The full list is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#switches-on-the-3ds).
@@ -142,8 +143,9 @@ The full list is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#switches-on-the-3d
 
 It starts and draws the game, but it is far too slow to play, and it will stay well under
 full speed. The console gives a program 80 MB (with more, the HOME Menu crashes) and has a
-third of the clock of a New one, so the sound is off, and large textures are at half size
-and in 16-bit color. The file `enable_audio` turns the sound on, for an even slower game.
+third of the clock of a New one, so large textures are at half size and in 16-bit color, and
+the sound is off. An empty file `enable_audio` turns it on: the console's sound chip then
+plays the sounds by itself, without reverb, at little cost to the game.
 </details>
 
 <details>

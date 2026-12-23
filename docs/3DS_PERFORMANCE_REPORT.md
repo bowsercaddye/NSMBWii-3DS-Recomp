@@ -132,6 +132,23 @@ register set by the function before them.
 | with the sound off, the sound library runs once per frame, in one step as long as the time that has passed | a fifth of its cost, and sounds end on time |
 | a scene opens once it is loaded | the slow first seconds are behind the black screen |
 
+**Sound on an Old 3DS** (`enable_audio`). Mixing on the processor took too long, and followed
+the game's slowed clock: the output ran dry 34 - 105 times in every 640 blocks. Now the sound
+chip decodes, resamples and mixes (`voices.c`), and the processor passes on pitch and volume
+every 15 ms. Samples stay in the Wii's 4-bit ADPCM; only loops that do not start on a frame of
+14 samples are decoded, once. Up to 640 KiB of sounds are kept. Measured in Azahar, game steps
+a second on the world 1 map:
+
+| Clock | no sound | mixed by the processor | sound chip |
+|---|---|---|---|
+| 100% | 21.6 | 22.0 | 21.0 - 22.9 |
+| 40% (closer to a console) | 8.7 | not measured | 8.8 |
+
+In a run through the map into a course every sound found a channel. The music ran dry only
+during the first loading, 8 times in some runs. Compared with the mixer on Windows, 2 s
+windows of the two recordings correlate at 0.94 (median, spectrum over time). Not yet measured
+on a console.
+
 The sound library's step has to be as long as the real time. Counted as 3 ms, every sound
 lasted several times too long, and the game seemed frozen after "Select Players", where it
 waits for one to end.
