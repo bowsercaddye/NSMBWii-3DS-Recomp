@@ -1,0 +1,22 @@
+NSMBWii-3DS-Builder carries these programs, unchanged. It contains nothing of
+the game: that comes from your own disc.
+
+GCC and GNU Binutils (devkitARM/)   GPL v3 or later; libgcc: with the GCC Runtime Library Exception
+    source: https://ftp.gnu.org/gnu/gcc/  https://ftp.gnu.org/gnu/binutils/
+    patches and build scripts: https://github.com/devkitPro/buildscripts
+newlib (devkitARM/arm-none-eabi)    BSD-style licenses
+    source: https://github.com/devkitPro/newlib
+libctru, citro3d (libctru/)         zlib license
+    source: https://github.com/devkitPro/libctru  https://github.com/devkitPro/citro3d
+picasso, bin2s, smdhtool (bin/)     see licenses/
+    source: https://github.com/devkitPro/picasso  https://github.com/devkitPro/general-tools
+            https://github.com/devkitPro/3dstools
+makerom (bin/)                      MIT license
+    source: https://github.com/3DSGuy/Project_CTR
+Python (python/)                    PSF license, python/LICENSE.txt
+    source: https://www.python.org/downloads/source/
+Dolphin's totaldb.dsy and AX code (src/third_party/dolphin)   GPL v2 or later
+    source: https://github.com/dolphin-emu/dolphin
+
+This project is not connected to devkitPro, Nintendo or the projects above.
+The builder's own source is in src/tools/builder/.

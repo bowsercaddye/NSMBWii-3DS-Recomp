@@ -61,3 +61,6 @@ tools/lifter/kernels.bin
 tools/lifter/kernels.o
 tools/lifter/fail_*.s
 tools/lifter/difftest_*/
+
+# the drag-and-drop builder: goes to the GitHub releases
+dist/

@@ -21,6 +21,19 @@ and compiled for the console's own processor, no emulator involved.*
 
 ---
 
+## Easy way: drag and drop
+
+Windows 10 or 11, nothing to install:
+
+1. Download `NSMBWii-3DS-Builder.exe` from the **Releases** page.
+2. Drop your own disc on it: an unencrypted ISO, or the folder you get in Dolphin with
+   *Properties > Filesystem > Data Partition > Extract Files...*. Only the American
+   release, SMNE01 revision 2, works.
+3. After a few minutes `nsmbw3ds_full.cia` is beside the program. Install it with FBI.
+
+The program contains no game data, and the CIA contains yours: do not share the CIA.
+`python tools/builder/make_builder.py <python embeddable zip>` makes the program.
+
 ## What works
 
 | | 🖥️ Windows | 🎮 New 3DS | 🎮 Old 3DS / 2DS |
