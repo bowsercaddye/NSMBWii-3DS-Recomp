@@ -1827,6 +1827,7 @@ costs decides how many there are.
 | model matrices only for drawn steps, light maps every third picture | map step 7.3 -> 6.0 ms, renderer 43 -> 33 ms |
 | display wait without the 1 ms tick | 3.5 -> 1 ms a picture |
 | small leaves inlined, native sin/cos, sqrt, box overlap, tile quads | 1-1 step about 8.0 -> 7.5 ms, picture 23.3 -> 22.3 ms |
+| native `GXBegin`, `GXLoadTexObjPreLoaded` (`runtime/src/hle_gx.c`) | picture about 0.7 ms less |
 
 Points worth knowing before touching any of it:
 
@@ -1844,6 +1845,8 @@ Points worth knowing before touching any of it:
 - **Conditional hooks.** `config/hle.txt` accepts `+hook_x` (runs first, then
   the original) and `+skip_x` (returns to the caller if the C function returns
   1).
+- **The flush primitive.** The SDK's `GXBegin` sends a primitive of zeros after
+  every texture load, for the console's pipeline. The native one does not.
 - `802E8620`, near the symbol `fmod`, is the C library's `sqrt`.
 
 ### 23.3 Two rendering bugs
@@ -1857,6 +1860,10 @@ nothing is now put in front when the first one needs the buffer.
 **Light maps** needed a grid for their indirect quads and the wrap mode of the
 normal map; see the commit.
 
+**The menu and star coin list of the map** stand on black. The game submits none
+of the map's models while they are open; whether the original shows a still
+picture behind them has not been checked.
+
 **Fog is not implemented.** The map sets linear fog (color DCFFFF) that by the
 registers starts at 16,700 units of a 20,000 unit view, so it can only touch the
 most distant hills. Level 1-1 sets none.
@@ -1865,14 +1872,14 @@ most distant hills. Level 1-1 sets none.
 
 | scene | before the split loop | now |
 |---|---|---|
-| world 1 map | ~25% speed, 15 pictures/s | **100% speed, 20.5 pictures/s** |
-| level 1-1, most of it | not measured before; 52% and 10 early in this session | **100% speed, 23.5-24.5 pictures/s** |
-| level 1-1, worst stretch (many enemies) | | **84% speed, 12.6 pictures/s** |
-| item screen on the map | | 100% speed, 15 pictures/s |
+| world 1 map | ~25% speed, 15 pictures/s | **100% speed, 21 pictures/s** |
+| level 1-1, most of it | not measured before; 52% and 10 early in this session | **100% speed, 24-25 pictures/s** |
+| level 1-1, worst stretch (many enemies) | | **85% speed, 12.8 pictures/s** |
+| item screen, menus on the map | | 92-103% speed, 14-15 pictures/s |
 | loading a scene | | 45-85% over the 5 s window it falls in |
 
-A 330 s scripted run (level, death, map, level again, item screen) had no crash
-and no stream errors. Finishing a level, other worlds and multiplayer were not
+Two scripted runs, 330 s (level, death, map, level again, item screen) and 260 s
+(pause, map menu, star coin list), had no crash and no stream errors. Finishing a level, other worlds and multiplayer were not
 exercised, nor was a real console.
 
 Core 0 is the limit everywhere now; the renderer is busy two thirds of the
