@@ -120,6 +120,12 @@ PSMTXMultVec hle_PSMTXMultVec
 801C9940 hle_GXLoadPosMtxImm
 8026C210 hle_AuxReverb
 801C99C0 hle_GXLoadNrmMtxImm
+80237BD0 hle_SinFIdx
+80237C40 hle_CosFIdx
+802E8620 hle_sqrt
+800B3100 hle_RectOverlap
+80080880 hle_BgCtrInSpan
+8010A6C0 hle_TileQuad
 
 # Entry hooks: + runs the C function first, then the original
 801D4710 +hook_heap_free
@@ -127,3 +133,4 @@ PSMTXMultVec hle_PSMTXMultVec
 # skip_*: returns to the caller when the C function says so
 8016A1A0 +skip_mdl_calc
 802CD4B0 +skip_light_maps
+80101AA0 +skip_loop_pos

@@ -178,6 +178,85 @@ void hle_MTX34RotXYZFIdx(PPCContext *c)
     wrn(A(3), o, 12);
 }
 
+/* -------------------------------------------------------------- scalars */
+
+/* nw4r::math::SinFIdx, CosFIdx: 256 steps to the circle, a table of
+ * {sin, cos, slope, slope} and the fraction in between */
+#define SINCOS 0x802F74A0u
+
+RT_INLINE const uint8_t *fidx(double v, float *frac)
+{
+    float x = fabsf((float)v);
+    while (x > 256.0f)
+        x -= 256.0f;
+    uint32_t i = (uint32_t)x;
+    *frac = x - (float)i;
+    return (const uint8_t *)host_ptr(SINCOS) + ((i & 0xFF) << 4);
+}
+
+void hle_SinFIdx(PPCContext *c)
+{
+    float f;
+    const uint8_t *t = fidx(c->f[1].d, &f);
+    f = rdf(t) + f * rdf(t + 8);
+    c->f[1].d = c->ps1[1] = c->f[1].d < 0 ? -f : f;
+}
+
+void hle_CosFIdx(PPCContext *c)
+{
+    float f;
+    const uint8_t *t = fidx(c->f[1].d, &f);
+    c->f[1].d = c->ps1[1] = rdf(t + 4) + f * rdf(t + 12);
+}
+
+/* The C library's square root, worked out bit by bit in the original. Both
+ * round as IEEE says. */
+void hle_sqrt(PPCContext *c)
+{
+    double x = c->f[1].d;
+    if (!(x >= 0) || x == HUGE_VAL)
+        st32(c->r[13] - 18072u, 33);         /* errno: EDOM */
+    c->f[1].d = sqrt(x);
+}
+
+/* ------------------------------------------------------------ collision */
+
+/* dGameCom::checkRectangleOverlap: two boxes by opposite corners */
+void hle_RectOverlap(PPCContext *c)
+{
+    const uint8_t *a = host_ptr(A(3)), *b = host_ptr(A(4)), *p = host_ptr(A(5)), *q = host_ptr(A(6));
+    int hit = 1;
+    for (int k = 0; k < 8 && hit; k += 4) {
+        float a0 = rdf(a + k), a1 = rdf(b + k), b0 = rdf(p + k), b1 = rdf(q + k);
+        if (a1 < a0) { float t = a0; a0 = a1; a1 = t; }
+        if (b1 < b0) { float t = b0; b0 = b1; b1 = t; }
+        hit = a0 <= b1 && b0 <= a1;
+    }
+    A(3) = (uint32_t)hit;
+}
+
+/* 80080880: does a moving block's side reach into f1..f2 */
+void hle_BgCtrInSpan(PPCContext *c)
+{
+    double lo = c->f[1].d, hi = c->f[2].d;
+    if (hi < lo) { double t = lo; lo = hi; hi = t; }
+    uint32_t self = A(3), i = (uint32_t)(int32_t)(int16_t)ld16(ld32(self + 188)) >> 12 & 0xC;
+    float off = (float)c->f[3].d;
+    float s0 = off + rdf(host_ptr(self + ld32(0x802EF8C0u + i) * 8 + 96));
+    c->f[1].d = lo;
+    c->f[2].d = hi;
+    A(3) = 0;
+    if (s0 < lo)
+        return;
+    A(3) = !(off + rdf(host_ptr(self + ld32(0x802EF8D0u + i) * 8 + 96)) > hi);
+}
+
+/* dScStage_c::getLoopPosX(x): x itself unless the stage wraps around */
+int skip_loop_pos(PPCContext *c)
+{
+    return ld32(c->r[13] - 21624u) == 0;
+}
+
 /* ------------------------------------------------------ animation curves */
 
 /* nw4r::g3d keyframe curve with packed keys: a word is frame:8, value:12,
@@ -231,6 +310,28 @@ void hle_AnmCurve12(PPCContext *c)
 /* -------------------------------------------------------- matrix uploads */
 
 RT_INLINE void put32(uint8_t *p, uint32_t v) { WR(uint32_t, p, bswap32(v)); }
+
+RT_INLINE void put16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+
+/* 8010A6C0(tile, x, y): the four corners of one background tile */
+void hle_TileQuad(PPCContext *c)
+{
+    uint32_t tile = A(3), x = A(4) << 4, y = A(5) << 4;
+    float k = rdf(host_ptr(A(2) - 23980u)), w = rdf(host_ptr(A(2) - 23976u));
+    float u0 = k * (float)((tile & 31) * 32 + 4), v0 = k * (float)((tile & 0x3E0) + 4);
+    float u1 = w + u0, v1 = w + v0;
+    if (tile & 0x400) { float t = u0; u0 = u1; u1 = t; }
+    if (tile & 0x800) { float t = v0; v0 = v1; v1 = t; }
+    uint8_t b[48];
+    for (int i = 0; i < 4; i++) {
+        int right = i == 1 || i == 2, low = i >= 2;
+        put16(b + i * 12, x + (right ? 16 : 0));
+        put16(b + i * 12 + 2, y + (low ? 16 : 0));
+        wrf(b + i * 12 + 4, right ? u1 : u0);
+        wrf(b + i * 12 + 8, low ? v1 : v0);
+    }
+    gx_fifo_write_block(b, sizeof b);
+}
 
 /* GXLoadTexMtxImm(mtx, id, type) */
 void hle_GXLoadTexMtxImm(PPCContext *c)
