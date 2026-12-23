@@ -9,6 +9,7 @@
 #include "runtime.h"
 #include "platform.h"
 #include "gx_state.h"
+#include "net.h"
 
 #define WPAD_LEFT  0x0001u
 #define WPAD_RIGHT 0x0002u
@@ -42,8 +43,8 @@
 #define KS_SIZE        0x84
 
 extern int g_world_map;                  /* map_still.c */
-static uint32_t s_prev_hold;
-static uint32_t s_frame;
+static uint32_t s_prev_hold[4];
+static uint32_t s_frame, s_reads[4];
 
 static void stf(uint32_t a, float f)
 {
@@ -230,7 +231,8 @@ static uint32_t pad_script(void)
     if (!n)
         return 0;
     if (!s_script_live) {
-        settled = g_gfx_prims_last > INTRO_GAMEPLAY_PRIMS ? settled + 1 : 0;
+        /* the renderer's count is not the same on two consoles, the step is */
+        settled = (g_net ? g_world_map : g_gfx_prims_last > INTRO_GAMEPLAY_PRIMS) ? settled + 1 : 0;
         if (settled < 60)
             return 0;
         s_script_live = 1;
@@ -252,6 +254,20 @@ static uint32_t pad_script(void)
     return b;
 }
 
+/* This console's buttons, for net.c. The script gives the remote's bits. */
+uint32_t net_local_pad(void)
+{
+    static const uint16_t k_map[][2] = {
+        {WPAD_UP, PAD_LEFT}, {WPAD_DOWN, PAD_RIGHT}, {WPAD_RIGHT, PAD_UP}, {WPAD_LEFT, PAD_DOWN}, {WPAD_2, PAD_JUMP},
+        {WPAD_1, PAD_RUN}, {WPAD_PLUS, PAD_PLUS}, {WPAD_MINUS, PAD_MINUS}, {WPAD_A, PAD_A}, {WPAD_B, PAD_B},
+    };
+    uint32_t in = plat_input(), s = pad_script();
+    for (size_t i = 0; i < sizeof k_map / sizeof k_map[0]; i++)
+        if (s & k_map[i][0])
+            in |= k_map[i][1];
+    return in;
+}
+
 /* KPADInit / KPADInitEx */
 void hle_KPADInit(PPCContext *c) { (void)c; }
 
@@ -261,7 +277,7 @@ void hle_WPADGetStatus(PPCContext *c) { c->r[3] = WPAD_STATE_SETUP; }
 /* WPADProbe(chan, u32 *type) */
 void hle_WPADProbe(PPCContext *c)
 {
-    if (c->r[3] == 0) {
+    if (c->r[3] == 0 || (g_net && c->r[3] == 1)) {
         if (c->r[4])
             st32(c->r[4], 0);          /* WPAD_DEV_CORE */
         c->r[3] = WPAD_ERR_NONE;
@@ -279,8 +295,8 @@ void hle_KPADSetConnectCallback(PPCContext *c)
     uint32_t slot = 0x80391AC8u + chan * 1400 + 1360;
     uint32_t old = ld32(slot);
     st32(slot, cb);
-    if (chan == 0 && cb)
-        rt_queue_callback(cb, 0, WPAD_ERR_NONE);   /* remote 0 "connects" */
+    if ((chan == 0 || (g_net && chan == 1)) && cb)
+        rt_queue_callback(cb, chan, WPAD_ERR_NONE);   /* the remote "connects" */
     c->r[3] = old;
 }
 
@@ -288,27 +304,34 @@ void hle_KPADSetConnectCallback(PPCContext *c)
 void hle_KPADRead(PPCContext *c)
 {
     uint32_t chan = c->r[3], out = c->r[4], len = c->r[5], err = c->r[6];
-    if (chan != 0 || !len || !out) {
+    if (chan > (g_net ? 1u : 0u) || !len || !out) {
         if (err)
             st32(err, (uint32_t)WPAD_ERR_NO_CONTROLLER);
         c->r[3] = 0;
         return;
     }
-    uint32_t in = plat_input();
-    uint32_t hold = wpad_buttons(in) | (s_script_live ? 0 : intro_skip(s_frame)) | autoplay(s_frame) | pad_script();
+    uint32_t in, hold;
+    if (g_net) {
+        in = net_pad((int)chan);
+        hold = wpad_buttons(in) | (chan || g_world_map ? 0 : intro_skip(s_frame));
+    } else {
+        in = plat_input();
+        hold = wpad_buttons(in) | (s_script_live ? 0 : intro_skip(s_frame)) | autoplay(s_frame) | pad_script();
+    }
     memset(guest_ptr(out), 0, KS_SIZE);
     st32(out + KS_HOLD, hold);
-    st32(out + KS_TRIG, hold & ~s_prev_hold);
-    st32(out + KS_RELEASE, s_prev_hold & ~hold);
-    s_prev_hold = hold;
+    st32(out + KS_TRIG, hold & ~s_prev_hold[chan]);
+    st32(out + KS_RELEASE, s_prev_hold[chan] & ~hold);
+    s_prev_hold[chan] = hold;
 
     /* remote at rest, face up. dGameKeyCore_c counts a shake when the Y axis
      * changes by more than a threshold on 4 reads in a row (and Z does not
      * dominate), so a shake flips Y hard on every read. */
     float ax = 0.0f, ay = 0.0f, az = 1.0f, speed = 0.0f;
-    s_frame++;
+    s_frame += chan == 0;
+    s_reads[chan]++;
     if (in & PAD_SHAKE) {
-        ay = (s_frame & 1) ? 2.5f : -2.5f;
+        ay = (s_reads[chan] & 1) ? 2.5f : -2.5f;
         speed = 2.5f;
     }
     stf(out + KS_ACC, ax);

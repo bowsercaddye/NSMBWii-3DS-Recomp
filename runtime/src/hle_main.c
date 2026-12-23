@@ -31,6 +31,7 @@
  */
 #include "runtime.h"
 #include "platform.h"
+#include "net.h"
 #include "guest_ram.h"
 #include "ppc_funcs.h"
 
@@ -103,6 +104,7 @@ void hle_main_step(PPCContext *c)
     st32(c->r[1], sp);
     st32(sp + 4, c->lr);
 
+    last += net_step_begin(c);       /* waiting for the other console is not being late */
     c->r[3] = sd(c, SD_DVD_ERR);
     CALL(80107850, 800E4E5C);                         /* dDvdErr_c::isErrorOccured */
     uint32_t dvd_err = c->r[3];
@@ -203,6 +205,7 @@ void hle_main_step(PPCContext *c)
         }
         CALL(800B0B00, 800E4F78);                     /* fader calc */
     }
+    net_step_end(c);
     CALL(800E4820, 800E4F7C);                         /* dAudio::execute */
     CALL(800D08A0, 800E4F80);                         /* dPad::endPad_BR */
     if (paint) {

@@ -10,6 +10,7 @@
 #include "platform.h"
 #include "runtime.h"
 #include "guest_ram.h"
+#include "net.h"
 #include "ppc_context.h"   /* g_trace_ring: the profiler samples it */
 
 /* Recompiled code nests host calls as deep as the guest call stack. */
@@ -231,7 +232,7 @@ static void profiler(void *arg)
     uint64_t next_report = plat_time_us() + 10000000ull;
     for (;;) {
         svcSleepThread(1000000LL);            /* 1 ms: about 50 samples a frame */
-        prof_note(g_trace_ring[(g_trace_pos - 1) & 1023]);
+        prof_note(g_trace_ring[(g_trace_pos - 1) & RT_TRACE_MASK]);
 #ifdef RT_GXPROF
         gxprof_sample();
 #endif
@@ -523,7 +524,8 @@ void plat_log_write(const char *line)
         fputc('\n', s_log);
         /* A write to the SD card takes milliseconds: the statistics, two dozen
          * lines at a time, wait for the "[gx]" one that closes them. */
-        if (line[0] != '[' || !strncmp(line, "[gx]", 4) || !strncmp(line, "[debug]", 7))
+        if (line[0] != '[' || !strncmp(line, "[gx]", 4) || !strncmp(line, "[debug]", 7) ||
+            !strncmp(line, "[net]", 5))
             fflush(s_log);
     }
 }
@@ -592,6 +594,11 @@ static void panel_port(void)
         panel_line("  No sound: run the DSP1 app once");
     else
         panel_line(dsp_audio_off() ? "    Sound is off (no_audio)." : "");
+    if (g_net == NET_HOST || g_net == NET_JOIN) {
+        panel_line(g_net == NET_HOST ? "    You are player 1. On the map:" : "    You are player 2. On the map:");
+        panel_line("    START, Add/Drop Players, then");
+        panel_line("    player 2 presses A twice.");
+    }
 }
 
 void plat_status(uint32_t prims)
@@ -674,7 +681,11 @@ int plat_mkdir(const char *path) { return mkdir(path, 0777); }
 
 /* save data on the SD card, next to the game files: it survives reinstalling
  * the CIA and is easy to back up */
-const char *plat_save_dir(void) { return "sdmc:/3ds/nsmbw/save"; }
+const char *plat_save_dir(void)
+{
+    /* the second player's console plays from the first one's save (net.c) */
+    return g_net == NET_JOIN ? "sdmc:/3ds/nsmbw/net_save" : "sdmc:/3ds/nsmbw/save";
+}
 
 /* Ends the title from here. Returning through exit() would free the heap while
  * the other threads still run on it, and would tell the system too late that
@@ -684,6 +695,7 @@ void gx_sync(void);
 static void quit_app(void)
 {
     rt_log("quit requested");
+    net_shutdown();
     gx_sync();
     gspWaitForVBlank();
     gfxExit();

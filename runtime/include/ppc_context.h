@@ -275,9 +275,14 @@ static inline void ppc_dcbz(uint32_t a) { memset(host_ptr(a & ~31u), 0, 32); }
 #if defined(RT_TRACE_ENABLED) || (defined(__3DS__) && !defined(RT_NO_TRACE))
 /* on 3DS unless RT_NO_TRACE: crash reports list the last guest functions entered */
 #define RT_TRACE_RING 1
-extern uint32_t g_trace_ring[1024];
+#ifdef RT_TRACE_ENABLED
+#define RT_TRACE_MASK 0x3FFFFu
+#else
+#define RT_TRACE_MASK 1023u
+#endif
+extern uint32_t g_trace_ring[RT_TRACE_MASK + 1];
 extern uint32_t g_trace_pos;
-#define RT_TRACE(a) (g_trace_ring[g_trace_pos++ & 1023] = (a))
+#define RT_TRACE(a) (g_trace_ring[g_trace_pos++ & RT_TRACE_MASK] = (a))
 #else
 #define RT_TRACE(a) ((void)0)
 #endif

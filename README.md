@@ -122,6 +122,26 @@ The Wii Remote is held sideways, as the game expects.
 | A / B (menus) | `A` / `B` | — |
 | Quit | close the window | START + SELECT |
 
+## Two players (3DS, local wireless)
+
+Two consoles, each with this game installed, can play together: one is Mario, the
+other Luigi, each on its own screen.
+
+1. Start the game on both. In the first three seconds press **X** on one (start a
+   game) and **Y** on the other (join a game).
+2. Go to the world map. The first player presses START and picks **Add/Drop
+   Players**; the second player presses A to join and A again for the character;
+   the first player confirms with A.
+
+Good to know:
+
+- It is not Download Play: that cannot carry a game of this size, so both consoles
+  need it installed, in the same version.
+- Both play from the first player's save. The second player's own save is not touched.
+- HOME and sleep are off while connected; START + SELECT quits. The other console then
+  plays on alone.
+- Tested with two emulators in one room, not yet on two real consoles.
+
 ## Options on the 3DS
 
 An empty file with one of these names in `SD:/3ds/nsmbw/`:

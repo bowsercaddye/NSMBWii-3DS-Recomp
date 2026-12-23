@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include "runtime.h"
 #include "platform.h"
+#include "net.h"
 
 void rt_main(void)
 {
@@ -32,6 +33,7 @@ void rt_main(void)
     if (load_rel_image(path))
         rt_fatal("missing %s", path);
 
+    net_menu();
     hw_init();
     ios_init();
     rt_log("jumping to %08lX", (unsigned long)entry);

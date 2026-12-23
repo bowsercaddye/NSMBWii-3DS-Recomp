@@ -184,3 +184,8 @@ PSMTXMultVec         hle_PSMTXMultVec
 0x80168180           wrap:lazy_MdlNode       # m3d::mdl_c::getMatrixForNode
 0x802CD4B0           wrap:lazy_LightMaps     # EGG::LightTextureManager
 0x801D4710           wrap:hook_heap_free     # MEMFreeToExpHeap
+
+# --- Two consoles, one game (runtime/src/net.c)
+0x800D9760           wrap:net_random_seed
+0x8006A130           wrap:net_BgmInfo
+0x80196600           wrap:net_sound_playing

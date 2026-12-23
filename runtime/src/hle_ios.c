@@ -14,6 +14,7 @@
 #include <string.h>
 #include "runtime.h"
 #include "platform.h"
+#include "net.h"
 
 #include <sys/stat.h>
 #ifdef _MSC_VER
@@ -716,6 +717,7 @@ void ios_init(void)
     nand_host_path("/", host, sizeof host);
     mkdirs_for(host);
     plat_mkdir(host);
-    migrate_saves();
+    if (g_net != NET_JOIN)               /* that one has just come from the host */
+        migrate_saves();
     rt_log("save data in %s", plat_save_dir());
 }

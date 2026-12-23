@@ -66,7 +66,7 @@ void rt_log(const char *fmt, ...)
 }
 
 #ifdef RT_TRACE_RING
-uint32_t g_trace_ring[1024];
+uint32_t g_trace_ring[RT_TRACE_MASK + 1];
 uint32_t g_trace_pos;
 #endif
 
@@ -79,7 +79,7 @@ void rt_debug_dump(void)
     const char *env = getenv("NSMBW_TRACE_DEPTH");
     uint32_t depth = env ? (uint32_t)atoi(env) : 64, pos = g_trace_pos;
     for (uint32_t k = depth > 1024 ? 1024 : depth; k > 0; k--) {
-        uint32_t a = g_trace_ring[(pos - k) & 1023], off;
+        uint32_t a = g_trace_ring[(pos - k) & RT_TRACE_MASK], off;
         const char *n = symbol_name(a, &off);
         if (!strncmp(n, "_savegpr", 8) || !strncmp(n, "_restgpr", 8))
             continue;
@@ -147,7 +147,7 @@ void hle_OSFatal(PPCContext *c)
 #ifdef RT_TRACE_RING
     rt_log("last guest functions entered:");
     for (uint32_t k = 96; k > 0; k--) {
-        uint32_t a = g_trace_ring[(g_trace_pos - k) & 1023];
+        uint32_t a = g_trace_ring[(g_trace_pos - k) & RT_TRACE_MASK];
         rt_log("  %08lX %s", (unsigned long)a, symbol_name(a, &off));
     }
 #endif
@@ -177,7 +177,7 @@ void rt_fatal(const char *fmt, ...)
     if (depth > 1024)
         depth = 1024;
     for (uint32_t k = depth; k > 0; k--) {
-        uint32_t a = g_trace_ring[(g_trace_pos - k) & 1023];
+        uint32_t a = g_trace_ring[(g_trace_pos - k) & RT_TRACE_MASK];
         uint32_t off;
         const char *n = symbol_name(a, &off);
         if (!strncmp(n, "_savegpr", 8) || !strncmp(n, "_restgpr", 8) || strstr(n, "Interrupts"))
@@ -225,7 +225,7 @@ static volatile int s_sample_report;
 
 static void take_sample(void)
 {
-    uint32_t a = g_trace_ring[(g_trace_pos - 1) & 1023];
+    uint32_t a = g_trace_ring[(g_trace_pos - 1) & RT_TRACE_MASK];
     uint32_t h = (a * 2654435761u) >> 20;
     for (int i = 0; i < SAMPLE_SLOTS; i++, h = (h + 1) & (SAMPLE_SLOTS - 1)) {
         if (s_samples[h].addr == a || !s_samples[h].addr) {
@@ -658,7 +658,7 @@ void rt_crash_report(void (*out)(const char *line))
         enum { TRACE_SHOW = 32, HELPER_LO = 0x802DCCCCu, HELPER_HI = 0x802DCDC0u };
         uint32_t pick[TRACE_SHOW], n = 0;
         for (uint32_t k = 1; k <= 1024 && n < TRACE_SHOW; k++) {
-            uint32_t a = g_trace_ring[(g_trace_pos - k) & 1023];
+            uint32_t a = g_trace_ring[(g_trace_pos - k) & RT_TRACE_MASK];
             if (!a || (a >= HELPER_LO && a <= HELPER_HI))
                 continue;
             pick[n++] = a;         /* collected newest first */
