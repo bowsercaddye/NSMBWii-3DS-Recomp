@@ -46,7 +46,6 @@ enum {
 };
 uint32_t plat_input(void);
 
-int plat_italian(void);                   /* the console's language, for the menu */
 /* bytes free: C heap, memory the GPU reads, and what the system has left */
 void plat_memory(uint32_t *heap, uint32_t *linear, uint32_t *title);
 

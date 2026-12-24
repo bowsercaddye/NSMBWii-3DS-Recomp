@@ -615,7 +615,7 @@ static void panel_port(void)
     panel_line("    X                     View Map");
     panel_line("    START                 Pause / Menu");
     panel_line("    SELECT                Select World");
-    panel_line(plat_italian() ? "    SELECT (tieni premuto) Menu" : "    SELECT (hold)         Menu");
+    panel_line("    SELECT (hold)         Menu");
     panel_line("    START + SELECT        Quit");
     panel_line("");
     panel_line("  -----------------------------------");
@@ -644,20 +644,6 @@ static void panel_fps(void)
     panel_line("               %5.1f fps", (double)shown * 1e6 / (double)(now - since));
     since = now;
     shown = 0;
-}
-
-int plat_italian(void)
-{
-    static int it = -1;
-    if (it < 0) {
-        u8 lang = CFG_LANGUAGE_EN;
-        if (R_SUCCEEDED(cfguInit())) {
-            CFGU_GetSystemLanguage(&lang);
-            cfguExit();
-        }
-        it = lang == CFG_LANGUAGE_IT;
-    }
-    return it;
 }
 
 void plat_memory(uint32_t *heap, uint32_t *linear, uint32_t *title)

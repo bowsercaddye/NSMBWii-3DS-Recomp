@@ -39,6 +39,7 @@ volatile float g_stat_fps, g_stat_steps;
 enum { GO_NOTHING, GO_COURSE, GO_WORLD };
 static volatile int s_go;
 static volatile int s_go_world, s_go_level;
+static volatile int s_go_boss;            /* 1 + index in k_boss, 0: the start of the course */
 static volatile int s_lives;              /* asked for */
 
 /* with a save file chosen: on the map or in a course, not in a demo */
@@ -52,11 +53,29 @@ static int in_game(void)
 static int in_course(void) { return in_game() && ld16(SCENE_NOW) == SCENE_STAGE; }
 
 /* power-ups as the game numbers them */
-static const char *const k_power_en[] = {"as you are", "small", "Super", "Fire", "Mini", "Propeller", "Penguin", "Ice"};
-static const char *const k_power_it[] = {"come sei", "piccolo", "Super", "di fuoco", "Mini", "Elica", "Pinguino", "di ghiaccio"};
+static const char *const k_power[] = {"as you are", "small", "Super", "Fire", "Mini", "Propeller", "Penguin", "Ice"};
 static volatile int s_power;              /* 0: as he is, else the game's number + 1 */
 
-static void warp_course(PPCContext *c, int world, int level)
+/* Where a course's boss waits: the part of the course and the entrance in it
+ * that the last door leads to, as the course files have it. (A castle's part
+ * has another entrance, 3: there the boss is beaten and the airship leaves.) */
+static const struct { uint8_t file, area, entrance; uint16_t worlds; const char *name; } k_boss[] = {
+    {22, 1, 1, 0xFF, "Tower"},
+    {24, 1, 1, 0x7F, "Castle"},
+    {24, 3, 6, 1 << 7, "Bowser"},
+    {38, 0, 2, 1 << 3 | 1 << 5 | 1 << 7, "Ship"},
+};
+#define N_BOSS (sizeof k_boss / sizeof k_boss[0])
+
+static int boss_of(int world, int level)
+{
+    for (unsigned i = 0; i < N_BOSS; i++)
+        if (world < 9 && k_boss[i].file == level + 1 && (k_boss[i].worlds >> world & 1))
+            return (int)i + 1;
+    return 0;
+}
+
+static void warp_course(PPCContext *c, int world, int level, int boss)
 {
     uint32_t info = ld32(INFO_PTR), sp = c->r[1], at = sp - 48;
     st32(EXIT_MODE, 2);
@@ -64,13 +83,18 @@ static void warp_course(PPCContext *c, int world, int level)
     st32(info + 80, (uint32_t)world);
     st32(info + 84, (uint32_t)level);
     st8(info + 109, 0);
+    if (boss) {                           /* no checkpoint: it would win over the entrance */
+        st32(info + 12, 0xFFFFFFFFu);
+        st32(info + 32, 0xFFFFFFFFu);     /* world, course, part, entrance */
+    }
     if (s_power)
         for (uint32_t i = 0; i < 4; i++)
             if (ld32(P_ACTIVE + i * 4))
                 st32(P_POWER + (ld32(P_WHO + i * 4) & 3) * 4, (uint32_t)s_power - 1);
     for (uint32_t i = 0; i < 16; i += 4)
         st32(at + i, 0);
-    st8(at + 5, 0xFF);                    /* entrance: the course's own */
+    st8(at + 5, boss ? k_boss[boss - 1].entrance : 0xFF);  /* 0xFF: the course's own */
+    st8(at + 6, boss ? k_boss[boss - 1].area : 0);
     st8(at + 12, (uint8_t)world);
     st8(at + 13, (uint8_t)level);
     st8(at + 14, (uint8_t)world);
@@ -103,7 +127,14 @@ static void warp(int what, int world, int level)
 {
     s_go_world = world;
     s_go_level = level;
+    s_go_boss = 0;
     s_go = what;
+}
+
+static void warp_boss(int world, int i)
+{
+    warp(GO_COURSE, world, k_boss[i].file - 1);
+    s_go_boss = i + 1;
 }
 
 void menu_step(PPCContext *c)
@@ -116,7 +147,7 @@ void menu_step(PPCContext *c)
         was = now;
     }
 #ifndef __3DS__
-    /* test: NSMBW_WARP="step:world:level ...", level 0 for the world's map */
+    /* test: NSMBW_WARP="step:world:level ...", level 0 for the world's map, 51 - 54 for its bosses */
     static uint32_t step;
     static const char *t;
     if (!step++)
@@ -125,18 +156,24 @@ void menu_step(PPCContext *c)
         unsigned at, w, l;
         if (sscanf(t, "%u:%u:%u", &at, &w, &l) == 3 && step >= at) {
             if (in_game()) {
-                warp(l ? GO_COURSE : GO_WORLD, (int)w - 1, (int)l - 1);
+                if (l > 50 && l <= 50 + N_BOSS)
+                    warp_boss((int)w - 1, (int)l - 51);
+                else
+                    warp(l ? GO_COURSE : GO_WORLD, (int)w - 1, (int)l - 1);
                 t = strchr(t, ' ') ? strchr(t, ' ') + 1 : NULL;
             }
         }
     }
 #else
-    /* the same with a number in "warp": 401 is 4-1, 400 the map of world 4 */
+    /* the same with a number in "warp": 401 is 4-1, 400 the map of world 4, 451 its tower's boss */
     static int to = -1, wait;
     if (to < 0)
         to = rt_debug_num("warp", 0);
     if (to && in_game() && ++wait > 200) {
-        warp(to % 100 ? GO_COURSE : GO_WORLD, to / 100 - 1, to % 100 - 1);
+        if (to % 100 > 50 && to % 100 <= 50 + (int)N_BOSS)
+            warp_boss(to / 100 - 1, to % 100 - 51);
+        else
+            warp(to % 100 ? GO_COURSE : GO_WORLD, to / 100 - 1, to % 100 - 1);
         to = 0;
     }
 #endif
@@ -152,9 +189,9 @@ void menu_step(PPCContext *c)
     s_go = GO_NOTHING;
     if (!in_game())
         return;
-    rt_log("[menu] going to world %d, course %d", s_go_world + 1, go == GO_COURSE ? s_go_level + 1 : 0);
+    rt_log("[menu] going to world %d, course %d%s", s_go_world + 1, go == GO_COURSE ? s_go_level + 1 : 0, s_go_boss ? ", boss" : "");
     if (go == GO_COURSE)
-        warp_course(c, s_go_world, s_go_level);
+        warp_course(c, s_go_world, s_go_level, s_go_boss);
     else
         warp_world(c, s_go_world);
 }
@@ -200,15 +237,13 @@ enum { TAB_FPS, TAB_LEVELS, TAB_GAME, TAB_INFO, TABS };
 static volatile int s_tab, s_world, s_changed = 1;
 static volatile int s_focus = -1;         /* index of a button, for the keys */
 
-#define T(it, en) (plat_italian() ? (it) : (en))
-
 typedef struct { uint8_t row, col, w, h, on; int16_t id; char text[24]; } Button;
 #define MAX_BUTTONS 32
 typedef struct { Button b[MAX_BUTTONS]; int n; } Page;
 
 /* what a button does: a group, and which one of it */
 enum { DO_TAB = 0, DO_FPS_SET = 100, DO_FPS_ADD = 200, DO_STEPS = 300, DO_WORLD = 400, DO_COURSE = 500,
-       DO_MAP = 600, DO_POWER = 700, DO_LIVES = 800, DO_VOLUME = 900, DO_RESTART = 1000, DO_CLOSE = 1100 };
+       DO_MAP = 600, DO_POWER = 700, DO_LIVES = 800, DO_VOLUME = 900, DO_RESTART = 1000, DO_CLOSE = 1100, DO_BOSS = 1200, DO_BOSS_HERE = 1300 };
 
 static void button(Page *p, int row, int col, int w, int id, int on, const char *text)
 {
@@ -226,22 +261,21 @@ static void button(Page *p, int row, int col, int w, int id, int on, const char 
 
 /* courses of each world by the number of their file, as on the disc */
 static const uint8_t k_numbered[9] = {6, 6, 5, 5, 5, 6, 6, 7, 8};
-static const struct { uint8_t file; uint16_t worlds; const char *it, *en; } k_special[] = {
-    {21, 1 << 2 | 1 << 3 | 1 << 4 | 1 << 6, "Fant.", "Ghost"},
-    {22, 0xFF, "Torre", "Tower"},
-    {24, 0xFF, "Cast.", "Castle"},
-    {38, 1 << 3 | 1 << 5 | 1 << 7, "Nave", "Ship"},
+static const struct { uint8_t file; uint16_t worlds; const char *name; } k_special[] = {
+    {21, 1 << 2 | 1 << 3 | 1 << 4 | 1 << 6, "Ghost"},
+    {22, 0xFF, "Tower"},
+    {24, 0xFF, "Castle"},
+    {38, 1 << 3 | 1 << 5 | 1 << 7, "Ship"},
 };
 
 static void build(Page *p)
 {
     char t[24];
     p->n = 0;
-    static const char *const tab_it[TABS] = {"FPS", "LIVELLI", "GIOCO", "INFO"};
-    static const char *const tab_en[TABS] = {"FPS", "LEVELS", "GAME", "INFO"};
+    static const char *const tab[TABS] = {"FPS", "LEVELS", "GAME", "INFO"};
     for (int i = 0; i < TABS; i++)
-        button(p, 2, i * 10, i == TABS - 1 ? 10 : 9, DO_TAB + i, s_tab == i, T(tab_it, tab_en)[i]);
-    button(p, 27, 26, 13, DO_CLOSE, 0, T("Chiudi", "Close"));
+        button(p, 2, i * 10, i == TABS - 1 ? 10 : 9, DO_TAB + i, s_tab == i, tab[i]);
+    button(p, 27, 26, 13, DO_CLOSE, 0, "Close");
     switch (s_tab) {
     case TAB_FPS: {
         static const int add[4] = {-5, -1, 1, 5}, set[6] = {10, 15, 20, 25, 30, 0};
@@ -272,23 +306,28 @@ static void build(Page *p)
             for (unsigned i = 0; i < sizeof k_special / sizeof k_special[0]; i++)
                 if (k_special[i].worlds >> s_world & 1) {
                     button(p, 10 + n / 5 * 4, 1 + n % 5 * 8, 6, DO_COURSE + k_special[i].file, 0,
-                           T(k_special[i].it, k_special[i].en));
+                           k_special[i].name);
                     n++;
                 }
+            for (unsigned i = n = 0; i < N_BOSS; i++)
+                if (k_boss[i].worlds >> s_world & 1)
+                    button(p, 19, 1 + n++ * 10, 8, DO_BOSS + (int)i, 0, k_boss[i].name);
             button(p, 23, 1, 6, DO_POWER + 0, 0, "<");
             button(p, 23, 33, 6, DO_POWER + 1, 0, ">");
-            button(p, 27, 1, 23, DO_MAP + 0, 0, T("Mappa del mondo", "This world's map"));
+            button(p, 27, 1, 23, DO_MAP + 0, 0, "This world's map");
         }
         break;
     case TAB_GAME:
         button(p, 8, 1, 8, DO_VOLUME + 0, 0, "-");
         button(p, 8, 31, 8, DO_VOLUME + 1, 0, "+");
         if (in_game()) {
-            button(p, 13, 1, 18, DO_LIVES + 5, 0, T("5 vite", "5 lives"));
-            button(p, 13, 21, 18, DO_LIVES + 99, 0, T("99 vite", "99 lives"));
+            button(p, 13, 1, 18, DO_LIVES + 5, 0, "5 lives");
+            button(p, 13, 21, 18, DO_LIVES + 99, 0, "99 lives");
             if (in_course()) {
-                button(p, 17, 1, 38, DO_RESTART, 0, T("Ricomincia il livello", "Start the course again"));
-                button(p, 21, 1, 38, DO_MAP + 1, 0, T("Torna alla mappa", "Back to the map"));
+                button(p, 17, 1, 38, DO_RESTART, 0, "Start the course again");
+                button(p, 21, 1, 38, DO_MAP + 1, 0, "Back to the map");
+                if (boss_of(ld8(COURSE + 12), ld8(COURSE + 13)))
+                    button(p, 25, 1, 23, DO_BOSS_HERE, 0, "Go to the boss");
             }
         }
         break;
@@ -328,6 +367,14 @@ static void press(int id)
         return;
     }
     case DO_RESTART: warp(GO_COURSE, (int)ld8(COURSE + 12), (int)ld8(COURSE + 13)); close_menu(); return;
+    case DO_BOSS: warp_boss(s_world, arg); close_menu(); return;
+    case DO_BOSS_HERE: {
+        int b = boss_of(ld8(COURSE + 12), ld8(COURSE + 13));
+        if (b)
+            warp_boss((int)ld8(COURSE + 12), b - 1);
+        close_menu();
+        return;
+    }
     case DO_CLOSE: close_menu(); return;
     }
 }
@@ -440,57 +487,59 @@ int menu_draw(MenuScreen *m)
     memset(m->ch, ' ', sizeof m->ch);
     memset(m->color, MC_TEXT, sizeof m->color);
     char t[64];
-    centered(m, 1, MC_TITLE, T("MENU  (il gioco e' in pausa)", "MENU  (the game is paused)"));
+    centered(m, 1, MC_TITLE, "MENU  (the game is paused)");
 
     switch (s_tab) {
     case TAB_FPS:
         if (g_opt_fps)
-            snprintf(t, sizeof t, T("Limite: %d fps", "Limit: %d fps"), g_opt_fps);
+            snprintf(t, sizeof t, "Limit: %d fps", g_opt_fps);
         else
-            snprintf(t, sizeof t, "%s", T("Nessun limite", "No limit"));
+            snprintf(t, sizeof t, "%s", "No limit");
         centered(m, 6, MC_TITLE, t);
-        centered(m, 16, MC_TITLE, T("Passi di gioco per immagine (massimo)", "Steps of the game per picture (most)"));
-        text(m, 22, 1, MC_NOTE, T("1: se il 3DS non ce la fa rallenta", "1: slow motion when the 3DS is late"));
-        text(m, 23, 1, MC_NOTE, T("2-5: va piu' veloce, ma a scatti", "2-5: faster, but less smooth"));
+        centered(m, 16, MC_TITLE, "Steps of the game per picture (most)");
+        text(m, 22, 1, MC_NOTE, "1: slow motion when the 3DS is late");
+        text(m, 23, 1, MC_NOTE, "2-5: faster, but less smooth");
         break;
     case TAB_LEVELS:
-        snprintf(t, sizeof t, T("Mondo %d", "World %d"), s_world + 1);
+        snprintf(t, sizeof t, "World %d", s_world + 1);
         centered(m, 7, MC_TITLE, t);
         if (in_game()) {
-            snprintf(t, sizeof t, "Mario: %s", T(k_power_it, k_power_en)[s_power]);
+            snprintf(t, sizeof t, "Mario: %s", k_power[s_power]);
             centered(m, 24, MC_TITLE, t);
+            if (s_world < 8)
+                centered(m, 18, MC_TITLE, "Straight to the boss:");
         } else {
-            centered(m, 14, MC_TITLE, T("Prima scegli un file di salvataggio", "First choose a save file"));
-            centered(m, 15, MC_TEXT, T("ed entra nella mappa.", "and enter the map."));
+            centered(m, 14, MC_TITLE, "First choose a save file");
+            centered(m, 15, MC_TEXT, "and enter the map.");
         }
         break;
     case TAB_GAME:
         snprintf(t, sizeof t, "Volume: %d%%", g_opt_volume);
         centered(m, 9, MC_TITLE, t);
         if (!in_game())
-            centered(m, 15, MC_NOTE, T("Il resto appare durante la partita.", "The rest appears while you play."));
+            centered(m, 15, MC_NOTE, "The rest appears while you play.");
         break;
     case TAB_INFO: {
-        snprintf(t, sizeof t, T("Immagini al secondo   %5.1f", "Pictures a second     %5.1f"), (double)g_stat_fps);
+        snprintf(t, sizeof t, "Pictures a second     %5.1f", (double)g_stat_fps);
         text(m, 7, 3, MC_TEXT, t);
-        snprintf(t, sizeof t, T("Velocita' del gioco   %4.0f %%", "Speed of the game     %4.0f %%"),
+        snprintf(t, sizeof t, "Speed of the game     %4.0f %%",
                  (double)g_stat_steps * 100 / 59.94);
         text(m, 9, 3, MC_TEXT, t);
         uint32_t heap, linear, title;
         plat_memory(&heap, &linear, &title);
-        snprintf(t, sizeof t, T("Memoria libera        %4lu KB", "Free memory           %4lu KB"), (unsigned long)title >> 10);
+        snprintf(t, sizeof t, "Free memory           %4lu KB", (unsigned long)title >> 10);
         text(m, 11, 3, MC_TEXT, t);
-        snprintf(t, sizeof t, T("Memoria grafica       %4lu KB", "Free graphics memory  %4lu KB"), (unsigned long)linear >> 10);
+        snprintf(t, sizeof t, "Free graphics memory  %4lu KB", (unsigned long)linear >> 10);
         text(m, 13, 3, MC_TEXT, t);
-        snprintf(t, sizeof t, T("Modello               %s 3DS", "Model                 %s 3DS"), g_old3ds ? "Old" : "New");
+        snprintf(t, sizeof t, "Model                 %s 3DS", g_old3ds ? "Old" : "New");
         text(m, 15, 3, MC_TEXT, t);
-        text(m, 17, 3, MC_NOTE, T("Versione del " __DATE__, "Built " __DATE__));
-        text(m, 20, 3, MC_NOTE, T("Numeri di prima della pausa.", "Numbers from before the pause."));
+        text(m, 17, 3, MC_NOTE, "Built " __DATE__);
+        text(m, 20, 3, MC_NOTE, "Numbers from before the pause.");
         break;
     }
     }
     if (s_tab != TAB_LEVELS || !in_game())
-        text(m, 28, 1, MC_NOTE, T("L/R: scheda  A: ok", "L/R: page  A: ok"));
+        text(m, 28, 1, MC_NOTE, "L/R: page  A: ok");
 
     Page p;
     build(&p);

@@ -137,14 +137,15 @@ static float quick_sin(float v)
     return v < 0 ? -f : f;
 }
 
-static void heights(uint32_t w, uint32_t n)
+static void heights(uint32_t w, uint32_t n, uint32_t kind, float *h)
 {
-    static float h[N_STRIPS + 1];
     uint32_t mode = ld8(w - 11512);
     float a = ldf32(NUMBERS + 96), b = ldf32(NUMBERS + 104);
     uint32_t da = 0x36B0, db = 0x2328;
     if (mode == 1) {
         a = ldf32(NUMBERS + 112), b = ldf32(NUMBERS + 120), da = 0x4650, db = 0x2710;
+        if (kind == 2)
+            a = b = ldf32(TOC - 25128), da = 0x2710, db = 0x1388;
     } else if (mode == 2) {
         a = ldf32(NUMBERS + 128), b = ldf32(NUMBERS + 136), da = 0x32C8;
     } else if (mode == 4) {
@@ -158,6 +159,8 @@ static void heights(uint32_t w, uint32_t n)
         if (w0 == 5 && l0 == 2)
             a = b = ldf32(TOC - 25104), da = 0x36B0, db = 0x2328;
     }
+    if (kind == 1)
+        a = ldf32(TOC - 25100), b = ldf32(TOC - 25096), da = 0x076C, db = 0x1B58;
     float step = ldf32(TOC - 25068), one = ldf32(TOC - 25176);
     uint32_t pa = ld32(w - 11520), pb = ld32(w - 11516);
     for (uint32_t i = 0; i <= n; i++, pa += da, pb += db) {
@@ -198,6 +201,77 @@ static void heights(uint32_t w, uint32_t n)
     }
 }
 
+/* the strips from *a to *b are the ones between two places, and one or two more */
+static void strips_in(float from, float to, float wide, uint32_t n, uint32_t *a, uint32_t *b)
+{
+    float lo = floorf(from / wide) - 1, hi = ceilf(to / wide) + 1;
+    *a = !(lo > 0) ? 0 : lo > (float)n ? n + 1 : (uint32_t)lo;
+    *b = !(hi > 0) ? 0 : hi > (float)n ? n + 1 : (uint32_t)hi + 1;
+    if (*b > n + 1)
+        *b = n + 1;
+}
+
+/* Lava (kinds 1 and 2) burns a player who is under it, and leaves its heights
+ * on the screen for others. The original looks the four players up at every
+ * strip: 4400 times in every step, and that was most of a step. Here only the
+ * strips a player is at are looked at. */
+static void burn(PPCContext *c, uint32_t w, uint32_t n, const float *h)
+{
+    uint32_t things = ld32(SDA - 22704) + 0x90000u, sp = c->r[1], who[4], a[4], b[4], first = n + 1, end = 0;
+    float left = ld32(w - 11544) ? ldf32(w - 11668) : ldf32(things - 412), top = ldf32(w - 11664);
+    float wide = ldf32(TOC - 25184), near = ldf32(TOC - 25092), under = ldf32(TOC - 25056);
+    c->r[1] = sp - 64;
+    st32(c->r[1], sp);
+    for (uint32_t p = 0; p < 4; p++) {
+        c->r[3] = p;
+        f_8005F900(c);
+        who[p] = c->r[3];
+        a[p] = b[p] = 0;
+        if (!who[p])
+            continue;
+        float x = ldf32(who[p] + 172) - left;
+        strips_in(x - near, x + near, wide, n, &a[p], &b[p]);
+        if (a[p] < b[p]) {
+            first = a[p] < first ? a[p] : first;
+            end = b[p] > end ? b[p] : end;
+        }
+    }
+    for (uint32_t i = first; i < end; i++) {
+        float x = left + wide * (float)i, y = top + h[i];
+        for (uint32_t p = 0; p < 4; p++) {
+            if (i < a[p] || i >= b[p])
+                continue;
+            float at = ldf32(who[p] + 172);
+            if (!(x > at - near && x < near + at && ldf32(who[p] + 176) < y - under))
+                continue;
+            c->r[3] = who[p];
+            c->r[4] = 4;
+            f_8004DB40(c);
+            if (c->r[3])
+                continue;
+            static PPCContext kept;            /* it leaves another f29 */
+            kept = *c;
+            c->r[3] = who[p];
+            c->r[4] = 0;
+            c->r[5] = 7;
+            ppc_call_indirect(c, ld32(ld32(who[p] + 96) + 1012));
+            memcpy(&c->r[13], &kept.r[13], 19 * sizeof c->r[0]);
+            memcpy(&c->f[14], &kept.f[14], 18 * sizeof c->f[0]);
+            memcpy(&c->ps1[14], &kept.ps1[14], 18 * sizeof c->ps1[0]);
+        }
+    }
+    c->r[1] = sp;
+
+    uint32_t cam = ld32(SDA - 22656), j = 0;
+    float from = ldf32(cam + 56), to = from + ldf32(cam + 64);
+    strips_in(from - left, to - left, wide, n, &first, &end);
+    for (uint32_t i = first; i < end && j < 80; i++) {
+        float x = left + wide * (float)i;
+        if (x > from && x < to)
+            stf32(things + 4 * j++ - 308, top + h[i] - under);
+    }
+}
+
 /* everything but the heights is the same in every step */
 static int as_before(uint32_t o, uint32_t n)
 {
@@ -216,15 +290,18 @@ static int as_before(uint32_t o, uint32_t n)
 void water_Waves(PPCContext *c, void (*orig)(PPCContext *c))
 {
     uint32_t w = c->r[3] + 0x10000u, n = ld32(w - 11524), kind = ld8(w - 11510), turn = ld32(w - 11540);
-    /* Kinds 1 and 2 look for the player at every strip. The phases are read as
-     * plain 16-bit numbers (GQR 3). */
-    if (kind == 1 || kind == 2 || n < 32 || n > N_STRIPS || (c->gqr[3] & 0x3F070000u) != 0x50000u || !as_before(w - 0x10000u, n)) {
+    static float h[N_STRIPS + 1];
+    /* the phases are read as plain 16-bit numbers (GQR 3) */
+    if (n < 32 || n > N_STRIPS || (c->gqr[3] & 0x3F070000u) != 0x50000u || !as_before(w - 0x10000u, n)) {
         orig(c);
         return;
     }
     st32(w - 11524, 0xFFFFFFFFu);
     orig(c);
     st32(w - 11524, n);
-    if (ld32(w - 11540) != turn)               /* it looked at the water at all */
-        heights(w, n);
+    if (ld32(w - 11540) == turn)               /* it did not look at the water at all */
+        return;
+    heights(w, n, kind, h);
+    if (kind == 1 || kind == 2)
+        burn(c, w, n, h);
 }

@@ -410,7 +410,6 @@ int plat_frame(void)
 
 /* Keyboard: arrows, Z = jump, X = run, C = shake, Enter = +, Backspace = -.
  * NSMBW_INPUT="frame:mask,frame:mask,..." scripts input for headless runs. */
-int plat_italian(void) { return 0; }
 void plat_memory(uint32_t *heap, uint32_t *linear, uint32_t *title) { *heap = *linear = *title = 0; }
 
 uint32_t plat_input(void)
