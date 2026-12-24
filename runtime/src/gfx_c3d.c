@@ -329,6 +329,29 @@ static void upload_rgba(C3D_Tex *tex, const uint32_t *src, int w, int h, int fx,
 {
     int W = tex->width, H = tex->height;
     uint32_t *dst = (uint32_t *)tex->data;
+    if (fx == 1 && fy == 1 && w == W && h == H) {      /* nearly all: the texels as they are */
+        uint8_t mx[8], my[8];
+        for (int i = 0; i < 8; i++) {
+            mx[i] = (uint8_t)morton8((uint32_t)i, 0);
+            my[i] = (uint8_t)morton8(0, (uint32_t)i);
+        }
+        int wide = tex->fmt == GPU_RGBA8;
+        for (int ty = 0; ty < H; ty += 8)
+            for (int tx = 0; tx < W; tx += 8, dst += wide ? 64 : 32)
+                for (int y = 0; y < 8; y++) {
+                    const uint32_t *s = src + (ty + y) * W + tx;
+                    for (int x = 0; x < 8; x++) {
+                        uint32_t c = s[x], i = mx[x] | my[y];
+                        if (wide)
+                            dst[i] = __builtin_bswap32(c);
+                        else
+                            ((uint16_t *)dst)[i] = texel16(c & 255, (c >> 8) & 255, (c >> 16) & 255, c >> 24, tex->fmt);
+                    }
+                }
+        GSPGPU_FlushDataCache(tex->data, tex->size);
+        g_gfx_loads++;
+        return;
+    }
     for (int y = 0; y < H; y++) {
         for (int x = 0; x < W; x++) {
             uint32_t r = 0, g = 0, b = 0, a = 0;
@@ -1340,14 +1363,15 @@ static void ind_texel(const IndUnit *iu, int x, int y, float out[3])
     }
 }
 
-/* the stage's texture coordinate (normalized) from the indirect lookup */
-static void ind_coord(const IndUnit *iu, const float *tc, float *s, float *t)
+/* What the indirect texture holds at a coordinate, filtered and biased. The
+ * stage's own coordinate is ind_matrix() times this. */
+static void ind_vec(const IndUnit *iu, const float *tc, float ic[3])
 {
     float q = tc[2] != 0 ? tc[2] : 1.0f;
     float x = tc[0] / q / (float)(1 << iu->ss_s) * iu->gw - 0.5f;
     float y = tc[1] / q / (float)(1 << iu->ss_t) * iu->gh - 0.5f;
     int x0 = (int)floorf(x), y0 = (int)floorf(y);
-    float fx = x - x0, fy = y - y0, a[3], b[3], c[3], d[3], ic[3];
+    float fx = x - x0, fy = y - y0, a[3], b[3], c[3], d[3];
     ind_texel(iu, x0, y0, a);
     ind_texel(iu, x0 + 1, y0, b);
     ind_texel(iu, x0, y0 + 1, c);
@@ -1357,9 +1381,26 @@ static void ind_coord(const IndUnit *iu, const float *tc, float *s, float *t)
         if (iu->bias & (1 << k))
             ic[k] -= 128.0f;
     }
+}
+
+/* rows for the stage's normalized s and t */
+static void ind_matrix(const IndUnit *iu, float m[2][4])
+{
     float k = 1.0f / 8.0f * ldexpf(1.0f, -iu->shift);
-    *s = (iu->m[0][0] * ic[0] + iu->m[0][1] * ic[1] + iu->m[0][2] * ic[2]) * k * iu->inv_w;
-    *t = (iu->m[1][0] * ic[0] + iu->m[1][1] * ic[1] + iu->m[1][2] * ic[2]) * k * iu->inv_h;
+    for (int i = 0; i < 3; i++) {
+        m[0][i] = iu->m[0][i] * k * iu->inv_w;
+        m[1][i] = iu->m[1][i] * k * iu->inv_h;
+    }
+    m[0][3] = m[1][3] = 0;
+}
+
+static void ind_coord(const IndUnit *iu, const float *tc, float *s, float *t)
+{
+    float ic[3], m[2][4];
+    ind_vec(iu, tc, ic);
+    ind_matrix(iu, m);
+    *s = m[0][0] * ic[0] + m[0][1] * ic[1] + m[0][2] * ic[2];
+    *t = m[1][0] * ic[0] + m[1][1] * ic[1] + m[1][2] * ic[2];
 }
 
 /* Which texgens and which rasterized color channel a primitive will actually
@@ -1975,10 +2016,9 @@ static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
                 if (!BITS(g, 2, 1))
                     s[2] = 1.0f;
             } else if (b->mode[u] == 2) {
-                float tc[3];
+                float tc[3];               /* the shader has the matrix (tl_uniforms) */
                 gx_texgen(in, b->ds.ind[u].icoord, tc);
-                ind_coord(&b->ds.ind[u], tc, &s[0], &s[1]);
-                s[2] = 1.0f;
+                ind_vec(&b->ds.ind[u], tc, s);
             } else if (b->mode[u] == 3) {
                 /* a color texgen's coordinate is the channel's rgb, with no
                  * texture matrix, projection or post matrix (gx_vertex.c) */
@@ -2057,14 +2097,18 @@ static int gpu_color_texgen(void)
 /* The light textures are themselves one quad each, whose colour ramps are
  * looked up through a normal map. Doing that at the four corners only leaves
  * a flat, dark light, and everything lit by it dark: such a quad is cut into
- * a grid. Lights rarely move, so the finished vertices are kept. */
+ * a grid. The lights turn all the time, but that is only the matrix the looked
+ * up values go through, and the shader does that: the vertices are the same
+ * for all of them, and stay where the GPU reads them. (Looking up 1,500 of
+ * them a picture anew was 45% of the graphics thread's time in 4-1.) */
 #define GRID 16
 #define GRID_VERTS ((GRID + 1) * (GRID + 1))
 #define GRID_IDX (GRID * GRID * 6)
-#define GRID_CACHE 48
+#define GRID_CACHE 24
 typedef struct { uint32_t hash, hash2, use; TLVert *v; } GridSlot;
 static GridSlot s_grid[GRID_CACHE];
 static uint32_t s_grid_idx[GRID_IDX], s_grid_hits, s_grid_built;
+static u16 *s_grid_ibuf;                   /* the same for the GPU */
 
 /* its corners in the order p r s q; 0: not such a quad */
 static int grid_corners(const GXRawVertex *c[4], const GXRawVertex *v, const uint32_t *idx)
@@ -2112,9 +2156,13 @@ static void grid_verts(GXRawVertex *g, const GXRawVertex *const c[4])
 
 static uint32_t hash_words(uint32_t h, const void *p, size_t bytes)
 {
-    const uint32_t *w = p;
-    for (size_t i = 0; i < bytes / 4; i++)
-        h = (h ^ w[i]) * 16777619u;
+    /* memcpy: read as words where they lie, the compiler took floats just
+     * stored in a local array for unused, and the hash was of the stack */
+    for (size_t i = 0; i < bytes / 4; i++) {
+        uint32_t w;
+        memcpy(&w, (const uint8_t *)p + i * 4, 4);
+        h = (h ^ w) * 16777619u;
+    }
     return h;
 }
 
@@ -2137,9 +2185,8 @@ static const TLVert *grid_cached(const GXRawVertex *v, const GXRawVertex *const 
                 continue;
             if (iu->tiled)
                 return NULL;               /* rendered: its pixels may change */
-            IndUnit id = *iu;
-            id.rgba = NULL;                /* named by its key */
-            h[k] = hash_words(h[k], &id, sizeof id);
+            const int id[] = {(int)iu->key, iu->icoord, iu->ss_s, iu->ss_t, iu->bias, iu->gw, iu->gh, iu->ws, iu->wt, iu->dw, iu->dh};
+            h[k] = hash_words(h[k], id, sizeof id);
             for (int i = 0; i < 4; i++) {
                 float tc[3];
                 gx_texgen(&v[i], iu->icoord, tc);
@@ -2158,7 +2205,14 @@ static const TLVert *grid_cached(const GXRawVertex *v, const GXRawVertex *const 
         if (!g->v || (old->v && g->use < old->use))
             old = g;
     }
-    if (!old->v && !(old->v = malloc(GRID_VERTS * sizeof(TLVert))))
+    if (!s_grid_ibuf) {
+        if (!(s_grid_ibuf = linearAlloc(GRID_IDX * sizeof *s_grid_ibuf)))
+            return NULL;
+        batch_indices(s_grid_ibuf, s_grid_idx, GRID_IDX, 0);
+    }
+    if (old->v && old->use + 3 > s_frame)
+        return NULL;                       /* the GPU may not have drawn it yet */
+    if (!old->v && !(old->v = linearAlloc(GRID_VERTS * sizeof(TLVert))))
         return NULL;
     old->hash = h[0];
     old->hash2 = h[1];
@@ -2282,6 +2336,16 @@ static void tl_uniforms(Batch *b)
                 for (int r = 0; r < 3; r++)
                     unif4(s_tl.post + u * 3 + r, &g_gx.xf_memf[0x500 + BITS(post, 0, 6) * 4 + r * 4]);
             }
+        } else if (b->mode[u] == 2) {
+            /* the source is what the indirect texture holds (ind_vec); its
+             * matrix goes where the post matrix does */
+            static const float last[4] = {0, 0, 0, 1};
+            float m[2][4];
+            ind_matrix(&b->ds.ind[u], m);
+            proj = dl = 1;
+            unif4(s_tl.post + u * 3, m[0]);
+            unif4(s_tl.post + u * 3 + 1, m[1]);
+            unif4(s_tl.post + u * 3 + 2, last);
         }
         C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_tl.b_proj + u, proj);
         C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_tl.b_dual + u, dl);
@@ -2358,14 +2422,20 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
         }
     }
 
+    const TLVert *kept = corners ? grid_cached(corners, c4, grid) : NULL;
     uint32_t slots = tl_slots(nverts);
-    ensure_space(slots, nidx);
-    if (s_vpos + slots > VBUF_VERTS || s_ipos + nidx > IBUF_INDICES)
-        return 1;
+    ensure_space(kept ? 0 : slots, kept ? 0 : nidx);
     TLVert *out = (TLVert *)&s_vbuf[s_vpos];
     u16 *ind = &s_ibuf[s_ipos];
-    s_vpos += slots;
-    s_ipos += nidx;
+    if (kept) {
+        out = (TLVert *)kept;
+        ind = s_grid_ibuf;
+    } else {
+        if (s_vpos + slots > VBUF_VERTS || s_ipos + nidx > IBUF_INDICES)
+            return 1;
+        s_vpos += slots;
+        s_ipos += nidx;
+    }
 
     static const float bytes[4] = {1 / 255.0f, 1 / 255.0f, 1 / 255.0f, 1 / 255.0f};
     if (!keep)
@@ -2373,13 +2443,11 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
     static const float one[3] = {1, 1, 1};
     tl_layout(7, 0, bytes, one);
 
-    const TLVert *kept = corners ? grid_cached(corners, c4, grid) : NULL;
-    if (kept) {
-        memcpy(out, kept, nverts * sizeof *out);
-    } else {
+    if (!kept) {
         if (corners)
             grid_verts(grid, c4);
         tl_write_verts(out, corners ? grid : v, nverts);
+        batch_indices(ind, idx, nidx, 0);
     }
     /* a grid's vertices all have the matrices of its first corner */
     if (corners)
@@ -2387,7 +2455,6 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
     else
         rows_of(v, nverts, b->rows);
     rows_upload(b->rows);
-    batch_indices(ind, idx, nidx, 0);
     if (!keep) {
         apply_program(cached_program(&b->ds));
         apply_fragment_ops();

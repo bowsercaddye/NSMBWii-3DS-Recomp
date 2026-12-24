@@ -269,6 +269,11 @@ static void profiler(void *arg)
             prof_report();
         }
     }
+#elif defined RT_GXPROF
+    for (;;) {
+        svcSleepThread(1000000LL);
+        gxprof_sample();
+    }
 #endif
 }
 

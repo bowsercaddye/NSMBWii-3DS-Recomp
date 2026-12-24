@@ -116,6 +116,35 @@ static void to_memory(const void *p, uint32_t n)
     DSP_FlushDataCache(p, n);
 }
 
+/* the game's memory holds all of this */
+static int there(uint32_t at, uint32_t bytes)
+{
+    uint32_t a = at & 0x1FFFFFFFu;
+    if (a >= GUEST_RAM || bytes > GUEST_RAM - a)
+        return 0;
+#ifdef RT_LAZY_RAM
+    return !bytes || (gram_backed(vaddr(at)) && gram_backed(vaddr(at + bytes - 1)));
+#else
+    return 1;
+#endif
+}
+
+/* Can this be read from where it is to where it ends? The game sets up a voice
+ * a register at a time, and one was seen here with the start of its new sound
+ * and the end of the one before, 6 KiB further back: from there to the end is
+ * then all of the address space. The Wii would play a moment of whatever is
+ * there; here such a voice waits, silent, for the rest of its settings. */
+static int playable(const VoiceDesc *d)
+{
+    uint32_t from = d->looping && d->cur >= d->start ? d->start : d->cur, n;
+    if (d->end < from || (d->looping && d->end <= d->start))
+        return 0;
+    n = d->end - from;
+    if (d->format == 0)
+        return samples_on_disc(vaddr(from >> 1)) || there(from >> 1, (n >> 1) + 1);
+    return d->format == 0x0A ? there(from * 2, n * 2 + 2) : there(from, n + 1);
+}
+
 /* ---------------------------------------------------------- the sounds kept */
 
 static void sound_free(Sound *s)
@@ -342,6 +371,8 @@ int voice_play(const VoiceDesc *d)
     }
     if (id >= 0)
         chan_stop(id);
+    if (!playable(d))
+        return 1;                          /* not known here: looked at again next turn */
     id = chan_get(l + r > 0.05f ? l + r : 0.05f);     /* most begin at nothing and swell */
     Sound *s = id >= 0 ? sound_get(d, (uint32_t)d->rate) : NULL;
     if (!s) {
@@ -385,17 +416,6 @@ int voice_play(const VoiceDesc *d)
         ndspChnWaveBufAdd(id, &c->wb[k]);
     }
     return 0;
-}
-
-/* the game's memory holds all of this */
-static int there(uint32_t at, uint32_t bytes)
-{
-#ifdef RT_LAZY_RAM
-    return gram_backed(vaddr(at)) && gram_backed(vaddr(at + bytes - 1));
-#else
-    (void)at; (void)bytes;
-    return 1;
-#endif
 }
 
 /* Music: hand over what the ring holds next, as far as there is room. Moves

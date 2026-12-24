@@ -77,9 +77,10 @@ static void decode_cmpr_sub(const uint8_t *s, uint32_t *dst, int stride, int x0,
         pal[2] = rgba((r0 + r1) / 2, (g0 + g1) / 2, (b0 + b1) / 2, 255);
         pal[3] = rgba((r0 + r1) / 2, (g0 + g1) / 2, (b0 + b1) / 2, 0);
     }
-    for (int y = 0; y < 4; y++) {
+    int st = s_shift > 2 ? 1 : 1 << s_shift;     /* only those PUT keeps */
+    for (int y = 0; y < 4; y += st) {
         uint8_t bits = s[4 + y];
-        for (int x = 0; x < 4; x++) {
+        for (int x = 0; x < 4; x += st) {
             int px = x0 + x, py = y0 + y;
             if (px < w && py < h)
                 PUT(dst, stride, px, py, pal[(bits >> (6 - 2 * x)) & 3]);
@@ -91,6 +92,7 @@ static void decode(const uint8_t *src, uint32_t fmt, int w, int h, uint32_t tlut
 {
     int bw, bh, bytes;
     block_dims(fmt, &bw, &bh, &bytes);
+    int st = s_shift > 2 ? 1 : 1 << s_shift;     /* of a large one, only the pixels PUT keeps */
     for (int by = 0; by < h; by += bh) {
         for (int bx = 0; bx < w; bx += bw) {
             const uint8_t *b = src;
@@ -100,8 +102,8 @@ static void decode(const uint8_t *src, uint32_t fmt, int w, int h, uint32_t tlut
                     decode_cmpr_sub(b + k * 8, dst, w, bx + (k & 1) * 4, by + (k >> 1) * 4, w, h);
                 continue;
             }
-            for (int y = 0; y < bh; y++) {
-                for (int x = 0; x < bw; x++) {
+            for (int y = 0; y < bh; y += st) {
+                for (int x = 0; x < bw; x += st) {
                     int px = bx + x, py = by + y, i = y * bw + x;
                     uint32_t c;
                     switch (fmt) {

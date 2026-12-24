@@ -64,6 +64,8 @@ DCFlushRangeNoSync   hle_DCRange
 DCStoreRangeNoSync   hle_DCRange
 ICInvalidateRange    hle_nop
 DCZeroRange          hle_DCZeroRange   # this one really does zero memory
+0x801D8190           hle_UncompressLZ      # CXUncompressLZ: the sheet of blocks, not flushed by the game
+0x800DF3A0           wrap:tex_Copy         # the same for a file that is not packed
 
 # --- Guest RAM on demand (runtime/src/guest_ram.c, Old 3DS build)
 # "wrap:name" keeps the recompiled function and calls name(c, original).

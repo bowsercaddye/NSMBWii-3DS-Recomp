@@ -1096,6 +1096,65 @@ void hle_DCZeroRange(PPCContext *c)
  * changed texture there is. */
 void hle_DCRange(PPCContext *c) { gx_mem_written(c->r[3], c->r[4]); }
 
+/* CXUncompressLZ (source, destination). The sheet with a course's blocks is
+ * unpacked by it, straight to where the GPU reads it, and the game says
+ * nothing: on the Wii the cache has long been written back by the time it is
+ * drawn. So it is said here. The sheet of the course before stayed otherwise,
+ * and was corrected a few rows a picture over the next 32 pictures, with 780 ms
+ * of decoding each on an Old 3DS. Unpacking in C is quicker too. */
+void hle_UncompressLZ(PPCContext *c)
+{
+    uint32_t dest = c->r[4];
+    const uint8_t *s = host_ptr(c->r[3]);
+    uint8_t *d = host_ptr(dest);
+    int ext = s[0] & 15;
+    uint32_t left = s[1] | s[2] << 8 | (uint32_t)s[3] << 16;
+    s += 4;
+    if (!left) {
+        left = s[0] | s[1] << 8 | s[2] << 16 | (uint32_t)s[3] << 24;
+        s += 4;
+    }
+    uint32_t total = left;
+    while (left) {
+        uint32_t flags = *s++;
+        for (int i = 0; i < 8 && left; i++, flags <<= 1) {
+            if (!(flags & 0x80)) {
+                *d++ = *s++;
+                left--;
+                continue;
+            }
+            uint32_t n = s[0] >> 4;
+            if (!ext) {
+                n += 3;
+            } else if (n == 1) {
+                n = ((s[0] & 15u) << 12 | (uint32_t)s[1] << 4 | s[2] >> 4) + 0x111;
+                s += 2;
+            } else if (n == 0) {
+                n = ((s[0] & 15u) << 4 | s[1] >> 4) + 0x11;
+                s += 1;
+            } else {
+                n += 1;
+            }
+            const uint8_t *from = d - (((s[0] & 15u) << 8 | s[1]) + 1);
+            s += 2;
+            if (n > left)
+                n = left;
+            left -= n;
+            while (n--)                    /* may overlap: that is how runs are written */
+                *d++ = *from++;
+        }
+    }
+    gx_mem_written(dest, total);
+}
+
+/* the same for a file that is not packed (source, destination, size) */
+void tex_Copy(PPCContext *c, void (*orig)(PPCContext *c))
+{
+    uint32_t dest = c->r[4], n = c->r[5];
+    orig(c);
+    gx_mem_written(dest, n);
+}
+
 void hle_OSEnableInterrupts(PPCContext *c)
 {
     uint32_t old = (c->msr >> 15) & 1;

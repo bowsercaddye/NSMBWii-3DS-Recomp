@@ -130,6 +130,15 @@ void menu_step(PPCContext *c)
             }
         }
     }
+#else
+    /* the same with a number in "warp": 401 is 4-1, 400 the map of world 4 */
+    static int to = -1, wait;
+    if (to < 0)
+        to = rt_debug_num("warp", 0);
+    if (to && in_game() && ++wait > 200) {
+        warp(to % 100 ? GO_COURSE : GO_WORLD, to / 100 - 1, to % 100 - 1);
+        to = 0;
+    }
 #endif
     if (s_lives) {
         for (uint32_t i = 0; i < 4 && in_game(); i++)

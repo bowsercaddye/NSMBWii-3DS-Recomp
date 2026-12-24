@@ -329,11 +329,21 @@ void ram_ChildHeap(PPCContext *c, orig_t orig)
     unmark(&s_child);
 }
 
+/* A new block: whatever was read from there before (a texture, a model) is not
+ * there any more, and what is written now may not be announced. Small ones are
+ * left out, they come and go all the time. */
+static void renewed(uint32_t mem, uint32_t size)
+{
+    if (size >= 0x2000u)
+        gx_mem_written(mem, size);
+}
+
 /* AllocUsedBlockFromFreeBlock(heap lists, free block, memory, size, dir): it
  * writes the block header in front and a free block header right behind */
 void ram_ExpAllocUsed(PPCContext *c, orig_t orig)
 {
     uint32_t mem = c->r[5], size = c->r[6];
+    renewed(mem, size);
     gram_commit(mem - 0x10u, 0x10u + block_len(size));
     gram_commit(mem + size, 0x14u);
     orig(c);
@@ -395,12 +405,16 @@ void ram_FrmAlloc(PPCContext *c, orig_t orig)
     int32_t align = (int32_t)c->r[5];
     if (align >= 0) {
         uint32_t at = (head + (uint32_t)align - 1u) & ~((uint32_t)align - 1u);
-        if (at + size <= tail)
+        if (at + size <= tail) {
             gram_commit(head, at - head + block_len(size));
+            renewed(at, size);
+        }
     } else if (tail - head >= size) {
         uint32_t at = (tail - size) & ~((uint32_t)-align - 1u);
-        if (at >= head)
+        if (at >= head) {
             gram_commit(at, block_len(tail - at));
+            renewed(at, tail - at);
+        }
     }
     unmark(&s_child);
     orig(c);
