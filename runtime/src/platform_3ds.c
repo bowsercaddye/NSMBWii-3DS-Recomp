@@ -958,6 +958,11 @@ int plat_frame(void)
         volume = g_opt_volume;
         ndspSetMasterVol((float)volume / 100.0f);
     }
+    /* mono: the sound chip adds up the two sides, nothing of a song is lost */
+    if (s_audio_ok > 0 && (ndspGetOutputMode() == NDSP_OUTPUT_MONO) == g_opt_stereo) {
+        ndspSetOutputMode(g_opt_stereo ? NDSP_OUTPUT_STEREO : NDSP_OUTPUT_MONO);
+        rt_log("audio: %s", g_opt_stereo ? "stereo" : "mono");
+    }
     return 1;
 }
 
@@ -1005,7 +1010,7 @@ int plat_audio_init(void)
         rt_log("audio: ndspInit failed (%08lX): is sdmc:/3ds/dspfirm.cdc there?", (unsigned long)r);
         return 0;
     }
-    ndspSetOutputMode(NDSP_OUTPUT_STEREO);
+    ndspSetOutputMode(g_opt_stereo ? NDSP_OUTPUT_STEREO : NDSP_OUTPUT_MONO);
     ndspChnSetInterp(0, NDSP_INTERP_LINEAR);
     ndspChnSetRate(0, 32000.0f);
     ndspChnSetFormat(0, NDSP_FORMAT_STEREO_PCM16);
@@ -1018,7 +1023,7 @@ int plat_audio_init(void)
         s_wbuf[i].nsamples = AUDIO_BLOCK;
         s_wbuf[i].status = NDSP_WBUF_DONE;
     }
-    rt_log("audio: on");
+    rt_log("audio: on, %s", g_opt_stereo ? "stereo" : "mono");
     return s_audio_ok = 1;
 }
 

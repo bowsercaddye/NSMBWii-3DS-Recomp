@@ -135,7 +135,7 @@ The Wii Remote is held sideways, as the game expects.
 | A on the world map ("View Map") | `A` | X |
 | + (pause) | `Enter` | START |
 | − | `Backspace` | SELECT (short press) |
-| Menu: frame rate limit, courses, bosses, lives, volume | | hold SELECT |
+| Menu: frame rate limit, courses, bosses, lives, volume, mono or stereo | | hold SELECT |
 | Let the item in reserve fall | | touch it on the lower screen |
 | A / B (menus) | `A` / `B` | — |
 | Quit | close the window | START + SELECT |

@@ -16,7 +16,7 @@
 #include "hud.h"
 #include "ppc_funcs.h"
 
-volatile int g_opt_fps, g_opt_steps, g_opt_volume = 100, g_menu_open;
+volatile int g_opt_fps, g_opt_steps, g_opt_volume = 100, g_opt_stereo, g_menu_open;
 volatile float g_stat_fps, g_stat_steps;
 
 #define HOLD_US 400000u                   /* SELECT this long opens the menu */
@@ -222,9 +222,10 @@ void menu_load(void)
         if (sscanf(line, "fps=%d", &v) == 1 && (v == 0 || (v >= 5 && v <= 60))) g_opt_fps = v;
         if (sscanf(line, "steps=%d", &v) == 1 && v >= 0 && v <= 5) g_opt_steps = v;
         if (sscanf(line, "volume=%d", &v) == 1 && v >= 0 && v <= 100) g_opt_volume = v;
+        if (sscanf(line, "stereo=%d", &v) == 1) g_opt_stereo = v == 1;
     }
     fclose(f);
-    rt_log("options: %d fps at most, %d steps for a picture, volume %d%%", g_opt_fps, g_opt_steps, g_opt_volume);
+    rt_log("options: %d fps at most, %d steps for a picture, volume %d%%, %s", g_opt_fps, g_opt_steps, g_opt_volume, g_opt_stereo ? "stereo" : "mono");
 }
 
 static void save(void)
@@ -237,7 +238,7 @@ static void save(void)
     FILE *f = fopen(path, "w");
     if (!f)
         return;
-    fprintf(f, "fps=%d\nsteps=%d\nvolume=%d\n", g_opt_fps, g_opt_steps, g_opt_volume);
+    fprintf(f, "fps=%d\nsteps=%d\nvolume=%d\nstereo=%d\n", g_opt_fps, g_opt_steps, g_opt_volume, g_opt_stereo);
     fclose(f);
 }
 
@@ -253,7 +254,7 @@ typedef struct { Button b[MAX_BUTTONS]; int n; } Page;
 
 /* what a button does: a group, and which one of it */
 enum { DO_TAB = 0, DO_FPS_SET = 100, DO_FPS_ADD = 200, DO_STEPS = 300, DO_WORLD = 400, DO_COURSE = 500,
-       DO_MAP = 600, DO_POWER = 700, DO_LIVES = 800, DO_VOLUME = 900, DO_RESTART = 1000, DO_CLOSE = 1100, DO_BOSS = 1200, DO_BOSS_HERE = 1300 };
+       DO_MAP = 600, DO_POWER = 700, DO_LIVES = 800, DO_VOLUME = 900, DO_RESTART = 1000, DO_CLOSE = 1100, DO_BOSS = 1200, DO_BOSS_HERE = 1300, DO_STEREO = 1400 };
 
 static void button(Page *p, int row, int col, int w, int id, int on, const char *text)
 {
@@ -330,13 +331,15 @@ static void build(Page *p)
         }
         break;
     case TAB_GAME:
-        button(p, 8, 1, 8, DO_VOLUME + 0, 0, "-");
-        button(p, 8, 31, 8, DO_VOLUME + 1, 0, "+");
+        button(p, 6, 1, 8, DO_VOLUME + 0, 0, "-");
+        button(p, 6, 31, 8, DO_VOLUME + 1, 0, "+");
+        button(p, 10, 1, 18, DO_STEREO + 0, !g_opt_stereo, "Mono");
+        button(p, 10, 21, 18, DO_STEREO + 1, g_opt_stereo, "Stereo");
         if (in_game()) {
-            button(p, 13, 1, 18, DO_LIVES + 5, 0, "5 lives");
-            button(p, 13, 21, 18, DO_LIVES + 99, 0, "99 lives");
+            button(p, 14, 1, 18, DO_LIVES + 5, 0, "5 lives");
+            button(p, 14, 21, 18, DO_LIVES + 99, 0, "99 lives");
             if (in_course()) {
-                button(p, 17, 1, 38, DO_RESTART, 0, "Start the course again");
+                button(p, 18, 1, 38, DO_RESTART, 0, "Start the course again");
                 button(p, 21, 1, 38, DO_MAP + 1, 0, "Back to the map");
                 if (boss_of(ld8(COURSE + 12), ld8(COURSE + 13)))
                     button(p, 24, 1, 23, DO_BOSS_HERE, 0, "Go to the boss");
@@ -378,6 +381,7 @@ static void press(int id)
         s_unsaved = 1;
         return;
     }
+    case DO_STEREO: g_opt_stereo = arg; s_unsaved = 1; return;
     case DO_RESTART: warp(GO_COURSE, (int)ld8(COURSE + 12), (int)ld8(COURSE + 13)); close_menu(); return;
     case DO_BOSS: warp_boss(s_world, arg); close_menu(); return;
     case DO_BOSS_HERE: {
@@ -530,7 +534,7 @@ int menu_draw(MenuScreen *m)
         break;
     case TAB_GAME:
         snprintf(t, sizeof t, "Volume: %d%%", g_opt_volume);
-        centered(m, 9, MC_TITLE, t);
+        centered(m, 7, MC_TITLE, t);
         if (!in_game())
             centered(m, 15, MC_NOTE, "The rest appears while you play.");
         break;
