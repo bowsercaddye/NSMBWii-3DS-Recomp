@@ -241,6 +241,7 @@ static int letters(int x, int y, const char *s, uint16_t color, const uint8_t *f
 
 static int big(int x, int y, const char *s, uint16_t color) { return letters(x, y, s, color, s_big, s_big_w, BIG_N, BIG_W, BIG_H); }
 static int small(int x, int y, const char *s, uint16_t color) { return letters(x, y, s, color, s_small, s_small_w, SMALL_N, SMALL_W, SMALL_H); }
+static int big_wide(const char *s) { return letters(0, 0, s, 0, NULL, s_big_w, BIG_N, 0, 0); }
 static int small_wide(const char *s) { return letters(0, 0, s, 0, NULL, s_small_w, SMALL_N, 0, 0); }
 
 static void icon(int x, int y, int w, int h, int i, uint16_t color, uint32_t a)
@@ -273,12 +274,12 @@ static void times(int x, int y)
 
 /* -------------------------------------------------------------- pages */
 
-#define TRACK_L 36                        /* the line that stands for the course */
+#define TRACK_L 32                        /* the line that stands for the course */
 #define TRACK_R 288
 #define TRACK_Y 60
 #define TRACK_AT(k) (TRACK_L + (TRACK_R - TRACK_L) * (k) / 1000)
-#define ROW_Y 203                         /* lives, star coins, coins */
-#define COINS_X 238
+#define ROW_Y 203                         /* lives, star coins under the box, coins up to the other margin */
+#define MARGIN 8
 
 static uint16_t s_accent;                 /* the colour of the page drawn last: the menu takes it too */
 
@@ -307,12 +308,11 @@ static void page(const HudView *v)
     char t[24];
     int sign = v->page == HUD_COURSE ? kind_of(v->level) : 0;
     snprintf(t, sizeof t, v->page != HUD_COURSE ? "WORLD %d" : sign ? "WORLD %d-" : "WORLD %d-%d", v->world + 1, v->level + 1);
-    int x = big(8, 3, t, WHITE);
+    int x = big(MARGIN, 3, t, WHITE);
     if (sign)
         icon(x + 2, 3, 32, 32, sign, 0, 32);
     int who = I_WHO + (v->who & 3);
-    icon(8 + (34 - s_icon[who].w) / 2, ROW_Y + (34 - s_icon[who].h) / 2, s_icon[who].w, s_icon[who].h, who, 0, 32);
-    icon(COINS_X - 36, ROW_Y + 2, 30, 30, I_COIN, 0, 32);
+    icon(MARGIN + (34 - s_icon[who].w) / 2, ROW_Y + (34 - s_icon[who].h) / 2, s_icon[who].w, s_icon[who].h, who, 0, 32);
 }
 
 static HudView was;                       /* what is drawn */
@@ -347,7 +347,7 @@ int hud_art_draw(const HudView *v, int again, HudRect *r, int max)
         PART(v->fps10 != was.fps10, 244, 8, 72, 20)
             if (v->fps10 > 0) {
                 snprintf(t, sizeof t, "%d.%d fps", v->fps10 / 10, v->fps10 % 10);
-                small(312 - small_wide(t), 8, t, WHITE);
+                small(HUD_W - MARGIN - small_wide(t), 8, t, WHITE);
             }
         }
         PART(v->lives != was.lives, 42, ROW_Y, 62, 34)
@@ -355,15 +355,17 @@ int hud_art_draw(const HudView *v, int again, HudRect *r, int max)
             times(50, ROW_Y + 20);
             big(58, ROW_Y + 1, t, WHITE);
         }
-        PART(v->coins != was.coins, COINS_X - 4, ROW_Y, 62, 34)
+        PART(v->coins != was.coins, 218, ROW_Y, 102, 34)
             snprintf(t, sizeof t, "%d", v->coins);
-            times(COINS_X + 4, ROW_Y + 20);
-            big(COINS_X + 12, ROW_Y + 1, t, WHITE);
+            int x = HUD_W - MARGIN - big_wide(t);
+            icon(x - 48, ROW_Y + 2, 30, 30, I_COIN, 0, 32);
+            times(x - 8, ROW_Y + 20);
+            big(x, ROW_Y + 1, t, WHITE);
         }
         if (v->page == HUD_COURSE) {
-            PART(memcmp(v->star, was.star, sizeof v->star), 104, ROW_Y + 2, 94, 30)
+            PART(memcmp(v->star, was.star, sizeof v->star), 113, ROW_Y + 2, 94, 30)
                 for (int i = 0; i < 3; i++)
-                    icon(104 + 32 * i, ROW_Y + 2, 30, 30, v->star[i] ? I_STAR : I_NO_STAR, 0, 32);
+                    icon(113 + 32 * i, ROW_Y + 2, 30, 30, v->star[i] ? I_STAR : I_NO_STAR, 0, 32);
             }
         }
         if (v->track >= 0) {
