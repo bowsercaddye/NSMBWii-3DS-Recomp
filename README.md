@@ -56,9 +56,9 @@ Not fast enough yet on an Old one. Pictures per second:
 | New 3DS, this version with sound, in the Azahar emulator | 50 | 50 | 40 - 50 |
 
 **A real console is slower than the emulator**, which does not count the time spent waiting
-for memory: two to three times slower on an Old 3DS. A real one ran the version just before this one at
-about 10 fps; nothing has been measured on a real New 3DS. The lower screen shows the frame
-rate while you play.
+for memory: up to four times slower on an Old 3DS. A real one ran the version just before this one at
+3.5 to 9 fps in courses, with sound; nothing has been measured on a real New 3DS. The lower screen shows the frame
+rate while you play, with the course, lives, coins and an item in reserve.
 
 Where the time goes and what comes next is in the
 [performance report](docs/3DS_PERFORMANCE_REPORT.md).
@@ -118,7 +118,8 @@ The Wii Remote is held sideways, as the game expects.
 | Shake (spin, pick up) | `C` | X / L / R |
 | + (pause) | `Enter` | START |
 | − | `Backspace` | SELECT (short press) |
-| Menu: frame rate limit, courses, lives, volume | | hold SELECT |
+| Menu: frame rate limit, courses, bosses, lives, volume | | hold SELECT |
+| Let the item in reserve fall | | touch it on the lower screen |
 | A / B (menus) | `A` / `B` | — |
 | Quit | close the window | START + SELECT |
 

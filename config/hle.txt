@@ -208,3 +208,10 @@ PSMTXMultVec         hle_PSMTXMultVec
 0x8000D000           wrap:water_Draw         # the surface of water, lava, sand... (water.c)
 0x800ECAE0           wrap:water_Waves        # its waves
 0x801D4710           wrap:hook_heap_free     # MEMFreeToExpHeap
+
+# --- Looking a player or an object up by its number: hundreds of times a step (runtime/src/actors.c)
+0x80162D00           act_ById                # the object with that number
+0x8005F900           act_Player              # daPyMng_c::getPlayer
+
+# --- The item kept in reserve on the lower screen (runtime/src/hud.c)
+0x936BE560           wrap:hud_PickUp         # daEnItem_c: the player takes it

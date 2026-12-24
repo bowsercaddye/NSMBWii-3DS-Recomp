@@ -280,7 +280,19 @@ Course 4-1 standing still, in Azahar at 100% clock, sound on:
 
 Lava, poison and the pools of other courses are the same object. The water's pixels were
 compared in 4-1 on the PC and are equal; the heights were compared with the original code in
-2000 steps of five courses, with none different. The console has not run this version yet.
+2000 steps of five courses, with none different.
+
+An Old 3DS with that version, sound on, played by hand: 1-1 8.1 - 8.7 fps, 4-1 6.1 - 8.8,
+8-1 3.4 - 6.2, 8-castle 3.8 - 6.7, the map of world 8 4.4. No crash. A step costs a console
+3.6 - 4 times what it does in Azahar.
+
+**Lava** still had the original loop for its waves. With them in C too, a step of 8-3 goes
+from 13.4 to 5.7 ms in Azahar, and 8's last castle has 5.7 as well. Thousands of calls gave the
+same numbers as the original. Not yet run on a console.
+
+The pictures on the lower screen are drawn by the graphics thread, and only the parts that
+changed: standing in 8-3 a step still takes 5.7 ms. Reading them from the disc takes 0.25 s at
+the start.
 
 The game's own functions can be profiled again: compile the generated code with
 `-finstrument-functions`, headers left out, and sample a call stack kept by the two hooks.

@@ -13,6 +13,7 @@
 #include "platform.h"
 #include "guest_ram.h"
 #include "menu.h"
+#include "hud.h"
 #include "ppc_funcs.h"
 
 volatile int g_opt_fps, g_opt_steps, g_opt_volume = 100, g_menu_open;
@@ -177,6 +178,7 @@ void menu_step(PPCContext *c)
         to = 0;
     }
 #endif
+    hud_step(c);
     if (s_lives) {
         for (uint32_t i = 0; i < 4 && in_game(); i++)
             if (ld32(P_ACTIVE + i * 4))
@@ -327,7 +329,7 @@ static void build(Page *p)
                 button(p, 17, 1, 38, DO_RESTART, 0, "Start the course again");
                 button(p, 21, 1, 38, DO_MAP + 1, 0, "Back to the map");
                 if (boss_of(ld8(COURSE + 12), ld8(COURSE + 13)))
-                    button(p, 25, 1, 23, DO_BOSS_HERE, 0, "Go to the boss");
+                    button(p, 24, 1, 23, DO_BOSS_HERE, 0, "Go to the boss");
             }
         }
         break;
@@ -432,8 +434,11 @@ int menu_input(uint32_t down, uint32_t held, int tx, int ty)
     }
     int touch = tx >= 0 && !touching;
     touching = tx >= 0;
-    if (!g_menu_open)
+    if (!g_menu_open) {
+        if (touch)
+            hud_touch(tx, ty);
         return minus;
+    }
 
     Page p;
     build(&p);
@@ -498,7 +503,7 @@ int menu_draw(MenuScreen *m)
         centered(m, 6, MC_TITLE, t);
         centered(m, 16, MC_TITLE, "Steps of the game per picture (most)");
         text(m, 22, 1, MC_NOTE, "1: slow motion when the 3DS is late");
-        text(m, 23, 1, MC_NOTE, "2-5: faster, but less smooth");
+        text(m, 24, 1, MC_NOTE, "2-5: faster, but less smooth");
         break;
     case TAB_LEVELS:
         snprintf(t, sizeof t, "World %d", s_world + 1);
@@ -507,10 +512,10 @@ int menu_draw(MenuScreen *m)
             snprintf(t, sizeof t, "Mario: %s", k_power[s_power]);
             centered(m, 24, MC_TITLE, t);
             if (s_world < 8)
-                centered(m, 18, MC_TITLE, "Straight to the boss:");
+                centered(m, 17, MC_TITLE, "Straight to the boss:");
         } else {
             centered(m, 14, MC_TITLE, "First choose a save file");
-            centered(m, 15, MC_TEXT, "and enter the map.");
+            centered(m, 16, MC_TITLE, "and enter the map.");
         }
         break;
     case TAB_GAME:

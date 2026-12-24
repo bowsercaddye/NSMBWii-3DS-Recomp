@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include "platform.h"
 #include "menu.h"
+#include "hud.h"
 #include "runtime.h"
 #include "guest_ram.h"
 #include "ppc_context.h"   /* g_trace_ring: the profiler samples it */
@@ -654,6 +655,22 @@ void plat_memory(uint32_t *heap, uint32_t *linear, uint32_t *title)
     *title = (uint32_t)osGetMemRegionFree(MEMREGION_APPLICATION);
 }
 
+static const char *s_note;                /* about the sound, on the title page */
+
+/* What hud_art.c drew, onto the screen: it has the same order of pixels. */
+static void show(const HudRect *r, int n)
+{
+    uint16_t *fb = (uint16_t *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
+    const uint16_t *from = hud_art_pixels();
+    for (int i = 0; i < n; i++) {
+        for (int x = r[i].x; x < r[i].x + r[i].w; x++) {
+            size_t at = (size_t)(x * HUD_H + HUD_H - r[i].y - r[i].h);
+            memcpy(fb + at, from + at, (size_t)r[i].h * 2);
+        }
+        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)(fb + r[i].x * HUD_H), (u32)(r[i].w * HUD_H * 2));
+    }
+}
+
 /* The menu, in place of the panel. Only the lines that changed are printed, in
  * runs of one colour. */
 static void panel_menu(int fresh)
@@ -683,9 +700,33 @@ static void panel_menu(int fresh)
 void plat_status(uint32_t prims)
 {
     static int menu;
+    HudView v;
+    int art = hud_view(&v);
     if (g_menu_open) {
-        panel_menu(!menu);
+        static const HudRect all = {0, 0, HUD_W, HUD_H};
+        static MenuScreen m;
+        if (!art)
+            panel_menu(!menu);
+        else if ((menu_draw(&m) || !menu) && hud_art_menu(&m, !menu))
+            show(&all, 1);
         menu = 1;
+        return;
+    }
+    if (art) {
+        static int drawn;
+        HudRect r[8];
+        if (!drawn) {
+            int dsp_audio_off(void);
+            s_note = g_old3ds && dsp_audio_off() ? "Sound off: add enable_audio" : !plat_audio_init() ? "No sound: run the DSP1 app once"
+                   : dsp_audio_off() ? "Sound is off (no_audio)" : NULL;
+        }
+        v.note = s_note;
+        int n = hud_art_draw(&v, !drawn || menu, r, 8);
+        if (n) {
+            drawn = 1;
+            menu = 0;
+            show(r, n);
+        }
         return;
     }
     int closed = menu;

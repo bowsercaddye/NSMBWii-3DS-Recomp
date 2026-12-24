@@ -46,10 +46,16 @@ left are in [3DS_PERFORMANCE_REPORT.md](3DS_PERFORMANCE_REPORT.md).
 - **Pictures**: when the console is late the game goes on without drawing some of them, and
   leaves out the work that only a picture needs (`frame_skip.c`, `hle_lazy.c`). A new scene
   opens once what it needs is loaded.
-- **Menu**: `menu.c` is the page logic, `platform_3ds.c` prints it on the lower screen. To
+- **Menu**: `menu.c` is the page logic, `hud_art.c` draws it on the lower screen. To
   change scene it calls the functions the world map uses: `dInfo_c::startGame` and
   `dScWMap_c::setNextWorldScene`. On the PC, `NSMBW_WARP="step:world:course ..."` does the
-  same, with course 0 for a world's map.
+  same, with course 0 for a world's map and 51 - 54 for a tower, castle, Bowser or ship boss.
+- **Lower screen**: `hud.c` knows what to show and keeps the item in reserve, `hud_art.c`
+  draws it. All the pictures and letters are read from the player's disc at start, none is
+  in this repository. Without them (another version's disc) the old text is printed. An item
+  is let go the way the ring of the red coins does it: an item actor made over the player.
+  On the PC there is no lower screen; `NSMBW_RESERVE="step:item ..."` lets items go (1
+  mushroom, 2 fire, 3 mini, 4 propeller, 5 penguin, 6 ice) and the log says what is kept.
 - **OS, IOS, disc**: replaced by native code. The disc is read straight from the ISO; the
   NAND (saves) is a folder on the host.
 
@@ -129,6 +135,8 @@ One program. At start it looks at how much memory it got (`platform_3ds.c`, `g_o
 | `runtime/src/hle_main.c` | the main loop: steps of the game and pictures |
 | `runtime/src/hle_math.c`, `hle_lazy.c` | matrix functions in C; model work put off until a picture needs it |
 | `runtime/src/water.c` | the surface of water, lava and poison: only what is seen is drawn, its waves in C |
+| `runtime/src/menu.c`, `hud.c`, `hud_art.c` | the lower screen: the menu, the page while playing, the item in reserve |
+| `runtime/src/actors.c` | finding an object by its number, in C |
 | `runtime/src/frame_skip.c` | pictures left out, scenes held until loaded |
 | `runtime/src/hle_rel.c` | `OSLink` onto the pre-relocated RELs |
 | `runtime/src/map_still.c` | the scenery that stands still on the 3DS |
@@ -201,7 +209,7 @@ have to exist, empty. Those marked *N* hold a number.
 | File | Effect |
 |---|---|
 | `gx_profile` | list the busiest functions of the game every 10 s, by sampling. Only in a build made with `TRACE=1` |
-| `debug_panel` | counters and the log on the lower screen, which otherwise shows the buttons and the frame rate |
+| `debug_panel` | counters and the log on the lower screen, in place of the pictures |
 | `aud_per_frame` *N* | N turns of the sound library per frame |
 | `vtx_stats`, `gx_dl_hash` | what kind of vertices and display lists go by |
 | `gx_skip_all`, `gx_skip_dl`, `gx_no_submit` | leave out a part of the work, to see its cost |
