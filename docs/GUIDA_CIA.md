@@ -79,7 +79,8 @@ file vuoto `enable_audio` in `SD:/3ds/nsmbw/`. I suoni li riproduce il chip audi
 
 1. Scarica la versione nuova del progetto e rilancia `.\build quick`.
 2. Installa il nuovo `nsmbw3ds.cia` con FBI, sopra quello vecchio.
-3. Ricopia `rel_image.bin` da `build/gen/`: se è rimasto uguale non cambia nulla.
+3. Ricopia **sempre** anche `rel_image.bin` da `build/gen/`: funziona solo insieme al `.cia`
+   compilato con lui.
 
 `game.iso` e i salvataggi non si toccano.
 
@@ -100,7 +101,7 @@ Per attivarne una, crea un file vuoto con quel nome, senza estensione, in `SD:/3
 | Problema | Soluzione |
 |---|---|
 | Il gioco non parte | controlla i nomi: `game.iso` e `rel_image.bin`, dentro `SD:/3ds/nsmbw/`. Windows può nascondere le estensioni, e il file diventa `game.iso.iso` |
-| Il log dice `bad header` | ricopia `rel_image.bin` da `build/gen/` |
+| Il log dice `bad header` o `is of another version` | ricopia `rel_image.bin` da `build/gen/` |
 | Non si sente nulla su New 3DS | manca `dspfirm.cdc` (vedi *Audio*) |
 | "Not enough memory" | hai aperto il `.3dsx`: usa il CIA |
 | Si blocca o si chiude | apri una segnalazione con `log.txt` e, se ci sono, `crash.txt` o `hang.txt`, da `SD:/3ds/nsmbw/` |

@@ -57,7 +57,29 @@ typedef struct PPCContext {
     uint32_t msr;
 } PPCContext;
 
-/* Guest address -> host pointer, 64 KiB pages. Unmapped pages (including the
+/* Guest address -> host pointer.
+ *
+ * On a 3DS all guest memory is one piece at a fixed place, MEM2 right behind MEM1
+ * (config/patches.txt), and an addition of one instruction gets there. The table
+ * below took three and a memory access more, for 468,000 places in the code: a
+ * quarter of it. Nothing catches an address outside: the PC build finds those
+ * (-DRT_CHECK_MAP).
+ *
+ * RT_GUEST_CODE is defined by recompiled code, which uses the cached view of
+ * memory: addresses from 0x80000000. Constants may be in another view, and so may
+ * what the runtime gets. */
+#if defined(__3DS__) && defined(RT_LAZY_RAM)
+#define RT_MEM1_HOST 0x09000000u       /* the difference has to be an ARM immediate */
+RT_INLINE uint8_t *host_ptr(uint32_t a)
+{
+#ifdef RT_GUEST_CODE
+    if (!__builtin_constant_p(a))
+        return (uint8_t *)(a + (RT_MEM1_HOST - 0x80000000u));
+#endif
+    return (uint8_t *)((a & 0x3FFFFFFFu) + RT_MEM1_HOST);
+}
+#else
+/* Elsewhere, 64 KiB pages. Unmapped pages (including the
  * hardware register ranges, for accesses the lifter couldn't see statically)
  * point at a small shared scratch page. */
 /* Guest page -> host, biased so the page offset need not be masked out of the
@@ -67,23 +89,19 @@ typedef struct PPCContext {
  * instruction on each of the 468,000 guest accesses in the generated code. */
 extern uintptr_t g_membias[65536];
 
-#if defined(__3DS__) && defined(RT_LAZY_RAM)
-/* where guest_ram.c puts MEM1, for addresses known when compiling: the game's
- * own data and what follows it, which mem_init() maps in one piece */
-#define RT_MEM1_HOST 0x08FB5000u
-#define RT_FIXED(a) (__builtin_constant_p(a) && (a) - 0x802D0000u < 0x81800000u - 0x802D0000u)
-#define RT_FIXED_PTR(a) ((uint8_t *)((a) - 0x80000000u + RT_MEM1_HOST))
+#if defined(RT_CHECK_MAP) && defined(RT_GUEST_CODE)
+void rt_check_map(uint32_t a);         /* memory.c */
+#define CHECK_MAP(a) rt_check_map(a)
 #else
-#define RT_FIXED(a) 0
-#define RT_FIXED_PTR(a) ((uint8_t *)0)
+#define CHECK_MAP(a) ((void)0)
 #endif
 
 RT_INLINE uint8_t *host_ptr(uint32_t a)
 {
-    if (RT_FIXED(a))
-        return RT_FIXED_PTR(a);
+    CHECK_MAP(a);
     return (uint8_t *)(g_membias[a >> 16] + a);
 }
+#endif
 
 RT_INLINE uint32_t ROTL32(uint32_t x, uint32_t n) { n &= 31; return n ? (x << n) | (x >> (32 - n)) : x; }
 
@@ -123,9 +141,7 @@ RT_INLINE uint8_t *host_ptr_o(uint32_t b, int32_t o) {
      * negative offset, which C++ downcasts do produce) wraps to the top of the
      * guest space and lands outside every allocation; applied here it reaches
      * into the leading slack, where a wild access can do no harm. */
-    if (RT_FIXED(b))
-        return RT_FIXED_PTR(b) + o;
-    return (uint8_t *)(g_membias[b >> 16] + b + (uintptr_t)(intptr_t)o);
+    return host_ptr(b) + (intptr_t)o;
 }
 RT_INLINE uint32_t ld8_o(uint32_t b, int32_t o)  { return *host_ptr_o(b, o); }
 RT_INLINE uint32_t ld16_o(uint32_t b, int32_t o) { return bswap16(RD(uint16_t, host_ptr_o(b, o))); }

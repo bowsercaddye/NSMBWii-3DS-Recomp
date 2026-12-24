@@ -1,6 +1,10 @@
 """Incremental Windows debug build of the runtime + generated code (MSVC).
 
-    python tools/build_pc.py [--jobs N]
+    python tools/build_pc.py [--jobs N] [--check]
+
+--check builds build/pc-check/nsmbw_pc.exe, which looks for what would crash a
+3DS: guest RAM is backed on demand as there, and an address of the game that
+host_ptr() would not find there is logged ("[map]", "[ram] MISSED").
 
 Output: build/pc/nsmbw_pc.exe. Run it with NSMBW_DATA pointing at a folder
 holding game.iso and rel_image.bin (default: ./pcdata).
@@ -40,7 +44,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--trace", action="store_true", help="record guest function entries")
+    ap.add_argument("--check", action="store_true", help="log guest addresses a 3DS would not have")
     args = ap.parse_args()
+    global OUT
+    if args.check:
+        OUT += "-check"
     env = msvc_env()
     os.makedirs(OUT, exist_ok=True)
     cl = shutil.which("cl", path=env.get("PATH", env.get("Path")))
@@ -50,6 +58,8 @@ def main():
               "/Iruntime/include", "/Ibuild/gen", "/bigobj"]
     if args.trace:
         common.append("/DRT_TRACE_ENABLED")
+    if args.check:
+        common += ["/DRT_CHECK_MAP", "/DRT_LAZY_RAM"]
     # switching trace on/off (or changing GEN_FLAGS) needs a full rebuild
     stamp = os.path.join(OUT, ("trace" if args.trace else "notrace") + f"-{FLAGS_VERSION}.stamp")
     if not os.path.exists(stamp):

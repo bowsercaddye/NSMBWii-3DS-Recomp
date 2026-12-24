@@ -6,7 +6,7 @@ Produces in <out_dir>:
     ppc_funcs.h       prototypes of all guest functions
     ppc_recomp_NN.c   lifted code, split in chunks
     ppc_functable.c   sorted address -> function table for indirect calls
-    rel_image.bin     relocated REL sections, loaded by the runtime at REL_BASE
+    rel_image.bin     data of the relocated RELs, loaded by the runtime at REL_DATA_BASE
     stats.txt         summary
 """
 import argparse
@@ -15,7 +15,7 @@ import os
 import struct
 import time
 
-from .analyze import REL_BASE, Program, discover
+from .analyze import REL_DATA_BASE, Program, discover
 from . import crflow, regflow
 from .lift import FunctionLifter
 from .sigdb import load_dsy, match_functions
@@ -74,11 +74,11 @@ def write_if_changed(path, text):
 
 
 def rel_image(prog):
-    img = bytearray(prog.rel_end - REL_BASE)
+    img = bytearray(prog.rel_data_end - REL_DATA_BASE)
     for rel in prog.rels.values():
         for s in rel.sections:
-            if s and s.data:
-                img[s.addr - REL_BASE:s.addr - REL_BASE + s.size] = s.data
+            if s and s.data and not s.exec:
+                img[s.addr - REL_DATA_BASE:s.addr - REL_DATA_BASE + s.size] = s.data
     return bytes(img)
 
 
@@ -91,6 +91,7 @@ def main():
 
     t0 = time.time()
     prog = Program(args.game_dir)
+    prog.patch(os.path.join("config", "patches.txt"))
     funcs = discover(prog)
     starts = {f.start for f in funcs}
     names = collect_symbols(prog, funcs)
@@ -132,7 +133,7 @@ def main():
 
     unimpl = 0
     for k in range(0, len(funcs), CHUNK):
-        lines = ['#include "ppc_funcs.h"', ""]
+        lines = ["#define RT_GUEST_CODE", '#include "ppc_funcs.h"', ""]
         for f in lifters[k:k + CHUNK]:
             if f.fn.start in names:
                 lines.append(f"/* {names[f.fn.start]} */")
@@ -183,14 +184,14 @@ def main():
     write_if_changed(os.path.join(args.out_dir, "ppc_rels.c"), "\n".join(rels))
 
     with open(os.path.join(args.out_dir, "rel_image.bin"), "wb") as f:
-        f.write(struct.pack(">II", REL_BASE, prog.rel_end - REL_BASE))
+        f.write(struct.pack(">II", REL_DATA_BASE, prog.rel_data_end - REL_DATA_BASE))
         f.write(rel_image(prog))
 
     stats = [f"functions: {len(funcs)}",
              f"jump tables: {sum(len(f.jump_tables) for f in funcs)}",
              f"unimplemented instructions: {unimpl}",
              f"HLE overrides: {len(hle)}",
-             f"REL image: {REL_BASE:#x}-{prog.rel_end:#x}"]
+             f"REL data: {REL_DATA_BASE:#x}-{prog.rel_data_end:#x}"]
     for rel in prog.rels.values():
         stats.append(f"  {rel.name} id={rel.module_id} prolog={rel.symbol_addr(rel.prolog):#x}")
     write_if_changed(os.path.join(args.out_dir, "stats.txt"), "\n".join(stats) + "\n")

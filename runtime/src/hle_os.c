@@ -101,7 +101,7 @@ void rt_guest_threads_dump(void)
         rt_log(" live: lr %08lX %s+0x%lX r3 %08lX r4 %08lX r5 %08lX r31 %08lX", (unsigned long)c->lr,
                symbol_name(c->lr, &off), (unsigned long)off, (unsigned long)c->r[3], (unsigned long)c->r[4],
                (unsigned long)c->r[5], (unsigned long)c->r[31]);
-        for (int k = 0; k < 16 && sp >= 0x80000000u && sp < 0x94000000u; k++) {
+        for (int k = 0; k < 16 && sp >= 0x80000000u && sp < GUEST_END; k++) {
             uint32_t next = ld32(sp);
             if (!next || next <= sp)
                 break;
@@ -117,7 +117,7 @@ void rt_guest_threads_dump(void)
                state < 9 ? states[state] : "?", (unsigned long)ld32(th + 0x2D0), (unsigned long)ld32(th + 0x2DC),
                (unsigned long)srr0, symbol_name(srr0, &off));
         rt_log("   lr %08lX %s", (unsigned long)lr, symbol_name(lr, &off));
-        for (int k = 0; k < 14 && sp >= 0x80000000u && sp < 0x94000000u; k++) {
+        for (int k = 0; k < 14 && sp >= 0x80000000u && sp < GUEST_END; k++) {
             uint32_t next = ld32(sp);
             if (!next || next <= sp)
                 break;
@@ -604,9 +604,7 @@ void rt_crash_report(void (*out)(const char *line))
         {
             uint32_t sp = t->cpu.r[1];
             for (int depth = 0; depth < 24; depth++) {
-                uint32_t hi = (sp & 0xF0000000u) == 0x80000000u ? 0x81800000u : 0x94000000u;
-                uint32_t lo = (sp & 0xF0000000u) == 0x80000000u ? 0x80000000u : 0x90000000u;
-                if ((sp & 3) || sp < lo || sp + 8 > hi)
+                if ((sp & 3) || sp < 0x80000000u || sp > GUEST_END - 8)
                     break;
                 uint32_t next = ld32(sp);
                 if (next <= sp)        /* the stack grows down: the chain goes up */

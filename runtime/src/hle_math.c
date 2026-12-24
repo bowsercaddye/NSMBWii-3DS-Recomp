@@ -7,6 +7,7 @@
  * rounding of the last bit. Every output is computed before it is stored,
  * because the callers freely pass the same matrix as input and output. */
 #include <math.h>
+#define RT_GUEST_CODE              /* every address here comes from the game */
 #include "runtime.h"
 
 void gx_fifo_write_block(const uint8_t *b, uint32_t n);

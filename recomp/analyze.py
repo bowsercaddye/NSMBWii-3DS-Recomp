@@ -7,9 +7,12 @@ import struct
 from .binfmt import Dol, Rel, apply_relocs, lz11_decompress
 from .ppc import Insn
 
-# Where relocated RELs live in guest memory (top of MEM2). The runtime
-# reserves this range so the game's heaps never touch it.
+# Where relocated RELs live. Their code only needs addresses, to tell one function
+# from another: nothing is ever read there, and nothing is mapped. Their data goes
+# right behind the MEM2 the game can use (runtime.h).
 REL_BASE = 0x93400000
+REL_DATA_BASE = 0x84C00000
+REL_DATA_END = 0x84CF0000        # the locked cache follows, see config/patches.txt
 REL_ORDER = ["d_profileNP", "d_basesNP", "d_enemiesNP", "d_en_bossNP"]
 
 
@@ -30,15 +33,37 @@ class Program:
             rel = Rel.parse(name, raw)
             addr = (rel.place(addr) + 0xFFF) & ~0xFFF
             self.rels[rel.module_id] = rel
-        self.rel_end = addr
+        data = REL_DATA_BASE
+        for rel in self.rels.values():
+            for s in rel.sections:
+                if s and not s.exec:
+                    s.addr = data = (data + 31) & ~31
+                    data += s.size
+        if data > REL_DATA_END:
+            raise SystemExit("the data of the RELs does not fit")
+        self.rel_data_end = data
         self.branch_targets = {}
         apply_relocs(self.rels, self.branch_targets)
         for rel in self.rels.values():
             self.sections += [s for s in rel.sections if s]
         self.sections.sort(key=lambda s: s.addr)
+        self._starts = [s.addr for s in self.sections]
         self.code = [s for s in self.sections if s.exec]
         self.data = [s for s in self.sections if not s.exec and s.data]
-        self._starts = [s.addr for s in self.sections]
+
+    def patch(self, path):
+        """config/patches.txt: `<addr> <word expected> <word instead>`."""
+        for n, line in enumerate(open(path), 1):
+            line = line.split("#")[0].split()
+            if not line:
+                continue
+            a, old, new = (int(x, 16) for x in line)
+            if self.word(a) != old:
+                raise SystemExit(f"{path}:{n}: {self.word(a):08X} at {a:08X}: not the expected version of the game")
+            s = self.section_at(a)
+            b = bytearray(s.data)
+            struct.pack_into(">I", b, a - s.addr, new)
+            s.data = bytes(b)
 
     def section_at(self, a):
         i = bisect.bisect_right(self._starts, a) - 1

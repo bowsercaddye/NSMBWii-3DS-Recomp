@@ -135,6 +135,8 @@ void hw_update(void)
                 extern void rt_guest_threads_dump(void);
                 rt_log("no GX commands for 300 frames");
                 rt_guest_threads_dump();
+                extern void plat_dump_stack(void);
+                plat_dump_stack();           /* a thread that spins polls from here */
             }
         }
         if (s_retrace_count % 120 == 0 && s_gx_threaded > 0) {

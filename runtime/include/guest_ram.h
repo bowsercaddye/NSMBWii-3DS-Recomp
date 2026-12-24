@@ -19,7 +19,7 @@ extern int g_old3ds;
 #endif
 
 #ifdef RT_LAZY_RAM
-int  gram_init(uint8_t **mem1, uint8_t **mem2);
+int  gram_init(uint8_t **mem);
 int  gram_commit(uint32_t guest, uint32_t len);   /* 0 = ok */
 void gram_idle(uint32_t guest, uint32_t len);     /* whole pages inside the range */
 void gram_drop(uint32_t guest, uint32_t len);     /* idle pages inside the range: free them now */

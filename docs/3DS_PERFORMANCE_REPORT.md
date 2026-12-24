@@ -1,7 +1,7 @@
 # 3DS performance report
 
 How fast the 3DS build runs, where the time goes, what was done about it, what was tried
-and does not work, and what is left. State of **2026-12-23**. The day-by-day notes this
+and does not work, and what is left. State of **2026-12-24**. The day-by-day notes this
 replaces are in the git history of this file.
 
 **Contents**
@@ -186,6 +186,23 @@ busy for only 82 - 90 ms of 160. Part of that is the wait for the GPU before the
 
 **None of this has been measured on a console yet.**
 
+**Guest memory at a fixed distance.** The Wii's second memory bank starts at `0x90000000`,
+far from the first, so each access looked its page up in a table: a load and three
+instructions, in 468,000 places. The bank now starts at `0x81800000`, right behind the first
+(`config/patches.txt` changes the constants of the game that name it), and on the 3DS a host
+address is the guest's plus a constant: one instruction.
+
+| Old 3DS | before | after |
+|---|---|---|
+| size of the `.cia` | 12.45 MB | 9.68 MB |
+| memory left to the game | | 2.8 MB more |
+| world 1 map, a step of the game (Azahar, 100%) | 4.5 - 4.9 ms | 3.4 - 3.8 ms |
+| the same, preparing a picture | 15 - 16 ms | 13 - 14 ms |
+
+The frame rate of the map in Azahar stays at 22 - 23: the graphics thread is the limit there.
+The console has 16 KiB of instruction cache, so smaller code should give it more; not measured.
+`rel_image.bin` changed with this: the program and that file only work together.
+
 The sound library's step has to be as long as the real time. Counted as 3 ms, every sound
 lasted several times too long, and the game seemed frozen after "Select Players", where it
 waits for one to end.
@@ -221,6 +238,12 @@ the whole program it is what the build uses: the Old 3DS needs the memory.
 | black ribbons and cake | `previous - a * c` lost `previous` |
 | the course's blocks and ground white for a while | no memory for the textures of a new scene while the old ones were still there |
 
+**A freeze**, not a drawing bug: with the game playing by itself, 6 runs of 6 stopped at the
+same menu, looking for a group in an empty layout. Blocks that nobody writes to are given no
+pages (`ram_NoTouch` in `guest_ram.c`), but the mark for that held for every thread: the file
+loader ran in between, and what it read into its block was lost. The mark now belongs to one
+guest thread.
+
 Three of the five are an allocation that failed on a full Old 3DS. The heap has over 1 MB
 free then, but in small pieces.
 
@@ -238,9 +261,9 @@ free then, but in small pieces.
 
 1. **Measure this version on a real Old 3DS**, and keep the console's `log.txt`: the `[step]`
    lines say whether the game or graphics is the limit there. Everything below depends on it.
-2. **The graphics thread**: find what its time is made of. `gx_profile` does not show it, it
-   samples the functions of the game: this needs timers in the graphics code, read on the
-   console.
+2. **The graphics thread**: about 0.11 ms for each draw handed to the GPU in Azahar, even for
+   a plain rectangle, and the map has 170 - 280 of them. It is the limit there. Copying and
+   comparing the 359 registers at every change of state is the first suspect.
 3. **Memory order of the code** (`config/func_order.ld`): Azahar cannot show the gain, it
    needs the console.
 

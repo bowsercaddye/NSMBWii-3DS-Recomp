@@ -267,11 +267,8 @@ __asm__(
 "   .type \\name\\n, %function\n"
 "\\name\\n:\n"
 "   ldr r3, [r0, #44]\n"                    /* c->r[11] */
-"   ldr r2, =g_membias\n"
-"   lsr r1, r3, #16\n"
-"   ldr r2, [r2, r1, lsl #2]\n"
 "   add r0, r0, #4*\\n\n"
-"   add r3, r3, r2\n"
+"   add r3, r3, #0x89000000\n"             /* host_ptr(): RT_MEM1_HOST - 0x80000000 */
 "   sub r3, r3, #4*(32-\\n)\n"
 "   .endm\n"
 "   .macro gpr_move from, to, n\n"

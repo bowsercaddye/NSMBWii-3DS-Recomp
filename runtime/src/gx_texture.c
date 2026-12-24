@@ -209,17 +209,12 @@ static size_t s_bytes;
  * and friends, the locked cache's DMA and disc reads all end up here. Written
  * by the guest thread, read by the graphics thread. */
 #define WR_SHIFT 13
-#define WR_M1 0x01800000u
-static uint32_t s_wr[(WR_M1 + 0x04000000u) >> WR_SHIFT];
+static uint32_t s_wr[GUEST_RAM >> WR_SHIFT];
 static volatile uint32_t s_wr_gen = 1;
 
 static int wr_range(uint32_t addr, uint32_t len, uint32_t *a, uint32_t *b)
 {
-    uint32_t p = addr & 0x3FFFFFFFu, end = WR_M1;
-    if (p >= 0x10000000u) {
-        p = p - 0x10000000u + WR_M1;
-        end = WR_M1 + 0x04000000u;
-    }
+    uint32_t p = addr & 0x3FFFFFFFu, end = GUEST_RAM;
     if (p >= end || !len)
         return 0;
     if (len > end - p)
@@ -264,7 +259,14 @@ static uint32_t s_nretired, s_retired_cap;
 /* Old 3DS: a course load leaves no 256 KiB in one piece on the heap for a few
  * seconds, and its blocks and ground stayed white. The pixels only live until
  * the backend has its copy, so one buffer kept aside decodes all of them. */
-static uint8_t s_reserve[256 * 256 * 4] __attribute__((aligned(16)));
+#ifdef _MSC_VER
+__declspec(align(16))
+#endif
+static uint8_t s_reserve[256 * 256 * 4]
+#ifndef _MSC_VER
+    __attribute__((aligned(16)))
+#endif
+    ;
 static int s_reserve_used;
 
 static void *pix_alloc(uint32_t n)

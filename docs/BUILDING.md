@@ -178,7 +178,7 @@ the list of the last game functions called, for crash reports.
 |---|---|
 | only `runtime/` | compile again (`make cia` / `build_pc.py`) and reinstall the `.cia` |
 | `recomp/` or `config/` | first `python -m recomp game build/gen` again, then compile |
-| the log says `bad header` | copy the new `build/gen/rel_image.bin` over the old one |
+| the log says `bad header` or `is of another version` | copy the new `build/gen/rel_image.bin` over the old one |
 
 `game.iso` and the saves on the SD card never have to be touched.
 

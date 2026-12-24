@@ -140,7 +140,7 @@ void map_TexSrt(PPCContext *c, orig_t orig)
 #define FLOWER_ON 4696u                  /* u8[100] shown, stems' at +4472 */
 #define COURSE_PTR 0x80429DD0u
 #define CAMERA_PTR 0x80429E00u
-#define FLOWER_MARGIN 0x935D0698u
+#define FLOWER_MARGIN 0x84C08108u
 
 static float ldflt(uint32_t a)
 {

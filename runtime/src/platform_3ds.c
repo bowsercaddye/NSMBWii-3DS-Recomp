@@ -116,6 +116,34 @@ static void catch_crashes(void)
         rt_log("no handler stack: a crash on this thread will not write crash.txt");
 }
 
+/* The calling thread's stack: every word of it that points into the program.
+ * arm-none-eabi-addr2line -f -e nsmbw3ds.elf names them; some are left from
+ * earlier calls. */
+void plat_dump_stack(void)
+{
+    extern char __start__[], __exidx_start[];
+    uint32_t *sp = (uint32_t *)__builtin_frame_address(0);
+    char buf[128];
+    int n = 0, len = 0, lines = 0;
+    MemInfo mi;
+    PageInfo pi;
+    if (R_FAILED(svcQueryMemory(&mi, &pi, (u32)sp)))
+        return;
+    uint32_t *end = (uint32_t *)(mi.base_addr + mi.size);
+    for (; sp < end && lines < 16; sp++) {
+        if (*sp < (uint32_t)__start__ || *sp >= (uint32_t)__exidx_start)
+            continue;
+        len += snprintf(buf + len, sizeof buf - len, " %08lX", (unsigned long)*sp);
+        if (++n % 8 == 0) {
+            rt_log("  host stack:%s", buf);
+            len = 0;
+            lines++;
+        }
+    }
+    if (len)
+        rt_log("  host stack:%s", buf);
+}
+
 /* hangs: no presented frame for 30 s writes hang.txt once (graphics stage,
  * guest thread, last guest functions) */
 volatile uint32_t g_gfx_stage, g_progress, g_frames_drawn;
@@ -273,9 +301,9 @@ static void stack_profiler(void *arg)
     for (;;) {
         svcSleepThread(1000000LL);
         uint32_t ra[48], n = 0, sp = rt_guest_sp();
-        for (int k = 0; k < 48 && sp >= 0x80000000u && sp < 0x94000000u && !(sp & 3); k++) {
+        for (int k = 0; k < 48 && sp >= 0x80000000u && sp < GUEST_END && !(sp & 3); k++) {
             uint32_t next = ld32(sp);
-            if (next <= sp || next >= 0x94000000u)
+            if (next <= sp || next >= GUEST_END)
                 break;
             uint32_t a = func_start(ld32(next + 4));
             uint32_t dup = 0;

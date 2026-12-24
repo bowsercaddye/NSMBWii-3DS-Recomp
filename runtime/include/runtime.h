@@ -3,10 +3,24 @@
 uint32_t rt_guest_sp(void);          /* the running guest thread's r1, for profiling */
 #include "ppc_context.h"
 
-#define REL_BASE 0x93400000u
-/* 128 KiB below the RELs, hidden from the game's MEM2 arena, for runtime use
- * (exception context, IOS request buffers). */
-#define RT_SCRATCH_BASE (REL_BASE - 0x20000u)
+/* Guest memory is one piece: MEM1, and MEM2 right behind it instead of at
+ * 0x90000000 (config/patches.txt says why). */
+#define MEM1_SIZE 0x01800000u
+#define MEM2_BASE 0x81800000u
+#define MEM2_END 0x84C00000u           /* 52 of its 64 MiB: a console keeps the rest for itself */
+/* behind it the RELs' data (recomp/analyze.py) and the locked cache */
+#define REL_DATA_BASE MEM2_END
+#define RT_LOCKED_CACHE 0x84CF0000u
+#define RT_WPAD_BLOCKS 0x84CF4000u     /* hle_KPADInit: 4 of 4 KiB */
+#define RT_HIGH_END 0x84CF8000u
+#define GUEST_END 0x84D00000u
+#define GUEST_RAM (GUEST_END - 0x80000000u)
+/* The DOL's PowerPC code: it runs recompiled, nobody reads it, and it is not loaded. */
+#define DOL_CODE 0x80010000u
+#define DOL_CODE_END 0x802D0000u
+/* the last 128 KiB of MEM2, hidden from the game's arena, for runtime use
+ * (exception context, IOS request buffers) */
+#define RT_SCRATCH_BASE (MEM2_END - 0x20000u)
 #define RT_EXC_CONTEXT  (RT_SCRATCH_BASE + 0x0000u)   /* OSContext, 0x2C8 bytes */
 
 #define MSR_EE 0x8000u
