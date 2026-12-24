@@ -56,6 +56,9 @@ screen 11.5 against 3.5 for one version, 18 against 5 - 7 for the next.
 - Azahar is good for comparing two versions, and for finding which thread is waiting.
 - Only the console says how fast the game is.
 - Whatever makes code or data *smaller* should help the console more than Azahar shows.
+- Azahar goes on after an access to an address where nothing is mapped, and a console stops
+  there. It writes `unmapped` in its own log (`user/log/azahar_log.txt`): there must be none
+  before a version goes to a console. One that had some closed at once on a real Old 3DS.
 
 ## 3. Where the time goes
 

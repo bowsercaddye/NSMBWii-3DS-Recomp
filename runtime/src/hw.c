@@ -547,6 +547,16 @@ static void unknown(const char *what, uint32_t a, uint32_t v)
         rt_log("mmio %s %08lX = %08lX", what, (unsigned long)a, (unsigned long)v);
 }
 
+/* Registers without a meaning here just keep what was written. They are not in
+ * guest memory: on a 3DS nothing is mapped at their addresses, and Azahar
+ * ignores what a console stops at. */
+static uint8_t s_regs[0x8000 + 4];
+#define REG(a) (&s_regs[(a) & 0x7FFF])
+static uint32_t keep_ld16(uint32_t a) { return (uint32_t)REG(a)[0] << 8 | REG(a)[1]; }
+static uint32_t keep_ld32(uint32_t a) { return keep_ld16(a) << 16 | keep_ld16(a + 2); }
+static void keep_st16(uint32_t a, uint32_t v) { REG(a)[0] = (uint8_t)(v >> 8); REG(a)[1] = (uint8_t)v; }
+static void keep_st32(uint32_t a, uint32_t v) { keep_st16(a, v >> 16); keep_st16(a + 2, v); }
+
 static uint32_t reg_read32(uint32_t a)
 {
     if (is_dsp(a))
@@ -579,7 +589,7 @@ static uint32_t reg_read32(uint32_t a)
         case 0x08: return ai_sample_count();
         }
     }
-    return ld32(a);                           /* scratch-backed register file */
+    return keep_ld32(a);
 }
 
 static uint32_t reg_read16(uint32_t a)
@@ -609,7 +619,7 @@ static uint32_t reg_read16(uint32_t a)
     }
     if (is_pi(a) || is_exi(a))
         return reg_read32(a & ~3u) >> ((a & 2) ? 0 : 16) & 0xFFFF;
-    return ld16(a);
+    return keep_ld16(a);
 }
 
 static void reg_write32(uint32_t a, uint32_t v)
@@ -618,7 +628,7 @@ static void reg_write32(uint32_t a, uint32_t v)
         dsp_write32(a & 0xFF, v);
         return;
     }
-    st32(a, v);
+    keep_st32(a, v);
     if (is_pi(a)) {
         switch (reg_off(a) & 0xFFF) {
         case 0x004: s_pi_mask = v; rt_raise(); return;
@@ -639,8 +649,8 @@ static void reg_write32(uint32_t a, uint32_t v)
         return;
     }
     if (is_exi(a) && (reg_off(a) & 0xF) == 0xC) {
-        st32(a, v & ~1u);                     /* transfer completes instantly */
-        st32((a & ~0xFu), ld32(a & ~0xFu) | 0x8);   /* CSR: TCINT */
+        keep_st32(a, v & ~1u);                /* transfer completes instantly */
+        keep_st32((a & ~0xFu), keep_ld32(a & ~0xFu) | 0x8);   /* CSR: TCINT */
         return;
     }
     if (is_ai(a)) {
@@ -690,7 +700,7 @@ static void reg_write16(uint32_t a, uint16_t v)
         s_cp_base = (uint32_t)s_cp_regs[0x22 >> 1] << 16 | s_cp_regs[0x20 >> 1];
         s_wg_room = 0;
         s_cp_end = (uint32_t)s_cp_regs[0x26 >> 1] << 16 | s_cp_regs[0x24 >> 1];
-        st16(a, v);
+        keep_st16(a, v);
         return;
     }
     if (is_pe(a) && (reg_off(a) & 0xFF) == 0x0A) {
@@ -709,23 +719,23 @@ static void reg_write16(uint32_t a, uint16_t v)
         reg_write32(a & ~3u, w);
         return;
     }
-    st16(a, v);
+    keep_st16(a, v);
 }
 
 /* ---------------------------------------------------------------- mmio_* */
 
-uint32_t mmio_ld8(uint32_t a)  { return ld8(a); }
+uint32_t mmio_ld8(uint32_t a)  { return *REG(a); }
 uint32_t mmio_ld16(uint32_t a) { return reg_read16(a); }
 uint32_t mmio_ld32(uint32_t a) { return reg_read32(a); }
 uint64_t mmio_ld64(uint32_t a) { return (uint64_t)reg_read32(a) << 32 | reg_read32(a + 4); }
-double mmio_ldf32(uint32_t a)  { unknown("ldf32", a, 0); return ldf32(a); }
+double mmio_ldf32(uint32_t a)  { unknown("ldf32", a, 0); return 0; }
 
 void mmio_st8(uint32_t a, uint8_t v)
 {
     if (is_wgpipe(a))
         gx_fifo_write8(v);
     else
-        st8(a, v);
+        *REG(a) = v;
 }
 
 void mmio_st16(uint32_t a, uint16_t v)
