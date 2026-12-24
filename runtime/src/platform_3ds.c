@@ -612,10 +612,10 @@ static void panel_port(void)
     panel_line("    Circle Pad / Pad      Move");
     panel_line("");
     panel_line("    A  /  B               Jump");
-    panel_line("    Y                     Run");
-    panel_line("    X  /  L  /  R         Spin");
+    panel_line("    X  /  Y               Run");
+    panel_line("    L  /  R               Spin");
     panel_line("");
-    panel_line("    X                     View Map");
+    panel_line("    X  (on the map)       View Map");
     panel_line("    START                 Pause / Menu");
     panel_line("    SELECT                Select World");
     panel_line("    SELECT (hold)         Menu");
@@ -902,10 +902,12 @@ const char *plat_save_dir(void) { return "sdmc:/3ds/nsmbw/save"; }
  * the title has closed: on a console both can take the HOME Menu down. */
 extern void (*__system_retAddr)(void);
 void gx_sync(void);
+void gfx_idle(void);                     /* gfx_c3d.c */
 static void quit_app(void)
 {
     rt_log("quit requested");
     gx_sync();
+    gfx_idle();
     gspWaitForVBlank();
     LightLock_Lock(&s_hud_lock);
     gfxExit();
@@ -969,8 +971,8 @@ uint32_t plat_input(void)
     if (k & (KEY_DRIGHT | KEY_CPAD_RIGHT)) b |= PAD_RIGHT;
     if (k & (KEY_B | KEY_A)) b |= PAD_JUMP;
     if (k & KEY_Y) b |= PAD_RUN;
-    if (k & (KEY_X | KEY_L | KEY_R)) b |= PAD_SHAKE;
-    if (k & KEY_X) b |= PAD_A;          /* "View Map"; no use in a course alone */
+    if (k & KEY_X) b |= hud_on_map() ? PAD_A : PAD_RUN;   /* "View Map", as the map says */
+    if (k & (KEY_L | KEY_R)) b |= PAD_SHAKE;
     if (k & KEY_START) b |= PAD_PLUS;
     if (s_minus && !g_menu_open) {       /* on release: held, it opens the menu */
         s_minus--;

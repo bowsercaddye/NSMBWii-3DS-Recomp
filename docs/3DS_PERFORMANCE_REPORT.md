@@ -323,6 +323,23 @@ do not write their frames any more.
 60 fps is not a realistic goal for either console, and the Old 3DS will stay far from full
 speed.
 
+## Since then: 24 December 2026
+
+On a real Old 3DS with sound, before the changes below: title 24 fps, 1-1 7 - 10, 4-1 6 - 9,
+8-1 3.4 - 6, 8-castle 3.8 - 6.7, world 1 map 6.1 - 6.5, world 8 map 4.4. The changes have only
+been measured in Azahar:
+
+- The GPU draws one picture while the CPU prepares the next one.
+- State is followed register by register: only what a batch uses and what has changed is set
+  again, and a change of color no longer ends a batch. World 8 map: 58 to 40 ms of graphics
+  a picture; world 4 map: 53 to 37.
+- Grey textures are kept in grey formats, and effects of few vertices are moved on the CPU so
+  that they share a draw.
+- Textures are made smaller by their number of texels, not by their longest side: the sheets
+  of letters (64x1024) went down to 16x256 and the game's text could not be read.
+- In Azahar on an Old 3DS, an unaligned load that crosses a 4 KiB page reads its second half
+  from the wrong place. Display lists are read with `gx_be16()` and `gx_be32()` for that.
+
 ## 10. How to measure
 
 `log.txt` gets these lines every few seconds:

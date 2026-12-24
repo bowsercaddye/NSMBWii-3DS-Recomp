@@ -491,12 +491,14 @@ static const GXTexture *get_texture(int unit, int pixels)
     if (e->tex.rgba)
         gfx_texture_will_change();
     retire(e);
-    /* the 3DS shows 400x240: textures above 512 are kept at half size (memory,
-     * decode and upload time); GX coordinates are normalized, so this is free */
+    /* the 3DS shows 400x240: textures of more texels than 512x512 are kept at
+     * half size (memory, decode and upload time); GX coordinates are normalized,
+     * so this is free. The texels count, not the sides: the letters of the game
+     * are a sheet of 64x1024, and a quarter of each side of it cannot be read. */
     int shift = 0;
 #ifdef __3DS__
     const int limit = g_old3ds ? 256 : 512;    /* a quarter of the memory */
-    while ((w >> shift) > limit || (h >> shift) > limit)
+    while ((w >> shift) * (h >> shift) > limit * limit || (w >> shift) > 1024 || (h >> shift) > 1024)
         shift++;
 #endif
     int dw = (w + (1 << shift) - 1) >> shift, dh = (h + (1 << shift) - 1) >> shift;
@@ -543,6 +545,7 @@ static const GXTexture *get_texture(int unit, int pixels)
 }
 
 void gx_texture_invalidate(void) { s_generation++; }
+uint32_t gx_texture_gen(void) { return (uint32_t)s_generation; }
 
 void gx_texture_frame(void)
 {

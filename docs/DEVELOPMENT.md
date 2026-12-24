@@ -136,6 +136,7 @@ One program. At start it looks at how much memory it got (`platform_3ds.c`, `g_o
 | `runtime/src/hle_math.c`, `hle_lazy.c` | matrix functions in C; model work put off until a picture needs it |
 | `runtime/src/water.c` | the surface of water, lava and poison: only what is seen is drawn, its waves in C |
 | `runtime/src/menu.c`, `hud.c`, `hud_art.c` | the lower screen: the menu, the page while playing, the item in reserve |
+| `runtime/src/credits.c` | the roll of the credits, at the pace of the game's steps |
 | `runtime/src/actors.c` | finding an object by its number, in C |
 | `runtime/src/frame_skip.c` | pictures left out, scenes held until loaded |
 | `runtime/src/hle_rel.c` | `OSLink` onto the pre-relocated RELs |
@@ -193,7 +194,7 @@ have to exist, empty. Those marked *N* hold a number.
 | `no_direct_verts` | every vertex through the general path (also no model cache) |
 | `hash_textures` | read every texture again each frame |
 | `free_clock` | the guest's clock follows real time |
-| `no_sig_split`, `no_need_mask`, `no_narrow_load`, `no_rev_read`, `no_gpu_color_texgen` | the same for smaller ones |
+| `no_need_mask`, `no_narrow_load`, `no_rev_read`, `no_gpu_color_texgen` | the same for smaller ones |
 | `cpu_tl` | all vertices transformed by the CPU |
 | `calc_always`, `light_always` | models and light maps worked out at every step, drawn or not |
 | `water_all` | draw the whole surface of the water, not only what is on the screen |
@@ -212,6 +213,7 @@ have to exist, empty. Those marked *N* hold a number.
 | `debug_panel` | counters and the log on the lower screen, in place of the pictures |
 | `aud_per_frame` *N* | N turns of the sound library per frame |
 | `vtx_stats`, `gx_dl_hash` | what kind of vertices and display lists go by |
+| `tev_log` | each new material, with its TEV stages and textures |
 | `gx_skip_all`, `gx_skip_dl`, `gx_no_submit` | leave out a part of the work, to see its cost |
 | `gx_prim_budget`, `gx_keep_nth`, `gx_min_verts`, `gx_max_verts` *N* | leave out some primitives |
 | `intro_fixed`, `autoplay` | the same input at every run |

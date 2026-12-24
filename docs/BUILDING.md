@@ -128,6 +128,14 @@ The first build takes a while: the translated code is big. The choices are:
 | `make cia-full` | `nsmbw3ds_full.cia` (~380 MB) | inside the CIA, nothing else to copy. Do [step 3 ②](#3-windows) first: it is taken from `pcdata/` |
 | `make cxi` | `nsmbw3ds.cxi` | on the SD card; opens directly in Azahar |
 
+For the logo and the sound of the Wii channel on the HOME Menu, run this once before
+`make cia`, in the shell with Python (`build.bat` does it for you). They come from your
+disc; without them there is a picture with no sound.
+
+```bash
+python tools/make_banner.py game/files/opening.bnr build/banner.bnr
+```
+
 > [!WARNING]
 > Ignore the `.3dsx` that a plain `make` produces: the Homebrew Launcher only gives it
 > 64 MB and the game does not fit.

@@ -105,8 +105,13 @@ all: $(BUILD)
 # a .3dsx only gets 64 MiB, too little for the Wii RAM. makerom: tools/bin.
 MAKEROM ?= $(CURDIR)/tools/bin/makerom.exe
 
+# The banner on the HOME Menu: tools/make_banner.py makes build/banner.bnr from
+# the disc, with the logo and the sound of the Wii channel (outside this shell,
+# which has no Python). Without it, the one in assets/, which is silent.
+BANNER := $(firstword $(wildcard build/banner.bnr) assets/banner.bnr)
+
 cxi: all
-	$(MAKEROM) -f cxi -o $(TARGET).cxi -rsf $(RSF) -target t -elf $(TARGET).elf -icon $(TARGET).smdh -banner assets/banner.bnr
+	$(MAKEROM) -f cxi -o $(TARGET).cxi -rsf $(RSF) -target t -elf $(TARGET).elf -icon $(TARGET).smdh -banner $(BANNER)
 
 cia: cxi
 	$(MAKEROM) -f cia -o $(TARGET).cia -content $(TARGET).cxi:0:0
@@ -116,7 +121,7 @@ cia: cxi
 cia-full: all
 	@rm -rf build/romfs && mkdir -p build/romfs
 	cp pcdata/game.iso pcdata/rel_image.bin build/romfs/
-	$(MAKEROM) -f cxi -o $(TARGET)_full.cxi -rsf config/nsmbw3ds_full.rsf -target t -elf $(TARGET).elf -icon $(TARGET).smdh -banner assets/banner.bnr
+	$(MAKEROM) -f cxi -o $(TARGET)_full.cxi -rsf config/nsmbw3ds_full.rsf -target t -elf $(TARGET).elf -icon $(TARGET).smdh -banner $(BANNER)
 	$(MAKEROM) -f cia -o $(TARGET)_full.cia -content $(TARGET)_full.cxi:0:0
 
 $(BUILD):

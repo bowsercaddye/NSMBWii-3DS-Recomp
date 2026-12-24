@@ -11,5 +11,7 @@ void hud_touch(int x, int y);
  * memory), -1 while that is not known */
 int hud_view(HudView *v);
 void hud_ready(int ok);
+/* is the player on a world's map? */
+int hud_on_map(void);
 /* the thread that draws it: platform_3ds.c */
 void plat_hud_start(void);

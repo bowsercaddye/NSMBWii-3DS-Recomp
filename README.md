@@ -23,10 +23,11 @@ and compiled for the console's own processor, no emulator involved.*
 
 | | |
 |---|---|
-| <img src="docs/images/title.jpg" width="400" alt="Title screen"> | <img src="docs/images/birthday.jpg" width="400" alt="Princess Peach's birthday, in the opening"> |
-| <img src="docs/images/map.jpg" width="400" alt="World 1 map"> | <img src="docs/images/course.jpg" width="400" alt="Course 1-1"> |
+| <img src="docs/images/3ds_title.png" width="400" alt="Title screen on the 3DS"> | <img src="docs/images/3ds_map.png" width="400" alt="World 1 map on the 3DS"> |
+| <img src="docs/images/3ds_course.png" width="400" alt="Course 1-1 on the 3DS"> | <img src="docs/images/3ds_birthday.png" width="400" alt="Princess Peach's birthday, in the opening, on the 3DS"> |
 
-*Pictures from the Windows version. The 3DS draws the same scenes at 400x240.*
+*Both screens of the Old 3DS version, in the Azahar emulator. The frame rate on the lower
+screen is the emulator's: a real console is much slower, see [below](#what-works).*
 
 </div>
 
@@ -40,25 +41,40 @@ and compiled for the console's own processor, no emulator involved.*
 | World map and levels | ✅ 60 fps | ⚠️ slow | 🐢 very slow |
 | Graphics | ✅ | ✅ mostly | ✅ mostly, smaller textures |
 | 16:9 picture | ✅ | ✅ | ✅ |
-| Sound | ✅ | ⚠️ on, needs `dspfirm.cdc` | ❌ off, too slow |
+| Sound | ✅ | ⚠️ on, needs `dspfirm.cdc` | ⚠️ works, off by default: it costs speed |
+| Lower screen: course, way to the goal, item in reserve, menu | — | ✅ | ✅ |
 | Save data | ✅ | ✅ | ✅ |
 
 The 3DS version is **one `.cia` for every model**: it sees at start which console it is on.
 
 **How fast is it on a 3DS?**
 
-Not fast enough yet on an Old one. Pictures per second:
+Not fast enough yet on an Old one. Measured on a **real Old 3DS, with sound**, on the
+version before this one (24 December 2026):
 
-| | Title screen | World 1 map | Course 1-1 |
-|---|---|---|---|
-| Old 3DS, real console, two versions ago | 5 - 7 | 4 - 5 | 6 |
-| Old 3DS, this version, in the Azahar emulator | about 25 | about 22 | 34 - 41 |
-| New 3DS, this version with sound, in the Azahar emulator | 50 | 50 | 40 - 50 |
+| Scene | Pictures per second |
+|---|---|
+| Title screen, file select | 24 |
+| Course 1-1 | 7 - 10 |
+| Course 4-1 | 6 - 9 |
+| Course 8-1 | 3.4 - 6 |
+| World 8, castle | 3.8 - 6.7 |
+| World 1 map | 6.1 - 6.5 |
+| World 8 map | 4.4 |
+
+This version draws much faster, but it has **not been measured on a console yet**. Old 3DS,
+in the Azahar emulator, before and after:
+
+| Scene | Before | This version |
+|---|---|---|
+| World 1 map | 12 | 24 - 32 |
+| World 4 map | 11.5 | 25 |
+| World 8 map | 16 | 23.5 |
+| Course 1-1 | 34 - 41 | 46 - 50 |
 
 **A real console is slower than the emulator**, which does not count the time spent waiting
-for memory: up to four times slower on an Old 3DS. A real one ran the version just before this one at
-3.5 to 9 fps in courses, with sound; nothing has been measured on a real New 3DS. The lower screen shows the frame
-rate while you play, with the course, lives, coins and an item in reserve.
+for memory: up to four times slower on an Old 3DS. Nothing has been measured on a real New
+3DS. The lower screen shows the frame rate while you play.
 
 Where the time goes and what comes next is in the
 [performance report](docs/3DS_PERFORMANCE_REPORT.md).
@@ -114,8 +130,9 @@ The Wii Remote is held sideways, as the game expects.
 |---|---|---|
 | D-pad | arrow keys | D-pad / Circle Pad |
 | 2 (jump) | `Z` | A / B |
-| 1 (run, fireball) | `X` | Y |
-| Shake (spin, pick up) | `C` | X / L / R |
+| 1 (run, fireball) | `X` | X / Y |
+| Shake (spin, pick up) | `C` | L / R |
+| A on the world map ("View Map") | `A` | X |
 | + (pause) | `Enter` | START |
 | − | `Backspace` | SELECT (short press) |
 | Menu: frame rate limit, courses, bosses, lives, volume | | hold SELECT |

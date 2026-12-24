@@ -37,7 +37,7 @@ volatile float g_stat_fps, g_stat_steps;
 #define P_POWER      0x80354E70u          /* by character */
 #define P_LIVES      0x80354E90u
 
-enum { GO_NOTHING, GO_COURSE, GO_WORLD };
+enum { GO_NOTHING, GO_COURSE, GO_WORLD, GO_CREDITS };
 static volatile int s_go;
 static volatile int s_go_world, s_go_level;
 static volatile int s_go_boss;            /* 1 + index in k_boss, 0: the start of the course */
@@ -67,6 +67,7 @@ static const struct { uint8_t file, area, entrance; uint16_t worlds; const char 
     {38, 0, 2, 1 << 3 | 1 << 5 | 1 << 7, "Ship"},
 };
 #define N_BOSS (sizeof k_boss / sizeof k_boss[0])
+#define CREDITS N_BOSS                    /* after them, in world 8 */
 
 static int boss_of(int world, int level)
 {
@@ -134,6 +135,10 @@ static void warp(int what, int world, int level)
 
 static void warp_boss(int world, int i)
 {
+    if (i == CREDITS) {
+        warp(GO_CREDITS, world, 0);
+        return;
+    }
     warp(GO_COURSE, world, k_boss[i].file - 1);
     s_go_boss = i + 1;
 }
@@ -148,7 +153,7 @@ void menu_step(PPCContext *c)
         was = now;
     }
 #ifndef __3DS__
-    /* test: NSMBW_WARP="step:world:level ...", level 0 for the world's map, 51 - 54 for its bosses */
+    /* test: NSMBW_WARP="step:world:level ...", level 0 for the world's map, 51 - 54 for its bosses, 55 the credits */
     static uint32_t step;
     static const char *t;
     if (!step++)
@@ -157,7 +162,7 @@ void menu_step(PPCContext *c)
         unsigned at, w, l;
         if (sscanf(t, "%u:%u:%u", &at, &w, &l) == 3 && step >= at) {
             if (in_game()) {
-                if (l > 50 && l <= 50 + N_BOSS)
+                if (l > 50 && l <= 51 + N_BOSS)
                     warp_boss((int)w - 1, (int)l - 51);
                 else
                     warp(l ? GO_COURSE : GO_WORLD, (int)w - 1, (int)l - 1);
@@ -166,12 +171,12 @@ void menu_step(PPCContext *c)
         }
     }
 #else
-    /* the same with a number in "warp": 401 is 4-1, 400 the map of world 4, 451 its tower's boss */
+    /* the same with a number in "warp": 401 is 4-1, 400 the map of world 4, 451 its tower's boss, 855 the credits */
     static int to = -1, wait;
     if (to < 0)
         to = rt_debug_num("warp", 0);
     if (to && in_game() && ++wait > 200) {
-        if (to % 100 > 50 && to % 100 <= 50 + (int)N_BOSS)
+        if (to % 100 > 50 && to % 100 <= 51 + (int)N_BOSS)
             warp_boss(to / 100 - 1, to % 100 - 51);
         else
             warp(to % 100 ? GO_COURSE : GO_WORLD, to / 100 - 1, to % 100 - 1);
@@ -192,7 +197,10 @@ void menu_step(PPCContext *c)
     if (!in_game())
         return;
     rt_log("[menu] going to world %d, course %d%s", s_go_world + 1, go == GO_COURSE ? s_go_level + 1 : 0, s_go_boss ? ", boss" : "");
-    if (go == GO_COURSE)
+    if (go == GO_CREDITS) {
+        c->r[3] = ld32(INFO_PTR);
+        f_800BB880(c);                    /* what the end of the last castle calls */
+    } else if (go == GO_COURSE)
         warp_course(c, s_go_world, s_go_level, s_go_boss);
     else
         warp_world(c, s_go_world);
@@ -314,6 +322,8 @@ static void build(Page *p)
             for (unsigned i = n = 0; i < N_BOSS; i++)
                 if (k_boss[i].worlds >> s_world & 1)
                     button(p, 19, 1 + n++ * 10, 8, DO_BOSS + (int)i, 0, k_boss[i].name);
+            if (s_world == 7)
+                button(p, 19, 1 + n * 10, 8, DO_BOSS + (int)CREDITS, 0, "Credits");
             button(p, 23, 1, 6, DO_POWER + 0, 0, "<");
             button(p, 23, 33, 6, DO_POWER + 1, 0, ">");
             button(p, 27, 1, 23, DO_MAP + 0, 0, "This world's map");

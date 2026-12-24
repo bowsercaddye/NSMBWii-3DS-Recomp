@@ -53,6 +53,14 @@ if (!(Test-Path $image) -or (Get-Item $image).LastWriteTimeUtc -lt $newest) {
     if ($LASTEXITCODE) { Stop-Build 'recompiling the game code' }
 }
 
+# The banner on the HOME Menu: the logo and the sound of the Wii channel.
+$banner = 'build\banner.bnr'
+if ($What -ne 'pc' -and (Test-Path 'game\files\opening.bnr') -and
+    (!(Test-Path $banner) -or (Get-Item $banner).LastWriteTimeUtc -lt (Get-Item 'tools\make_banner.py').LastWriteTimeUtc)) {
+    & (Find-Python) tools\make_banner.py game/files/opening.bnr build/banner.bnr
+    if ($LASTEXITCODE) { Write-Host 'No banner from the disc: the one in assets is used.' }
+}
+
 # The game data that the PC build reads and the full CIA packs.
 if ($What -in 'all', 'pc') {
     New-Item -ItemType Directory -Force pcdata | Out-Null

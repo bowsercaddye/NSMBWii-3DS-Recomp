@@ -299,7 +299,7 @@ static void page(const HudView *v)
         tex_paint(s_to, "openingTitle.arc", "wiiMario_Title_logo_local_00.tpl", 0, &at, 1);
         centre(118, "for Nintendo 3DS", WHITE);
         centre(134, "by cadster/bowsercaddy and spa", WHITE);
-        centre(158, "A, B: jump    Y: run    X, L, R: spin", YELLOW);
+        centre(158, "A, B: jump    X, Y: run    L, R: spin", YELLOW);
         centre(174, "Hold SELECT: menu", YELLOW);
         if (v->note)
             centre(212, v->note, WHITE);

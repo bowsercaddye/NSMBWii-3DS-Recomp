@@ -216,6 +216,11 @@ static int light(uint32_t scene, int level)
     return state == OPEN ? 32 : state == OPENING ? 32 * step / len : state == CLOSING ? 32 - 32 * step / len : 0;
 }
 
+int hud_on_map(void)
+{
+    return s_view.page == HUD_MAP;
+}
+
 void hud_step(PPCContext *c)
 {
     static int started;

@@ -98,13 +98,13 @@ static uint32_t wpad_buttons(uint32_t in)
 
 static uint32_t intro_skip(uint32_t frame)
 {
-#ifndef __3DS__
-    (void)frame;                         /* a PC is quick enough to watch it */
-    return 0;
-#endif
     static int n = -1, done, through;
     if (n < 0) {
         through = rt_debug_num("skip_intro", 0);
+#ifndef __3DS__
+        if (!through)                    /* a PC is quick enough to watch it */
+            done = through = 1;
+#endif
         n = rt_debug_flag("no_skip_intro") ? 0 : through ? through : 0x7FFFFFFF;
     }
     if (!through) {

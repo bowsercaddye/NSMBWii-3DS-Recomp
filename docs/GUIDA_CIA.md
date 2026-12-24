@@ -63,8 +63,9 @@ I salvataggi finiscono in `SD:/3ds/nsmbw/save/`.
 |---|---|
 | Croce direzionale / Pad scorrevole | muoversi |
 | A / B | saltare |
-| Y | correre, lanciare |
-| X / L / R | girare su sé stessi, afferrare |
+| X / Y | correre, lanciare |
+| L / R | girare su sé stessi, afferrare |
+| X sulla mappa | "View Map" |
 | START | pausa |
 | SELECT (pressione breve) | tasto − |
 | SELECT (tenuto premuto) | menu, vedi sotto |

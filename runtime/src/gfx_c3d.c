@@ -51,7 +51,21 @@ static DVLB_s *s_dvlb, *s_dvlb_tl;
 static shaderProgram_s s_prog, s_prog_tl;
 static C3D_AttrInfo s_attr, s_attr_tl;
 static int s_cur_prog;            /* 0 passthrough, 1 GPU transform, 2 the same with a model's layout */
-static int s_state_ok;            /* the GPU still has the state s_batch.sig describes */
+/* What has changed since the state was last set up, by what depends on it: a
+ * scene full of effects changes the state 300 times a picture, and nearly every
+ * time only a texture or two colours, where a whole setup used to follow. */
+enum {
+    G_UNIT0 = 1,                  /* also 2 and 4: the texture of one unit */
+    G_TEX = 8,                    /* which textures from where, and all that comes with them */
+    G_TEV = 16, G_PE = 32, G_SCISSOR = 64,
+    G_GEN = 128, G_POST = 256,    /* texgens; post matrices */
+    G_PROJ = 512,
+    G_COLOR = 1024,               /* the vertices' colours: an open batch goes on with others */
+    G_ALL = 2047
+};
+static uint32_t s_todo = G_ALL;   /* the batch's own setup is behind in these */
+static uint32_t s_gpu = G_ALL;    /* and what the GPU was given in these */
+static int s_env_ok;              /* the GPU has the combiners s_env holds */
 static uint32_t s_tl_count[7];    /* primitives per path, mid-frame splits, GPU draws; per 120 frames */
 static uint32_t s_tl_verts[3];    /* GPU transform vertices, of them with an indirect lookup, written directly */
 /* Primitives in the frame just presented. The intro auto-advance in
@@ -60,10 +74,9 @@ static uint32_t s_tl_verts[3];    /* GPU transform vertices, of them with an ind
 uint32_t g_gfx_prims_last;
 static uint32_t s_prims_cur;
 static void gfx_prim_counted(void) { s_prims_cur++; }
-/* batch_matches outcomes: generation fast path, signature compare that matched,
- * signature compare that rejected. The middle one is the cost the generation
- * counters are meant to avoid; the last is a genuine state change. */
-static uint32_t s_sig_path[3];
+/* what a look at the state found: nothing written, nothing that matters
+ * changed, something did. And how often each group had to be set up. */
+static uint32_t s_look[3], s_ngroup[11];
 static void batch_flush(void);
 
 /* GPU transform: vertex layout and uniform locations (vshader_tl.v.pica) */
@@ -78,7 +91,7 @@ static struct {
 static void use_program(int tl)
 {
     if (!tl)
-        s_state_ok = 0;
+        s_todo = G_ALL;
     if (s_cur_prog == tl)
         return;
     s_cur_prog = tl;
@@ -88,7 +101,7 @@ static void use_program(int tl)
 static C3D_Tex s_efb_tex;
 static C3D_RenderTarget *s_efb_rt, *s_screen;
 static CVert *s_vbuf;
-static uint32_t s_vpos;
+static uint32_t s_vpos, s_vend;    /* this picture's part of it: next free slot, end */
 /* A heavy frame''+chr(39)+''s ~12,200 primitives average 7.5 vertices each, and a strip of
  * n vertices costs (n-2)*3 indices -- about 2.2 per vertex, so ~200,000 for the
  * ~91,600 vertices of the heaviest measured scene. At 180,000 the index buffer
@@ -97,7 +110,7 @@ static uint32_t s_vpos;
  * 600 KB. */
 #define IBUF_INDICES (g_old3ds ? 80000u : 300000u)
 static u16 *s_ibuf;
-static uint32_t s_ipos;
+static uint32_t s_ipos, s_iend;
 static int s_in_frame;
 static uint32_t s_frame;
 
@@ -108,7 +121,7 @@ typedef struct {
     int efb_copy;
     uint16_t w, h;         /* GX size */
     C3D_Tex tex;           /* power-of-two GPU texture */
-    C3D_RenderTarget *rt;  /* for EFB copies, and textures copies land in */
+    int rt;                /* can be drawn into: EFB copies, and textures copies land in */
     uint32_t addr, fmt;    /* guest address and GX format of a decoded texture */
     uint16_t gw, gh;       /* its GX size (w, h can be half of it) */
     uint8_t fx, fy;        /* source texels per texel of tex, from tex_shrink() */
@@ -173,10 +186,10 @@ static GpuTex *ghash_find(uint32_t key, int efb, int w, int h)
     return NULL;
 }
 
-/* Textures and render targets still referenced by submitted GPU commands
- * (and citro3d refuses to delete a render target inside a frame): freed two
- * frames later, outside a frame. */
-typedef struct { C3D_Tex tex; C3D_RenderTarget *rt; uint32_t frame; } Retired;
+/* Textures still named by GPU commands. The GPU draws a picture while the next
+ * one is prepared, and is done with it before that one is handed over: freed
+ * two pictures later. */
+typedef struct { C3D_Tex tex; uint32_t frame; } Retired;
 static Retired s_gretired[GPU_TEX_SLOTS * 2];
 static int s_ngretired;
 
@@ -185,13 +198,10 @@ static void free_retired(int all)
     int keep = 0;
     for (int i = 0; i < s_ngretired; i++) {
         Retired *r = &s_gretired[i];
-        if (all || r->frame + 2 <= s_frame) {
-            if (r->rt)
-                C3D_RenderTargetDelete(r->rt);
+        if (all || r->frame + 2 <= s_frame)
             C3D_TexDelete(&r->tex);
-        } else {
+        else
             s_gretired[keep++] = *r;
-        }
     }
     s_ngretired = keep;
 }
@@ -215,7 +225,6 @@ static void gtex_free(GpuTex *g)
     if (s_ngretired < (int)(sizeof s_gretired / sizeof s_gretired[0])) {
         Retired *r = &s_gretired[s_ngretired++];
         r->tex = g->tex;
-        r->rt = g->rt;
         r->frame = s_frame;
     }
     s_gtex_bytes -= g->tex.size;
@@ -293,14 +302,26 @@ static int tex_shrink(void)
     return v;
 }
 
-/* Old 3DS: 16 bits per texel, in the format that keeps the most of this
- * texture; small ones (glyphs, light ramps) stay at 32. */
-static GPU_TEXCOLOR pick_format(const uint32_t *src, int n, int texels)
+/* The GPU has grey textures too, as the Wii: 8 bits a texel, or 16 with an
+ * alpha, and nothing is lost. Smoke, light, shadows and glyphs are all grey.
+ * On an Old 3DS the others have 16 bits, in the format that keeps the most of
+ * this texture; small ones (light ramps) stay at 32. */
+static GPU_TEXCOLOR pick_format(const uint32_t *src, int n, int texels, int whole)
 {
+    int i = 0, opaque = 1, coarse = whole;
+    for (; i < n; i++) {
+        uint32_t c = src[i], l = c & 255;
+        if ((c & 0xFFFFFF) != l * 0x10101u)
+            break;
+        opaque &= c >> 24 == 255;
+        coarse &= l % 17 == 0 && (c >> 24) % 17 == 0;
+    }
+    if (i == n)
+        return opaque ? GPU_L8 : coarse ? GPU_LA4 : GPU_LA8;
     if (!g_old3ds || texels <= 64 * 64)
         return GPU_RGBA8;
     int binary = 0;
-    for (int i = 0; i < n; i++) {
+    for (i = 0; i < n; i++) {
         uint32_t a = src[i] >> 24;
         if (a > 8 && a < 247)
             return GPU_RGBA4;
@@ -309,7 +330,12 @@ static GPU_TEXCOLOR pick_format(const uint32_t *src, int n, int texels)
     return binary ? GPU_RGBA5551 : GPU_RGB565;
 }
 
-/* RGBA -> 16 bits, rounded to the nearest level */
+static int texel_bytes(GPU_TEXCOLOR f)
+{
+    return f == GPU_RGBA8 ? 4 : f == GPU_L8 || f == GPU_LA4 ? 1 : 2;
+}
+
+/* RGBA -> 16 or 8 bits, rounded to the nearest level */
 static uint16_t texel16(uint32_t r, uint32_t g, uint32_t b, uint32_t a, GPU_TEXCOLOR f)
 {
 #define Q(v, max) (((v) * (max) + 127) / 255)
@@ -317,39 +343,49 @@ static uint16_t texel16(uint32_t r, uint32_t g, uint32_t b, uint32_t a, GPU_TEXC
         return (uint16_t)(Q(r, 31) << 11 | Q(g, 63) << 5 | Q(b, 31));
     if (f == GPU_RGBA5551)
         return (uint16_t)(Q(r, 31) << 11 | Q(g, 31) << 6 | Q(b, 31) << 1 | a >> 7);
+    if (f == GPU_LA8)
+        return (uint16_t)(r << 8 | a);
+    if (f == GPU_L8)
+        return (uint16_t)r;
+    if (f == GPU_LA4)
+        return (uint16_t)(Q(r, 15) << 4 | Q(a, 15));
     return (uint16_t)(Q(r, 15) << 12 | Q(g, 15) << 8 | Q(b, 15) << 4 | Q(a, 15));
 #undef Q
 }
 
-/* linear RGBA (R first in memory) -> tiled GPU_RGBA8 (A,B,G,R bytes) or 16 bits.
+/* linear RGBA (R first in memory) -> tiled GPU_RGBA8 (A,B,G,R bytes), 16 or 8 bits.
  * fx/fy source texels collapse into one destination texel, box filtered. The
  * source is read with the same edge clamp as before, which is what pads a
  * non-power-of-two texture out to its allocated size. */
 static void upload_rgba(C3D_Tex *tex, const uint32_t *src, int w, int h, int fx, int fy)
 {
     int W = tex->width, H = tex->height;
-    uint32_t *dst = (uint32_t *)tex->data;
+    int size = texel_bytes(tex->fmt);
+    uint8_t *dst = tex->data;
     if (fx == 1 && fy == 1 && w == W && h == H) {      /* nearly all: the texels as they are */
         uint8_t mx[8], my[8];
         for (int i = 0; i < 8; i++) {
             mx[i] = (uint8_t)morton8((uint32_t)i, 0);
             my[i] = (uint8_t)morton8(0, (uint32_t)i);
         }
-        int wide = tex->fmt == GPU_RGBA8;
         for (int ty = 0; ty < H; ty += 8)
-            for (int tx = 0; tx < W; tx += 8, dst += wide ? 64 : 32)
+            for (int tx = 0; tx < W; tx += 8, dst += 64 * size)
                 for (int y = 0; y < 8; y++) {
                     const uint32_t *s = src + (ty + y) * W + tx;
                     for (int x = 0; x < 8; x++) {
                         uint32_t c = s[x], i = mx[x] | my[y];
-                        if (wide)
-                            dst[i] = __builtin_bswap32(c);
+                        if (size == 4) {
+                            ((uint32_t *)dst)[i] = __builtin_bswap32(c);
+                            continue;
+                        }
+                        uint32_t t = texel16(c & 255, (c >> 8) & 255, (c >> 16) & 255, c >> 24, tex->fmt);
+                        if (size == 2)
+                            ((uint16_t *)dst)[i] = (uint16_t)t;
                         else
-                            ((uint16_t *)dst)[i] = texel16(c & 255, (c >> 8) & 255, (c >> 16) & 255, c >> 24, tex->fmt);
+                            dst[i] = (uint8_t)t;
                     }
                 }
-        GSPGPU_FlushDataCache(tex->data, tex->size);
-        g_gfx_loads++;
+        g_gfx_loads++;             /* gpu_submit writes the cache back */
         return;
     }
     for (int y = 0; y < H; y++) {
@@ -370,13 +406,14 @@ static void upload_rgba(C3D_Tex *tex, const uint32_t *src, int w, int h, int fx,
             }
             uint32_t n = (uint32_t)(fx * fy);
             uint32_t idx = ((uint32_t)(y >> 3) * (W >> 3) + (x >> 3)) * 64 + morton8(x & 7, y & 7);
-            if (tex->fmt == GPU_RGBA8)
-                dst[idx] = __builtin_bswap32((r / n) | (g / n) << 8 | (b / n) << 16 | (a / n) << 24);
+            if (size == 4)
+                ((uint32_t *)dst)[idx] = __builtin_bswap32((r / n) | (g / n) << 8 | (b / n) << 16 | (a / n) << 24);
+            else if (size == 2)
+                ((uint16_t *)dst)[idx] = texel16(r / n, g / n, b / n, a / n, tex->fmt);
             else
-                ((uint16_t *)tex->data)[idx] = texel16(r / n, g / n, b / n, a / n, tex->fmt);
+                dst[idx] = (uint8_t)texel16(r / n, g / n, b / n, a / n, tex->fmt);
         }
     }
-    GSPGPU_FlushDataCache(tex->data, tex->size);
     g_gfx_loads++;
 }
 
@@ -412,9 +449,9 @@ static GpuTex *gpu_texture(int unit)
     int aw = fw / sk, ah = fh / sk;
     if (aw < 8) aw = 8;
     if (ah < 8) ah = 8;
-    GPU_TEXCOLOR fmt = pick_format(t->rgba, t->width * t->height, aw * ah);
+    GPU_TEXCOLOR fmt = pick_format(t->rgba, t->width * t->height, aw * ah, fw == aw && fh == ah);
     if (!C3D_TexInit(&g->tex, (u16)aw, (u16)ah, fmt)) {
-        s_tex_short += (uint32_t)(aw * ah * (fmt == GPU_RGBA8 ? 4 : 2));   /* make_room() before the next frame */
+        s_tex_short += (uint32_t)(aw * ah * texel_bytes(fmt));   /* make_room() before the next frame */
         static int warned;
         if (!warned++)
             rt_log("gfx: texture allocation failed (%dx%d, linear free %lu KiB)", t->width, t->height,
@@ -446,8 +483,12 @@ static GpuTex *gpu_texture(int unit)
 /* GPU-rendered pixels the CPU reads: emulators keep render targets on the
  * host GPU and write them back on a cache invalidate, the console needs it
  * for linear memory */
+static uint32_t s_cpu_views;
+static void gpu_wait(void);
 static void cpu_view(void *data, uint32_t size)
 {
+    s_cpu_views++;
+    gpu_wait();
     GSPGPU_InvalidateDataCache(data, size);
 }
 
@@ -478,6 +519,147 @@ static void make_room(void)
 
 static void models_make_room(void);
 
+/* The GPU beside the CPU. citro3d waits, before the first command of a
+ * picture, until the GPU has drawn the last one: 20 - 28 ms on an Old 3DS in
+ * which this thread stood still. Here the next picture is prepared meanwhile,
+ * and the wait comes when it is ready, by when the GPU mostly is as well.
+ *
+ * So two pictures share each buffer: one is being drawn, the next goes into
+ * the larger part of what that one left free. Textures and models are never
+ * written in place, and go two pictures after their last use. The one thing
+ * the CPU reads back (cpu_view) waits.
+ *
+ * Nothing goes through C3D_FrameBegin/End; the rest of citro3d only writes
+ * commands and does not mind.
+ *
+ * "late_gpu" (a test, Azahar's GPU draws at once): a picture is drawn only
+ * when the next is ready, so whatever that one spoils is there to see. */
+bool C3Di_SplitFrame(u32 **buf, u32 *size);        /* citro3d: ends the commands so far */
+#define CMD_WORDS (g_old3ds ? 0x40000u : 0x80000u)
+#define CMD_SPARE 0x4000u                          /* far more than one draw writes */
+static u32 *s_cmd;
+static uint32_t s_cmd_at, s_cmd_len, s_cmd_max;    /* this picture's part, in words; the most one took */
+static uint32_t s_v0, s_i0;                        /* where its vertices and indices begin */
+static gxCmdQueue_s s_queue;
+static LightEvent s_gpu_done;
+static int s_gpu_state;                            /* 0 idle, 1 drawing, 2 drawn when somebody waits */
+static volatile int s_gpu_swap;
+static volatile uint64_t s_gpu_t0, s_gpu_ticks;
+static uint64_t s_flush_us;
+
+static void on_gpu_done(gxCmdQueue_s *q)           /* on libctru's thread for the GPU's events */
+{
+    (void)q;
+    s_gpu_ticks += svcGetSystemTick() - s_gpu_t0;
+    if (s_gpu_swap)
+        gfxScreenSwapBuffers(GFX_TOP, false);
+    s_gpu_swap = 0;
+    LightEvent_Signal(&s_gpu_done);
+}
+
+static void gpu_run(void)
+{
+    s_gpu_state = 1;
+    s_gpu_t0 = svcGetSystemTick();
+    gxCmdQueueRun(&s_queue);
+}
+
+static void gpu_wait(void)
+{
+    if (!s_gpu_state)
+        return;
+    PROF_BEGIN(w);
+    if (s_gpu_state == 2)
+        gpu_run();
+    LightEvent_Wait(&s_gpu_done);
+    s_gpu_state = 0;
+    gxCmdQueueStop(&s_queue);
+    gxCmdQueueClear(&s_queue);
+    PROF_END(w, PROF_GPUWAIT);
+}
+
+/* the larger part of a buffer besides [a, b), what the picture before has there */
+static uint32_t other_part(uint32_t size, uint32_t a, uint32_t b, uint32_t *end)
+{
+    if (size - b >= a) {
+        *end = size;
+        return b;
+    }
+    *end = a;
+    return 0;
+}
+
+/* `idle`: the GPU has nothing left to draw, and all of the buffers is free */
+static void gpu_parts(int idle, uint32_t cmd_used)
+{
+    uint32_t end;
+    if (idle)
+        s_cmd_at = cmd_used = s_v0 = s_vpos = s_i0 = s_ipos = 0;
+    s_v0 = s_vpos = other_part(VBUF_VERTS, s_v0, s_vpos, &s_vend);
+    s_i0 = s_ipos = other_part(IBUF_INDICES, s_i0, s_ipos, &s_iend);
+    s_cmd_at = other_part(CMD_WORDS, s_cmd_at, s_cmd_at + cmd_used, &end);
+    s_cmd_len = end - s_cmd_at;
+    GPUCMD_SetBuffer(s_cmd + s_cmd_at, s_cmd_len, 0);
+}
+
+/* hand what has been prepared to the GPU, once it is done with the last */
+static void gpu_submit(int show)
+{
+    static int late = -1;
+    if (late < 0)
+        late = rt_debug_flag("late_gpu");
+    u32 *buf, n = 0;
+    gpu_wait();
+    int any = C3Di_SplitFrame(&buf, &n);
+    uint64_t t = plat_time_us();
+    /* all of the linear memory at once: more than the cache holds, and the
+     * kernel then empties that instead of going through the range */
+    extern u32 __ctru_linear_heap, __ctru_linear_heap_size;
+    if (R_FAILED(svcFlushProcessDataCache(CUR_PROCESS_HANDLE, __ctru_linear_heap, __ctru_linear_heap_size)))
+        GSPGPU_FlushDataCache((void *)__ctru_linear_heap, __ctru_linear_heap_size);
+    s_flush_us += plat_time_us() - t;
+    if (any)
+        GX_ProcessCommandList(buf, n * 4, 0);
+    if (show)
+        C3D_FrameBufTransfer(&s_screen->frameBuf, GFX_TOP, GFX_LEFT,
+                             GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
+                             GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+                             GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+    s_gpu_swap = show;
+    if (any || show) {
+        s_gpu_state = 2;
+        if (!late)
+            gpu_run();
+    }
+    if (n > s_cmd_max)
+        s_cmd_max = n;
+    gpu_parts(0, n);
+}
+
+void gfx_idle(void)                                /* before the program ends */
+{
+    gxCmdQueueWait(&s_queue, -1);
+}
+
+static void draw_on(C3D_FrameBuf *fb)
+{
+    C3D_SetFrameBuf(fb);
+    C3D_SetViewport(0, 0, fb->width, fb->height);
+}
+
+static void draw_on_tex(GpuTex *g)
+{
+    static C3D_FrameBuf fb;                        /* zero: no depth */
+    C3D_FrameBufTex(&fb, &g->tex, GPU_TEXFACE_2D, 0);
+    draw_on(&fb);
+}
+
+/* the GPU only draws into video memory */
+static int drawable(const C3D_Tex *t)
+{
+    return (u32)t->data >= OS_VRAM_VADDR && (u32)t->data < OS_VRAM_VADDR + OS_VRAM_SIZE;
+}
+
 static void begin_frame(void)
 {
     if (s_in_frame)
@@ -488,59 +670,39 @@ static void begin_frame(void)
      * screen -- which showed up as the picture going black. */
     if (g_gfx_skip_frame)
         return;
-    g_gfx_stage = 1;              /* waiting for the GPU at frame start */
-    PROF_BEGIN(w);
-    /* SYNCDRAW blocks until the previous frame has finished drawing and been
-     * handed to the display. With nothing drawn at all that wait still costs
-     * about 9 ms a frame, which is pure serialisation: the CPU could be
-     * running the next frame's game logic instead of standing still. The
-     * Dropping it measured 10.5 -> 11.9 fps on the world map and, more than
-     * that, held every window at exactly 11.9 where the synced build drifted
-     * between 10.4 and 10.7: the wait was pushing frames over a retrace
-     * boundary. Checked by screenshot for tearing at full geometry and there
-     * is none under the emulator. It is off by default for that reason, but
-     * the risk it takes is real -- drawing into a buffer the display may
-     * still be reading -- so gx_sync puts the wait back on hardware if it
-     * ever shows. */
-    static int sync = -1;
-    if (sync < 0)
-        sync = rt_debug_flag("gx_sync");
-    C3D_FrameBegin(sync || s_tex_short ? C3D_FRAME_SYNCDRAW : 0);
     if (s_tex_short) {
+        g_gfx_stage = 1;          /* waiting for the GPU at frame start */
+        gpu_wait();
         models_make_room();
         make_room();
     }
-    PROF_END(w, PROF_GPUWAIT);
     g_gfx_stage = 2;
 
-    C3D_FrameDrawOn(s_efb_rt);
-    s_vpos = 0;
-    s_ipos = 0;
+    draw_on(&s_efb_rt->frameBuf);
     s_in_frame = 1;
-    s_state_ok = 0;
+    s_todo = G_ALL;
+    s_env_ok = 0;
 }
 
 /* Heavy frames outgrow the command buffer (citro3d panics) or the vertex
  * buffer: submit what we have, wait for the GPU, and continue on the EFB.
  * Only the screen target is shown, so this does not present anything. */
-static void ensure_space(uint32_t nverts, uint32_t nidx)
+static void split_frame(void)
 {
-    /* C3D_GetCmdBufUsage() reports the previous frame: ask libctru directly */
-    u32 *buf, size, offset;
-    GPUCMD_GetBuffer(&buf, &size, &offset);
-    if (!s_in_frame || (offset < size - size / 4 && s_vpos + nverts <= VBUF_VERTS && s_ipos + nidx <= IBUF_INDICES))
-        return;
     batch_flush();
     g_gfx_stage = 3;              /* mid-frame split */
-    PROF_BEGIN(w);
-    C3D_FrameEnd(0);
-    C3D_FrameBegin(0);
-    PROF_END(w, PROF_GPUWAIT);
+    gpu_submit(0);
+    gpu_wait();
+    gpu_parts(1, 0);
     g_gfx_stage = 4;
     s_tl_count[5]++;
-    C3D_FrameDrawOn(s_efb_rt);
-    s_vpos = 0;
-    s_ipos = 0;
+    draw_on(&s_efb_rt->frameBuf);
+}
+
+static void ensure_space(uint32_t nverts, uint32_t nidx)
+{
+    if (s_in_frame && (gpuCmdBufOffset + CMD_SPARE >= s_cmd_len || s_vpos + nverts > s_vend || s_ipos + nidx > s_iend))
+        split_frame();
 }
 
 static CVert *alloc_verts(uint32_t n)
@@ -548,7 +710,7 @@ static CVert *alloc_verts(uint32_t n)
     if (!s_in_frame)             /* skipped frame: no GPU frame is open */
         return NULL;
     ensure_space(n, 0);
-    if (s_vpos + n > VBUF_VERTS)
+    if (s_vpos + n > s_vend)
         return NULL;
     CVert *v = &s_vbuf[s_vpos];
     s_vpos += n;
@@ -568,7 +730,14 @@ static void draw_verts(CVert *v, uint32_t n)
 
 void gfx_init(void)
 {
-    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE * (g_old3ds ? 4 : 8));
+    C3D_Init(16);                 /* its own buffer stays unused: see gpu_submit */
+    static gxCmdEntry_s entries[8];
+    s_queue.entries = entries;
+    s_queue.maxEntries = 8;
+    LightEvent_Init(&s_gpu_done, RESET_ONESHOT);
+    gxCmdQueueSetCallback(&s_queue, on_gpu_done, NULL);
+    GX_BindQueue(&s_queue);
+    s_cmd = linearAlloc(CMD_WORDS * 4);
     s_dvlb = DVLB_ParseFile((u32 *)vshader_shbin, vshader_shbin_size);
     shaderProgramInit(&s_prog);
     shaderProgramSetVsh(&s_prog, &s_dvlb->DVLE[0]);
@@ -618,8 +787,9 @@ void gfx_init(void)
     if (s_vbuf)
         memset(s_vbuf, 0, sizeof(CVert) * VBUF_VERTS);
     s_ibuf = linearAlloc(sizeof(u16) * IBUF_INDICES);
-    if (!s_vbuf || !s_ibuf)
+    if (!s_vbuf || !s_ibuf || !s_cmd)
         rt_fatal("gfx: no linear memory for the vertex buffers");
+    gpu_parts(1, 0);
 
     C3D_TexInitVRAM(&s_efb_tex, RT_SIZE, RT_SIZE, GPU_RGBA8);
     s_efb_rt = C3D_RenderTargetCreateFromTex(&s_efb_tex, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);
@@ -627,10 +797,6 @@ void gfx_init(void)
     C3D_TexSetWrap(&s_efb_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 
     s_screen = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
-    C3D_RenderTargetSetOutput(s_screen, GFX_TOP, GFX_LEFT,
-                              GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
-                              GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
-                              GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
     C3D_DepthMap(true, -1.0f, 0.0f);
 }
 
@@ -805,7 +971,9 @@ typedef struct {
     int n;
     int buf_mask_rgb, buf_mask_a;
     uint32_t buf_color;
+    uint32_t used;                /* of GXState::tev_raw: bit i, i of them */
 } Program;
+static uint32_t s_used = 0xFFFF;  /* the program's on the GPU */
 
 /* source for a TEV register read while emitting PICA stage `cur` */
 static void reg_source(const RegState *rs, int reg, int alpha, int cur, int buffered, In *in)
@@ -825,7 +993,7 @@ static void reg_source(const RegState *rs, int reg, int alpha, int cur, int buff
 
 static void build_input(int is_alpha, uint32_t sel, int stage_tex_unit, int tswap, int rswap,
                         uint32_t kc, uint32_t ka, const RegState *rs_rgb, const RegState *rs_a,
-                        int cur, int buffered, In *in)
+                        int cur, int buffered, int buffered_a, In *in)
 {
     memset(in, 0, sizeof *in);
     in->reg = -1;
@@ -837,7 +1005,7 @@ static void build_input(int is_alpha, uint32_t sel, int stage_tex_unit, int tswa
             in->op = GPU_TEVOP_RGB_SRC_COLOR;
             return;
         case 1: case 3: case 5: case 7:
-            reg_source(rs_a, (int)sel / 2, 1, cur, buffered, in);
+            reg_source(rs_a, (int)sel / 2, 1, cur, buffered_a, in);
             in->op = GPU_TEVOP_RGB_SRC_ALPHA;
             return;
         case 8: case 9:
@@ -881,7 +1049,7 @@ static void build_input(int is_alpha, uint32_t sel, int stage_tex_unit, int tswa
     }
     switch (sel) {
     case 0: case 1: case 2: case 3:
-        reg_source(rs_a, (int)sel, 1, cur, buffered, in);
+        reg_source(rs_a, (int)sel, 1, cur, buffered_a, in);
         in->op = GPU_TEVOP_A_SRC_ALPHA;
         return;
     case 4: {
@@ -1116,6 +1284,34 @@ static void emit_op(C3D_TexEnv *env, const Op *op, int is_alpha, Consts *k)
     C3D_TexEnvFunc(env, is_alpha ? C3D_Alpha : C3D_RGB, op->func);
 }
 
+/* Does a stage after `s` read what register `reg` holds after `s`? */
+static int read_later(int reg, int alpha, int s, int nstages)
+{
+    for (int t = s + 1; t < nstages; t++) {
+        uint32_t ce = g_gx.bp[BP_TEV_COLOR(t)], ae = g_gx.bp[BP_TEV_ALPHA(t)];
+        for (int k = 0; k < 4; k++)
+            if ((int)BITS(ce, k * 4, 4) == reg * 2 + alpha || (alpha && (int)BITS(ae, 4 + k * 3, 3) == reg))
+                return 1;
+        if ((int)BITS(alpha ? ae : ce, 22, 2) == reg)
+            return 0;
+    }
+    return 0;
+}
+
+/* The stage about to be made, at PICA stage `cur`, takes the place of the last
+ * result: does the buffer have to keep that one? It has room for one. */
+static void keep_result(const RegState *rs, int alpha, int s, int nstages, int cur, int *mask, int *buffered)
+{
+    int dest = (int)BITS(g_gx.bp[alpha ? BP_TEV_ALPHA(s) : BP_TEV_COLOR(s)], 22, 2), used = 0;
+    for (int r = 0; r < 4; r++)
+        used |= *buffered >= 0 && rs[r].pica_stage == *buffered && read_later(r, alpha, s - 1, nstages);
+    for (int r = used ? 1 : 0; r < 4; r++)
+        if (rs[r].pica_stage == cur - 1 && dest != r && read_later(r, alpha, s, nstages)) {
+            *mask |= 1 << (cur - 1);
+            *buffered = cur - 1;
+        }
+}
+
 static void build_program(const DrawSetup *ds, Program *p)
 {
     uint32_t gen = g_gx.bp[BP_GENMODE];
@@ -1124,7 +1320,7 @@ static void build_program(const DrawSetup *ds, Program *p)
     for (int i = 0; i < 4; i++)
         rs_rgb[i].pica_stage = rs_a[i].pica_stage = -1;
     memset(p, 0, sizeof *p);
-    int buffered = -1;          /* PICA stage whose output the buffer holds */
+    int buffered = -1, buffered_a = -1;     /* PICA stage whose output the buffer holds */
     uint32_t buf_bytes = 0;     /* bytes of the buffer color in use */
 
     for (int s = 0; s < nstages && p->n < 6; s++) {
@@ -1136,23 +1332,18 @@ static void build_program(const DrawSetup *ds, Program *p)
         int unit = en ? ds->unit[map] : -1;
         int tswap = (int)BITS(aenv, 2, 2), rswap = (int)BITS(aenv, 0, 2);
 
-        /* keep the previous stage's result in the buffer when it is not PREV */
         int cur = p->n;
         if (cur >= 1 && cur <= 4) {
-            for (int r = 1; r < 4; r++)
-                if (rs_rgb[r].pica_stage == cur - 1 || rs_a[r].pica_stage == cur - 1) {
-                    p->buf_mask_rgb |= 1 << (cur - 1);
-                    p->buf_mask_a |= 1 << (cur - 1);
-                    buffered = cur - 1;
-                }
+            keep_result(rs_rgb, 0, s, nstages, cur, &p->buf_mask_rgb, &buffered);
+            keep_result(rs_a, 1, s, nstages, cur, &p->buf_mask_a, &buffered_a);
         }
 
         In ci[4], ai[4];
         uint32_t csel[4] = {BITS(cenv, 12, 4), BITS(cenv, 8, 4), BITS(cenv, 4, 4), BITS(cenv, 0, 4)};
         uint32_t asel[4] = {BITS(aenv, 13, 3), BITS(aenv, 10, 3), BITS(aenv, 7, 3), BITS(aenv, 4, 3)};
         for (int k = 0; k < 4; k++) {
-            build_input(0, csel[k], unit, tswap, rswap, kc, ka, rs_rgb, rs_a, cur, buffered, &ci[k]);
-            build_input(1, asel[k], unit, tswap, rswap, kc, ka, rs_rgb, rs_a, cur, buffered, &ai[k]);
+            build_input(0, csel[k], unit, tswap, rswap, kc, ka, rs_rgb, rs_a, cur, buffered, buffered_a, &ci[k]);
+            build_input(1, asel[k], unit, tswap, rswap, kc, ka, rs_rgb, rs_a, cur, buffered, buffered_a, &ai[k]);
         }
         for (int k = 0; k < 4; k++) {
             fold_const(&ci[k], 0);
@@ -1179,7 +1370,9 @@ static void build_program(const DrawSetup *ds, Program *p)
         for (int k = 0; k < steps; k++) {
             C3D_TexEnv *env = &p->env[p->n];
             C3D_TexEnvInit(env);
-            Consts consts = {0, 0, &p->buf_color, &buf_bytes, p->n > 0 && !p->buf_mask_rgb && !p->buf_mask_a};
+            /* a result is in the buffer from the second stage after its own on */
+            int kept = p->buf_mask_rgb | p->buf_mask_a;
+            Consts consts = {0, 0, &p->buf_color, &buf_bytes, p->n > 0 && (!kept || p->n <= __builtin_ctz((unsigned)kept) + 1)};
             if (k < nc) emit_op(env, &cop[k], 0, &consts);
             else { C3D_TexEnvSrc(env, C3D_RGB, GPU_PREVIOUS, 0, 0); C3D_TexEnvFunc(env, C3D_RGB, GPU_REPLACE); }
             if (k < na) emit_op(env, &aop[k], 1, &consts);
@@ -1215,7 +1408,27 @@ typedef struct {
 } CachedProg;
 static CachedProg s_pcache[PROG_CACHE];
 
-static int prog_key(const DrawSetup *ds, uint32_t *k)
+/* the registers and konst colours the stages read, two bits each: ar, bg */
+static uint32_t tev_used(int nstages)
+{
+    uint32_t used = 3;
+    for (int s = 0; s < nstages; s++) {
+        uint32_t ce = g_gx.bp[BP_TEV_COLOR(s)], ae = g_gx.bp[BP_TEV_ALPHA(s)];
+        uint32_t ksel = g_gx.bp[BP_KSEL(s / 2)] >> ((s & 1) * 10), kc = BITS(ksel, 4, 5), ka = BITS(ksel, 9, 5);
+        int konst = 0;
+        for (int k = 0; k < 4; k++) {
+            uint32_t c = BITS(ce, k * 4, 4), a = BITS(ae, 4 + k * 3, 3);
+            if (c < 8) used |= 3u << (c & 6);
+            if (a < 4) used |= 3u << (a * 2);
+            konst |= (c == 14) | (a == 6) << 1;
+        }
+        if ((konst & 1) && kc >= 0x0C) used |= 0x300u << (kc & 3) * 2;
+        if (konst && ka >= 0x10) used |= 0x300u << (ka & 3) * 2;
+    }
+    return used;
+}
+
+static int prog_key(const DrawSetup *ds, uint32_t *k, uint32_t *used)
 {
     uint32_t gen = g_gx.bp[BP_GENMODE];
     int n = 0, nstages = (int)BITS(gen, 10, 4) + 1;
@@ -1230,17 +1443,50 @@ static int prog_key(const DrawSetup *ds, uint32_t *k)
         k[n++] = g_gx.bp[BP_KSEL(i)];
     for (int i = 0; i < 8; i++)
         k[n++] = (uint32_t)(ds->unit[i] + 1);
-    memcpy(&k[n], g_gx.tev_reg, sizeof g_gx.tev_reg);
-    n += 16;
-    memcpy(&k[n], g_gx.tev_konst, sizeof g_gx.tev_konst);
-    n += 16;
+    *used = tev_used(nstages);
+    for (uint32_t m = *used; m; m &= m - 1)
+        k[n++] = g_gx.tev_raw[__builtin_ctz(m)];
     return n;
+}
+
+/* test: the file "tev_log" has each new material written to the log */
+static void log_program(const DrawSetup *ds, const Program *p)
+{
+    static int on = -1;
+    if (on < 0)
+        on = rt_debug_flag("tev_log");
+    if (!on)
+        return;
+    static uint32_t seen[1024];
+    int nstages = (int)BITS(g_gx.bp[BP_GENMODE], 10, 4) + 1;
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < nstages * 2; i++)
+        h = (h ^ g_gx.bp[BP_TEV_COLOR(0) + i]) * 16777619u;
+    for (int i = 0; i < nstages; i++)
+        h = (h ^ g_gx.bp[BP_TREF(i)] ^ g_gx.bp[BP_CMODE0]) * 16777619u;
+    if (seen[h >> 22] == h)
+        return;
+    seen[h >> 22] = h;
+    rt_log("[tev] %d stages, %d here; regs %08lX %08lX %08lX %08lX konst %08lX %08lX %08lX %08lX; blend %08lX alpha %08lX chans %lu", nstages, p->n,
+           (unsigned long)pack_rgba8(g_gx.tev_reg[0]), (unsigned long)pack_rgba8(g_gx.tev_reg[1]), (unsigned long)pack_rgba8(g_gx.tev_reg[2]),
+           (unsigned long)pack_rgba8(g_gx.tev_reg[3]), (unsigned long)pack_rgba8(g_gx.tev_konst[0]), (unsigned long)pack_rgba8(g_gx.tev_konst[1]),
+           (unsigned long)pack_rgba8(g_gx.tev_konst[2]), (unsigned long)pack_rgba8(g_gx.tev_konst[3]), (unsigned long)g_gx.bp[BP_CMODE0],
+           (unsigned long)g_gx.bp[BP_ALPHACOMPARE], (unsigned long)BITS(g_gx.bp[BP_GENMODE], 4, 3));
+    for (int s = 0; s < nstages; s++) {
+        uint32_t tref = g_gx.bp[BP_TREF(s)] >> ((s & 1) * 12);
+        int map = (int)BITS(tref, 0, 3), on_ = (int)BITS(tref, 6, 1);
+        uint32_t im = on_ ? g_gx.bp[BP_TX_IMAGE0(map)] : 0;
+        rt_log("[tev]   %d: color %06lX alpha %06lX ksel %03lX map %d (%lux%lu format %lu at %08lX) coord %lu unit %d ras %lu", s, (unsigned long)g_gx.bp[BP_TEV_COLOR(s)] & 0xFFFFFF,
+               (unsigned long)g_gx.bp[BP_TEV_ALPHA(s)] & 0xFFFFFF, (unsigned long)(g_gx.bp[BP_KSEL(s / 2)] >> ((s & 1) * 10) >> 4 & 0x3FF),
+               on_ ? map : -1, (unsigned long)BITS(im, 0, 10) + 1, (unsigned long)BITS(im, 10, 10) + 1, (unsigned long)BITS(im, 20, 4),
+               on_ ? (unsigned long)g_gx.bp[BP_TX_IMAGE3(map)] << 5 & 0x3FFFFFFFul : 0, (unsigned long)BITS(tref, 3, 3), on_ ? ds->unit[map] : -1, (unsigned long)BITS(tref, 7, 3));
+    }
 }
 
 static const Program *cached_program(const DrawSetup *ds)
 {
-    uint32_t key[96];
-    int n = prog_key(ds, key);
+    uint32_t key[96], used;
+    int n = prog_key(ds, key, &used);
     uint32_t h = 2166136261u;
     for (int i = 0; i < n; i++)
         h = (h ^ key[i]) * 16777619u;
@@ -1249,24 +1495,36 @@ static const Program *cached_program(const DrawSetup *ds)
         memcpy(c->key, key, n * sizeof key[0]);
         c->n = n;
         build_program(ds, &c->prog);
+        c->prog.used = used;
+        log_program(ds, &c->prog);
     }
     return &c->prog;
 }
 
 static void apply_program(const Program *p)
 {
+    static C3D_TexEnv s_env[6];
+    static int rgb, a;
+    static uint32_t color;
     for (int i = 0; i < 6; i++) {
-        C3D_TexEnv *env = C3D_GetTexEnv(i);
-        if (i < p->n) {
-            *env = p->env[i];
-            C3D_DirtyTexEnv(env);
-        } else {
-            C3D_TexEnvInit(env);   /* passthrough of previous */
+        C3D_TexEnv none;
+        const C3D_TexEnv *e = &p->env[i];
+        if (i >= p->n) {
+            C3D_TexEnvInit(&none);         /* passthrough of previous */
+            e = &none;
         }
+        if (s_env_ok && !memcmp(&s_env[i], e, sizeof *e))
+            continue;
+        s_env[i] = *e;
+        *C3D_GetTexEnv(i) = *e;
     }
-    C3D_TexEnvBufUpdate(C3D_RGB, p->buf_mask_rgb);
-    C3D_TexEnvBufUpdate(C3D_Alpha, p->buf_mask_a);
-    C3D_TexEnvBufColor(p->buf_color);
+    if (!s_env_ok || rgb != p->buf_mask_rgb || a != p->buf_mask_a || color != p->buf_color) {
+        C3D_TexEnvBufUpdate(C3D_RGB, rgb = p->buf_mask_rgb);
+        C3D_TexEnvBufUpdate(C3D_Alpha, a = p->buf_mask_a);
+        C3D_TexEnvBufColor(color = p->buf_color);
+    }
+    s_env_ok = 1;
+    s_used = p->used;
 }
 
 /* ---------------------------------------------------------------- draws */
@@ -1444,6 +1702,30 @@ void gfx_cpu_need(GXCpuNeed *need)
     *need = s_cache;
 }
 
+/* the texture of unit u as the registers have it now; 1: whether there is one
+ * changed */
+static int bind_unit(DrawSetup *ds, int u, float scale[2])
+{
+    int map = ds->unit_map[u], had = ds->unit[map] >= 0;
+    GpuTex *g = gpu_texture(map);
+    if (!g) {
+        ds->unit[map] = -1;
+        return had;
+    }
+    ds->unit[map] = u;
+    uint32_t mode = g_gx.bp[BP_TX_MODE0(map)];
+    static const GPU_TEXTURE_WRAP_PARAM wrap[4] = {GPU_CLAMP_TO_EDGE, GPU_REPEAT, GPU_MIRRORED_REPEAT, GPU_REPEAT};
+    C3D_TexSetWrap(&g->tex, wrap[BITS(mode, 0, 2)], wrap[BITS(mode, 2, 2)]);
+    uint32_t minf = BITS(mode, 5, 3);
+    C3D_TexSetFilter(&g->tex, BITS(mode, 4, 1) ? GPU_LINEAR : GPU_NEAREST,
+                     (minf == 1 || minf == 3 || minf == 5) ? GPU_LINEAR : GPU_NEAREST);
+    C3D_TexBind(u, &g->tex);
+    ds->unit_flip[u] = !g->efb_copy;
+    scale[0] = (float)g->w / ((g->fx ? g->fx : 1) * g->tex.width);
+    scale[1] = (float)g->h / ((g->fy ? g->fy : 1) * g->tex.height);
+    return !had;
+}
+
 static void setup_textures(DrawSetup *ds, float scale[3][2])
 {
     uint32_t gen = g_gx.bp[BP_GENMODE];
@@ -1488,22 +1770,7 @@ static void setup_textures(DrawSetup *ds, float scale[3][2])
             continue;
         if (BITS(gen, 16, 3))
             setup_indirect(&ds->ind[u], ds->unit_stage[u], ds->unit_map[u]);
-        int map = ds->unit_map[u];
-        GpuTex *g = gpu_texture(map);
-        if (!g) {
-            ds->unit[map] = -1;
-            continue;
-        }
-        uint32_t mode = g_gx.bp[BP_TX_MODE0(map)];
-        static const GPU_TEXTURE_WRAP_PARAM wrap[4] = {GPU_CLAMP_TO_EDGE, GPU_REPEAT, GPU_MIRRORED_REPEAT, GPU_REPEAT};
-        C3D_TexSetWrap(&g->tex, wrap[BITS(mode, 0, 2)], wrap[BITS(mode, 2, 2)]);
-        uint32_t minf = BITS(mode, 5, 3);
-        C3D_TexSetFilter(&g->tex, BITS(mode, 4, 1) ? GPU_LINEAR : GPU_NEAREST,
-                         (minf == 1 || minf == 3 || minf == 5) ? GPU_LINEAR : GPU_NEAREST);
-        C3D_TexBind(u, &g->tex);
-        ds->unit_flip[u] = !g->efb_copy;
-        scale[u][0] = (float)g->w / ((g->fx ? g->fx : 1) * g->tex.width);
-        scale[u][1] = (float)g->h / ((g->fy ? g->fy : 1) * g->tex.height);
+        bind_unit(ds, u, scale[u]);
     }
 }
 
@@ -1592,18 +1859,12 @@ static void set_scissor(void)
  * goes out when the state changes or anything else touches the GPU (EFB
  * copies, clears, present, a mid-frame split).
  *
- * The state signature is everything a draw's GPU state is derived from: the
- * BP registers (minus copy and token registers), the XF registers, the CP
- * matrix indices and, for the GPU transform, the texture and post matrices
- * the texgens use. Position matrix rows are per vertex: a row the open
- * batch uses may not change before it is drawn. */
-
-#define SIG_MAX 560
+ * gx.c marks the registers that are written with another value; state_look()
+ * sorts what they mean for the draw set up last. Position matrix rows are per
+ * vertex: a row the open batch uses may not change before it is drawn. */
 
 typedef struct {
     int open, tl;                 /* tl: GPU transform vertices (TLVert) */
-    uint32_t sig[SIG_MAX];
-    int nsig;
     uint8_t *vbase;               /* first vertex */
     uint32_t nverts, slots;       /* vertices, CVert slots they occupy */
     u16 *ibase;
@@ -1619,16 +1880,13 @@ typedef struct {
     int chan, crgb, vrgb, va, lit;
     u8 mcol[4];
     int reason;                   /* CPU batch: s_tl_count slot of its fallback */
-    uint32_t sgen, xgen;          /* g_gx_state_gen / g_gx_xfmem_gen its signature matches */
     TLSpec sp;                    /* the direct path (gfx_draw_direct) */
+    int masked;                   /* that, but for a fourth texture: models only */
     uint32_t rgen;                /* g_gx_xfmem_gen its default matrix rows were uploaded at */
     int rgood;
 } Batch;
 
 static Batch s_batch;
-static uint32_t s_sig[SIG_MAX];
-static int s_nsig_regs, s_nsig;      /* registers only, and with the post matrices */
-static uint32_t s_sig_gen = ~0u, s_sig_xgen = ~0u;   /* counters s_sig was taken at */
 static int s_fallback = 3;      /* reason of the last CPU fallback */
 /* Which texgen types sent a draw to the CPU, bit (type): 1 emboss, 2 and 3
  * colour (channel type - 2). s_tl_count[2] counts those draws but not which
@@ -1637,97 +1895,138 @@ static int s_fallback = 3;      /* reason of the last CPU fallback */
  * is made on a real run rather than guessed. */
 static uint32_t s_tl_gentype;
 
-/* Register state a draw's GPU setup is derived from: BP (minus the token and
- * EFB copy registers), the XF registers and the CP matrix indices. */
-static int state_sig_regs(uint32_t *k)
+/* What a register changed by `diff` means for the setup in s_batch: 0 nothing.
+ * One that means nothing now, a stage or texture not in use, comes into use
+ * only through another that has everything looked up again. */
+static uint32_t reg_group(uint32_t r, uint32_t diff)
 {
-    int n = 0;
-    k[n++] = 0;
-    memcpy(&k[n], g_gx.bp, sizeof g_gx.bp);
-    memset(&k[n + 0x45], 0, (0x53 - 0x45 + 1) * 4);    /* tokens, EFB copy setup */
-    k[n + 0xFE] = 0;                                    /* BP write mask */
-    n += 256;
-    memcpy(&k[n], g_gx.xf_regs, sizeof g_gx.xf_regs);
-    n += (int)(sizeof g_gx.xf_regs / 4);
-    k[n++] = g_gx.cp_matidx_a;
-    k[n++] = g_gx.cp_matidx_b;
-    return n;
-}
-
-/* The GPU transform reads the post matrices of its texgens as uniforms, so a
- * change to one ends the batch. */
-static int state_sig_post(uint32_t *k)
-{
-    if (!(g_gx.xf_regs[XF_DUALTEX] & 1))
+    const Batch *b = &s_batch;
+    uint32_t gen = g_gx.bp[BP_GENMODE], nstages = BITS(gen, 10, 4) + 1, ind = BITS(gen, 16, 3) ? G_TEX : 0;
+    if (r >= GXR_TEV)
+        return s_used >> (r - GXR_TEV) & 1 ? G_TEV : 0;
+    if (r >= GXR_MTX) {
+        s_batch.rgood = 0;                 /* each vertex names its matrices */
         return 0;
-    uint32_t ngen = g_gx.xf_regs[XF_NUM_TEXGENS] & 15;
-    int n = 0;
-    for (uint32_t g = 0; g < ngen && g < 8; g++) {
-        uint32_t post = BITS(g_gx.xf_regs[XF_POSTMTX0 + g], 0, 6);
-        memcpy(&k[n], &g_gx.xf_memf[0x500 + post * 4], 12 * 4);
-        n += 12;
     }
-    return n;
+    if (r >= GXR_XF) {
+        uint32_t x = r - GXR_XF, c = x & 7;
+        if (x == XF_NUM_COLORS)
+            return G_COLOR;
+        if (x >= XF_AMBIENT0 && x < XF_ALPHA0_CNTRL + 2)
+            return (int)(x & 1) == b->ds.chan ? G_COLOR : 0;
+        if (x == XF_DUALTEX || x == XF_NUM_TEXGENS)
+            return G_GEN;
+        if (x >= XF_VIEWPORT && x < XF_PROJECTION + 7)
+            return G_PROJ;
+        if (x < XF_TEXGEN0)
+            return 0;
+        if (ind)
+            return G_GEN;
+        for (int u = 0; u < b->ds.nunits; u++)
+            if ((uint32_t)b->ds.unit_coord[u] == c)
+                return G_GEN;
+        return 0;
+    }
+    switch (r >> 4) {
+    case 0x0:
+        if (r)
+            return r >= 0x06 ? ind : 0;    /* indirect matrices */
+        return (BITS(diff, 10, 4) || BITS(diff, 16, 3) ? G_TEX : ind) | (BITS(diff, 14, 2) ? G_PE : 0);
+    case 0x1:
+        return ind;
+    case 0x2:
+        if (r <= BP_SCISSOR_BR)
+            return G_SCISSOR;
+        if (r < BP_TREF(0))
+            return r >= 0x25 ? ind : 0;
+        r = (r - BP_TREF(0)) * 2;
+        return r + 1 < nstages || (r < nstages && (diff & 0xFFF)) ? G_TEX : 0;
+    case 0x4:
+        return r <= BP_CMODE1 ? G_PE : 0;
+    case 0x5:
+        return r == BP_SCISSOR_OFFSET ? G_SCISSOR | G_PROJ : 0;
+    case 0x8: case 0x9: case 0xA: case 0xB: {
+        int map = (int)((r & 3) | (r >= 0xA0 ? 4 : 0));
+        static const uint8_t matters[8] = {1, 0, 1, 0, 0, 1, 1, 0};     /* mode, size, address, palette */
+        if (!matters[r >> 2 & 7])
+            return 0;
+        if (ind || map == b->ds.mask_map)
+            return G_TEX;
+        for (int u = 0; u < b->ds.nunits; u++)
+            if (b->ds.unit_map[u] == map)
+                return G_UNIT0 << u;
+        return 0;
+    }
+    case 0xC: case 0xD:                    /* a stage can be the mask of tl_write_verts */
+        return (r - BP_TEV_COLOR(0)) / 2 >= nstages ? 0 : b->ds.nunits >= 3 ? G_TEX : G_TEV;
+    case 0xF:
+        if (r == BP_ALPHACOMPARE)
+            return G_PE;
+        return r >= BP_KSEL(0) && r <= BP_KSEL(7) ? G_TEV : 0;
+    }
+    return 0;
 }
 
-static void current_sig(void)
+static uint32_t s_seen_gen = ~0u, s_seen_xgen = ~0u, s_seen_tex;      /* counters at the last look */
+/* the post matrices the shader has: XF memory row, -1 none */
+static struct { int row; uint32_t gen[3]; float val[12]; } s_post[3];
+
+/* A batch transformed on the CPU does not depend on XF memory: its matrices
+ * are in the vertices already. Nor does one of the GPU's, but for the post
+ * matrices: a row it uses is sent when a vertex names it. */
+static void state_look(void)
 {
-    if (s_sig_gen == g_gx_state_gen && s_sig_xgen == g_gx_xfmem_gen)
+    static uint32_t regs[GXR_COUNT];       /* as of the last look */
+    if (s_seen_gen == g_gx_state_gen && s_seen_xgen == g_gx_xfmem_gen) {
+        s_look[0]++;
         return;
-    s_nsig_regs = state_sig_regs(s_sig);
-    s_nsig = s_nsig_regs + state_sig_post(s_sig + s_nsig_regs);
-    s_sig_gen = g_gx_state_gen;
-    s_sig_xgen = g_gx_xfmem_gen;
+    }
+    uint32_t before = s_todo;
+    for (uint32_t w = 0; w < sizeof g_gx_dirty / 4; w++) {
+        for (uint32_t m = g_gx_dirty[w]; m; m &= m - 1) {
+            uint32_t r = w * 32 + (uint32_t)__builtin_ctz(m), v = gx_reg(r), diff = v ^ regs[r];
+            regs[r] = v;
+            if (diff && s_todo != G_ALL)
+                s_todo |= reg_group(r, diff);
+        }
+        g_gx_dirty[w] = 0;
+    }
+    if (s_seen_tex != gx_texture_gen()) {  /* palettes loaded */
+        s_seen_tex = gx_texture_gen();
+        s_todo |= G_TEX;
+    }
+    if (s_seen_xgen != g_gx_xfmem_gen && !(s_todo & (G_TEX | G_GEN | G_POST)))
+        for (int u = 0; u < 3; u++) {
+            uint32_t r = (uint32_t)s_post[u].row;
+            if (s_post[u].row < 0 || !memcmp(&g_gx.xf_row_gen[r], s_post[u].gen, sizeof s_post[u].gen))
+                continue;
+            memcpy(s_post[u].gen, &g_gx.xf_row_gen[r], sizeof s_post[u].gen);
+            if (memcmp(&g_gx.xf_memf[r * 4], s_post[u].val, sizeof s_post[u].val))
+                s_todo |= G_POST;
+        }
+    s_seen_gen = g_gx_state_gen;
+    s_seen_xgen = g_gx_xfmem_gen;
+    s_look[s_todo == before ? 1 : 2]++;
 }
 
-/* The open batch has the current state: nothing it depends on written since it
- * was checked (most primitives), else compare signatures.
- *
- * A CPU transform batch does not depend on XF memory: its matrices are already
- * baked into the vertices that were written, and nothing in its GPU setup
- * (TEV program, fragment ops, scissor, textures) is derived from them. XF
- * memory is where the game writes a matrix per object, so counting it would
- * send nearly every primitive down the slow path for nothing. */
-static int sig_matches(int tl)
-{
-    static int split = -1;
-    if (split < 0)
-        split = !rt_debug_flag("no_sig_split");
-    /* "no_sig_split" puts a CPU batch back on the full signature and the XF
-     * memory generation, to tell a rendering bug from this optimization */
-    int full = tl || !split;
-    if (s_batch.sgen == g_gx_state_gen && (!full || s_batch.xgen == g_gx_xfmem_gen)) {
-        s_sig_path[0]++;
-        return 1;
-    }
-    current_sig();
-    if (full && s_batch.nsig != s_nsig) {
-        s_sig_path[2]++;
-        return 0;
-    }
-    if (memcmp(s_batch.sig, s_sig, (size_t)(full ? s_nsig : s_nsig_regs) * 4)) {
-        s_sig_path[2]++;
-        return 0;
-    }
-    s_sig_path[1]++;
-    s_batch.sgen = g_gx_state_gen;
-    s_batch.xgen = g_gx_xfmem_gen;
-    return 1;
-}
+static void tl_colors(Batch *b);
+static void tl_spec(Batch *b);
 
+/* The open batch can go on with the current state. */
 static int batch_matches(int tl)
 {
-    return s_batch.open && s_batch.tl == tl && sig_matches(tl);
-}
-
-/* the state has just been set up for what the registers say now */
-static void sig_save(void)
-{
-    current_sig();
-    s_batch.sgen = g_gx_state_gen;
-    s_batch.xgen = g_gx_xfmem_gen;
-    memcpy(s_batch.sig, s_sig, (size_t)s_nsig * 4);
-    s_batch.nsig = s_nsig;
+    Batch *b = &s_batch;
+    if (!b->open || b->tl != tl)
+        return 0;
+    state_look();
+    if (s_todo & ~(uint32_t)G_COLOR)
+        return 0;
+    if (s_todo && tl) {
+        tl_colors(b);
+        tl_spec(b);
+        s_todo = 0;
+    }
+    return 1;
 }
 
 static void batch_flush(void)
@@ -1749,10 +2048,10 @@ static void batch_flush(void)
 
 static void batch_open(int tl, uint8_t *vbase, uint32_t nverts, uint32_t slots, u16 *ibase, uint32_t nidx)
 {
-    sig_save();
+    state_look();
+    s_todo = 0;
     s_batch.open = 1;
     s_batch.tl = tl;
-    s_state_ok = tl;
     s_batch.vbase = vbase;
     s_batch.nverts = nverts;
     s_batch.slots = slots;
@@ -1760,7 +2059,8 @@ static void batch_open(int tl, uint8_t *vbase, uint32_t nverts, uint32_t slots, 
     s_batch.nidx = nidx;
     s_batch.reason = s_fallback;
     s_fallback = 3;
-    s_batch.sp.on = 0;
+    if (!tl)
+        s_batch.sp.on = 0;
     s_batch.rgood = 0;
 }
 
@@ -1785,7 +2085,7 @@ void gfx_draw_indexed(const GXVertex *v, uint32_t nverts, const uint32_t *idx, u
     g_gfx_stage = 7;              /* CPU transform draw */
     if (batch_matches(0) && s_batch.nverts + nverts <= 0xFFFF) {
         ensure_space(nverts, nidx);
-        if (s_batch.open && batch_contiguous() && s_vpos + nverts <= VBUF_VERTS && s_ipos + nidx <= IBUF_INDICES) {
+        if (s_batch.open && batch_contiguous() && s_vpos + nverts <= s_vend && s_ipos + nidx <= s_iend) {
             CVert *out = &s_vbuf[s_vpos];
             for (uint32_t i = 0; i < nverts; i++)
                 to_rt(&v[i], &s_batch.ds, s_batch.scale, &s_batch.m, &out[i]);
@@ -1800,14 +2100,13 @@ void gfx_draw_indexed(const GXVertex *v, uint32_t nverts, const uint32_t *idx, u
     }
     batch_flush();
     ensure_space(nverts, nidx);
-    if (s_vpos + nverts > VBUF_VERTS || s_ipos + nidx > IBUF_INDICES)
+    if (s_vpos + nverts > s_vend || s_ipos + nidx > s_iend)
         return;
     CVert *out = &s_vbuf[s_vpos];
     u16 *ind = &s_ibuf[s_ipos];
     s_vpos += nverts;
     s_ipos += nidx;
     Batch *b = &s_batch;
-    s_state_ok = 0;
     setup_textures(&b->ds, b->scale);
     rt_map(&b->m);
     for (uint32_t i = 0; i < nverts; i++)
@@ -1955,6 +2254,14 @@ static void rows_of(const GXRawVertex *v, uint32_t n, uint64_t *m)
 }
 
 /* GPU transform vertices: position, unlit color, matrix row, texgen sources */
+static uint32_t mask_alpha(const GXTexture *mask, uint32_t mode, const float t[3])
+{
+    float q = t[2] != 0 ? t[2] : 1.0f;
+    int x = wrap_texel((int)floorf(t[0] / q * mask->width), mask->width, (int)BITS(mode, 0, 2));
+    int y = wrap_texel((int)floorf(t[1] / q * mask->height), mask->height, (int)BITS(mode, 2, 2));
+    return mask->rgba[y * mask->width + x] >> 24;
+}
+
 static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
 {
     const Batch *b = &s_batch;
@@ -1991,10 +2298,7 @@ static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
         if (mask) {
             float t[3];
             gx_texgen(in, b->ds.mask_coord, t);
-            float q = t[2] != 0 ? t[2] : 1.0f;
-            int x = wrap_texel((int)floorf(t[0] / q * mask->width), mask->width, (int)BITS(mmode, 0, 2));
-            int y = wrap_texel((int)floorf(t[1] / q * mask->height), mask->height, (int)BITS(mmode, 2, 2));
-            o->col[3] = (u8)(o->col[3] * (mask->rgba[y * mask->width + x] >> 24) / 255);
+            o->col[3] = (u8)(o->col[3] * mask_alpha(mask, mmode, t) / 255);
         }
         o->mtx[0] = (u8)in->pnmtx;
         for (int u = 0; u < nu; u++) {
@@ -2035,6 +2339,44 @@ static void tl_write_verts(TLVert *out, const GXRawVertex *v, uint32_t nverts)
     }
 }
 
+/* Something small with matrices of its own, in a batch that needs the rows it
+ * has now: particles, each a square with its matrix. A draw for each of them
+ * costs far more than moving their few vertices here, so they join the batch
+ * already moved, and name the identity. */
+#define APART_VERTS 24
+static uint32_t s_apart;                  /* primitives */
+
+static int rows_here(uint32_t r)
+{
+    for (uint32_t i = r; i < r + 3 && i < 66; i++)
+        if (!(s_batch.rows[i >> 6] >> (i & 63) & 1) || row_stale(i))
+            return 0;
+    return 1;
+}
+
+static void tl_apart(TLVert *o, uint32_t n)
+{
+    uint32_t last[4] = {~0u, ~0u, ~0u, ~0u};
+    int here[4] = {0};
+    s_apart++;
+    for (; n--; o++)
+        for (int k = 0; k < 4; k++) {
+            uint32_t r = o->mtx[k];
+            if (r != last[k]) {
+                last[k] = r;
+                here[k] = rows_here(r);
+            }
+            if (here[k])
+                continue;
+            const float *m = &g_gx.xf_memf[r * 4];
+            float *p = k ? o->src[k - 1] : o->pos, x = p[0], y = p[1], z = p[2];
+            p[0] = m[0] * x + m[1] * y + m[2] * z + m[3];
+            p[1] = m[4] * x + m[5] * y + m[6] * z + m[7];
+            p[2] = m[8] * x + m[9] * y + m[10] * z + m[11];
+            o->mtx[k] = TL_IDENTITY;
+        }
+}
+
 static uint32_t tl_slots(uint32_t nverts)
 {
     return (uint32_t)((nverts * sizeof(TLVert) + sizeof(CVert) - 1) / sizeof(CVert));
@@ -2046,19 +2388,26 @@ static int tl_append(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx,
     if (s_batch.nverts + nverts > 0xFFFF)
         return 0;
     uint64_t rows[2];
+    int apart = 0;
     if (EXP_ROWS) {
         rows[0] = rows[1] = 0;
     } else {
         rows_of(v, nverts, rows);
-        if (rows_conflict(rows, s_batch.rows))
-            return 0;
+        if (rows_conflict(rows, s_batch.rows)) {
+            if (nverts > APART_VERTS)
+                return 0;
+            apart = 1;
+            rows[0] = rows[1] = 0;
+        }
     }
     uint32_t slots = tl_slots(s_batch.nverts + nverts) - s_batch.slots;
     ensure_space(slots, nidx);
-    if (!s_batch.open || !batch_contiguous() || s_vpos + slots > VBUF_VERTS || s_ipos + nidx > IBUF_INDICES)
+    if (!s_batch.open || !batch_contiguous() || s_vpos + slots > s_vend || s_ipos + nidx > s_iend)
         return 0;
     if (!EXP_WRITE)
         tl_write_verts((TLVert *)s_batch.vbase + s_batch.nverts, v, nverts);
+    if (apart)
+        tl_apart((TLVert *)s_batch.vbase + s_batch.nverts, nverts);
     if (!EXP_ROWS)
         rows_upload(rows);
     batch_indices(&s_ibuf[s_ipos], idx, nidx, s_batch.nverts);
@@ -2231,7 +2580,9 @@ static void tl_spec(Batch *b)
         allowed = !rt_debug_flag("no_direct_verts") &&
                   !(EXP_ROWS || EXP_WRITE || EXP_LIGHTS || EXP_CPULIGHT || EXP_TEXGEN);
     TLSpec *sp = &b->sp;
-    if (!allowed || b->ds.mask_map >= 0)
+    sp->on = 0;
+    b->masked = 0;
+    if (!allowed)
         return;
     for (int u = 0; u < 3; u++) {
         sp->row[u] = 0xFF;
@@ -2247,17 +2598,33 @@ static void tl_spec(Batch *b)
         }
     }
     sp->on = gx_tl_color(b->chan, sp);
+    if (b->ds.mask_map >= 0) {             /* only a model keeps what the mask makes of its vertices */
+        b->masked = sp->on;
+        sp->on = 0;
+    }
 }
 
-/* textures, and where each unit's coordinate comes from; 0: left to the CPU */
-static int tl_setup(Batch *b)
+/* colors: material register or vertex color (unlit) */
+static void tl_colors(Batch *b)
 {
-    s_state_ok = 0;
-    uint32_t nchan = g_gx.xf_regs[XF_NUM_COLORS] & 3, ngen = g_gx.xf_regs[XF_NUM_TEXGENS] & 15;
-    setup_textures(&b->ds, b->scale);
     int chan = b->ds.chan;
+    uint32_t nchan = g_gx.xf_regs[XF_NUM_COLORS] & 3;
     uint32_t ccr = g_gx.xf_regs[XF_COLOR0_CNTRL + chan], cca = g_gx.xf_regs[XF_ALPHA0_CNTRL + chan];
+    float mat[4];
+    unpack_color(g_gx.xf_regs[XF_MATERIAL0 + chan], mat);
     b->lit = (uint32_t)chan < nchan && ((ccr | cca) & 2);
+    b->chan = chan;
+    b->crgb = (uint32_t)chan < nchan;
+    b->vrgb = ccr & 1;
+    b->va = cca & 1;
+    for (int k = 0; k < 4; k++)
+        b->mcol[k] = to_u8(mat[k]);
+}
+
+/* where each unit's coordinate comes from; 0: left to the CPU */
+static int tl_texgens(Batch *b)
+{
+    uint32_t ngen = g_gx.xf_regs[XF_NUM_TEXGENS] & 15;
     /* per unit: 0 constant (0, 0), 1 texgen on the GPU, 2 coordinate from the CPU
      * (indirect), 3 color texgen -- the coordinate is a color channel, so the
      * CPU supplies it and the shader passes it through the identity matrix,
@@ -2277,7 +2644,7 @@ static int tl_setup(Batch *b)
                 s_tl_count[s_fallback = 2]++;
                 return 0;
             }
-            /* gx_texgen() below reads this texgen''+chr(39)+''s raw source, and load_vertex
+            /* gx_texgen() below reads this texgen's raw source, and load_vertex
              * only fills the sources of texgens under ngen (s_xp.src_tex in
              * gx_vertex.c). Above ngen the slot it would read is never written,
              * so leave the draw to the CPU path, which masks on its own. */
@@ -2307,34 +2674,53 @@ static int tl_setup(Batch *b)
             b->mode[u] = 1;
         }
     }
-
-    /* colors: material register or vertex color (unlit) */
-    float mat[4];
-    unpack_color(g_gx.xf_regs[XF_MATERIAL0 + chan], mat);
-    b->chan = chan;
-    b->crgb = (uint32_t)chan < nchan;
-    b->vrgb = ccr & 1;
-    b->va = cca & 1;
-    for (int k = 0; k < 4; k++)
-        b->mcol[k] = to_u8(mat[k]);
     return 1;
 }
 
-static void tl_uniforms(Batch *b)
+/* Brings the batch's setup up to the registers. 0: left to the CPU. */
+static int tl_prepare(Batch *b)
+{
+    state_look();
+    uint32_t g = s_todo;
+    if (g & G_TEX) {
+        setup_textures(&b->ds, b->scale);
+    } else if (g & 7) {
+        for (int u = 0; u < b->ds.nunits; u++)
+            if ((g >> u & 1) && bind_unit(&b->ds, u, b->scale[u]))
+                g |= G_TEV;
+    }
+    if ((g & (G_TEX | G_GEN)) && !tl_texgens(b)) {
+        s_todo = G_ALL;
+        return 0;
+    }
+    if (g & (G_TEX | G_GEN | G_COLOR)) {
+        tl_colors(b);
+        tl_spec(b);
+    }
+    s_todo = 0;
+    s_gpu |= g;
+    return 1;
+}
+
+static void tl_uniforms(const Batch *b, uint32_t g)
 {
     int dual = g_gx.xf_regs[XF_DUALTEX] & 1;
-    /* uniforms */
-    tl_projection();
     for (int u = 0; u < 3; u++) {
         int proj = 0, dl = 0, nrm = 0;
+        if (!(g & (G_TEX | G_GEN | G_POST | (uint32_t)G_UNIT0 << u)))
+            continue;
+        s_post[u].row = -1;
         if (b->mode[u] == 1) {
             proj = (int)BITS(b->gen[u], 1, 1);
             if (dual) {
                 uint32_t post = g_gx.xf_regs[XF_POSTMTX0 + b->ds.unit_coord[u]];
                 dl = 1;
                 nrm = (int)BITS(post, 8, 1);
+                s_post[u].row = 0x140 + (int)BITS(post, 0, 6);
+                memcpy(s_post[u].gen, &g_gx.xf_row_gen[s_post[u].row], sizeof s_post[u].gen);
+                memcpy(s_post[u].val, &g_gx.xf_memf[s_post[u].row * 4], sizeof s_post[u].val);
                 for (int r = 0; r < 3; r++)
-                    unif4(s_tl.post + u * 3 + r, &g_gx.xf_memf[0x500 + BITS(post, 0, 6) * 4 + r * 4]);
+                    unif4(s_tl.post + u * 3 + r, &s_post[u].val[r * 4]);
             }
         } else if (b->mode[u] == 2) {
             /* the source is what the indirect texture holds (ind_vec); its
@@ -2354,6 +2740,27 @@ static void tl_uniforms(Batch *b)
         float t[4] = {b->scale[u][0], flip ? -b->scale[u][1] : b->scale[u][1], flip ? 1.0f : 0.0f, 0};
         unif4(s_tl.tcs + u, t);
     }
+}
+
+/* and gives the GPU what is behind */
+static void tl_apply(const Batch *b)
+{
+    uint32_t g = s_gpu;
+    s_gpu = 0;
+    if (!g)
+        return;
+    for (int i = 0; i < 11; i++)
+        s_ngroup[i] += g >> i & 1;
+    if (g & G_PROJ)
+        tl_projection();
+    if (g & (7 | G_TEX | G_GEN | G_POST))
+        tl_uniforms(b, g);
+    if (g & (G_TEX | G_TEV))
+        apply_program(cached_program(&b->ds));
+    if (g & G_PE)
+        apply_fragment_ops();
+    if (g & G_SCISSOR)
+        set_scissor();
 }
 
 /* what differs between a batch's vertices and a model's */
@@ -2405,9 +2812,9 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
     batch_flush();
 
     Batch *b = &s_batch;
-    /* the same state as the model or batch just drawn: it is all still set */
-    int keep = !quad_ind && s_state_ok && sig_matches(1);
-    if (!keep && !tl_setup(b))
+    if (quad_ind)
+        s_todo |= G_TEX;
+    if (!tl_prepare(b))
         return 0;
     const GXRawVertex *corners = NULL, *c4[4];
     static GXRawVertex *grid;
@@ -2431,15 +2838,14 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
         out = (TLVert *)kept;
         ind = s_grid_ibuf;
     } else {
-        if (s_vpos + slots > VBUF_VERTS || s_ipos + nidx > IBUF_INDICES)
+        if (s_vpos + slots > s_vend || s_ipos + nidx > s_iend)
             return 1;
         s_vpos += slots;
         s_ipos += nidx;
     }
 
     static const float bytes[4] = {1 / 255.0f, 1 / 255.0f, 1 / 255.0f, 1 / 255.0f};
-    if (!keep)
-        tl_uniforms(b);
+    tl_apply(b);
     static const float one[3] = {1, 1, 1};
     tl_layout(7, 0, bytes, one);
 
@@ -2455,13 +2861,7 @@ int gfx_draw_raw(const GXRawVertex *v, uint32_t nverts, const uint32_t *idx, uin
     else
         rows_of(v, nverts, b->rows);
     rows_upload(b->rows);
-    if (!keep) {
-        apply_program(cached_program(&b->ds));
-        apply_fragment_ops();
-        set_scissor();
-    }
     batch_open(1, (uint8_t *)out, nverts, slots, ind, nidx);
-    tl_spec(b);
     s_tl_count[0]++;
     gfx_prim_counted();
     return 1;
@@ -2482,14 +2882,20 @@ int gfx_draw_direct(const struct VtxPlan *pl, const uint8_t *data, uint32_t coun
     g_gfx_stage = 6;
     uint64_t rows[2];
     int own = gx_tl_rows(pl, &b->sp, data, count, rows);   /* matrices of its own per vertex */
-    int upload = own || !b->rgood || b->rgen != g_gx_xfmem_gen;
-    if (upload && rows_conflict(rows, b->rows))
-        return 0;
+    int upload = own || !b->rgood || b->rgen != g_gx_xfmem_gen, apart = 0;
+    if (upload && rows_conflict(rows, b->rows)) {
+        if (count > APART_VERTS)
+            return 0;
+        apart = 1;
+        upload = 0;
+    }
     uint32_t slots = tl_slots(b->nverts + count) - b->slots, nidx = ntri * 3;
     ensure_space(slots, nidx);
-    if (!b->open || !batch_contiguous() || s_vpos + slots > VBUF_VERTS || s_ipos + nidx > IBUF_INDICES)
+    if (!b->open || !batch_contiguous() || s_vpos + slots > s_vend || s_ipos + nidx > s_iend)
         return 0;
     gx_tl_write(pl, &b->sp, data, count, (TLVert *)b->vbase + b->nverts);
+    if (apart)
+        tl_apart((TLVert *)b->vbase + b->nverts, count);
     if (upload) {
         rows_upload(rows);
         b->rows[0] |= rows[0];
@@ -2567,6 +2973,7 @@ typedef struct {
     uint32_t nparts, nloads;
     uint32_t bytes, nverts, nprims;
     uint32_t seen, hash;                  /* gx_wr_gen() and data when last known good */
+    uint32_t maskkey;                     /* the fourth texture, taken into the vertices' alpha */
     uint32_t last_use, retry;             /* frames */
     uint32_t changes;
     C3D_AttrInfo attr;
@@ -2591,7 +2998,7 @@ static void model_drop(Model *m, int now)
         linearFree(m->data);
     } else {
         if (s_nmretired == 256) {         /* never waited for: only a scene change gets here */
-            C3D_FrameSync();
+            gpu_wait();
             linearFree(s_mretired[0].p);
             memmove(s_mretired, s_mretired + 1, --s_nmretired * sizeof s_mretired[0]);
         }
@@ -2675,12 +3082,15 @@ static uint32_t model_spec(const TLSpec *sp, int has_color, int own)
 /* Work space for building one: the part of the vertex buffer this frame has not
  * reached yet. The heap has no 100 KiB in one piece once a scene is loaded. */
 static uint8_t *s_work, *s_workend;
+static int s_work_short;                  /* the last one did not fit in it */
 
 static void *work(uint32_t n)
 {
     n = (n + 7) & ~7u;
-    if ((uint32_t)(s_workend - s_work) < n)
+    if ((uint32_t)(s_workend - s_work) < n) {
+        s_work_short = 1;
         return NULL;
+    }
     s_work += n;
     return s_work - n;
 }
@@ -2690,12 +3100,15 @@ static int model_build(Model *m, const uint8_t *src, uint32_t have, const TLSpec
     GXList li;
     uint32_t seen = gx_wr_gen();
     m->nparts = 0;
+    s_work_short = 0;
     s_work = (uint8_t *)&s_vbuf[s_vpos];
-    s_workend = (uint8_t *)&s_vbuf[VBUF_VERTS];
+    s_workend = (uint8_t *)&s_vbuf[s_vend];
     if (have < m->size) {                 /* over several pages: put it together */
         uint32_t n = (m->size + 7) & ~7u;
-        if ((uint32_t)(s_workend - s_work) < n)
+        if ((uint32_t)(s_workend - s_work) < n) {
+            s_work_short = 1;
             return 0;
+        }
         s_workend -= n;
         guest_read(s_workend, m->addr | 0x80000000u, m->size);
         src = s_workend;
@@ -2716,6 +3129,10 @@ static int model_build(Model *m, const uint8_t *src, uint32_t have, const TLSpec
             flat |= 1u << u;
         stride += sp.z[u] ? 12 : 8;
     }
+    const GXTexture *mask = m->maskkey ? gx_get_texture(s_batch.ds.mask_map) : NULL;
+    uint32_t mmode = mask ? g_gx.bp[BP_TX_MODE0(s_batch.ds.mask_map)] : 0;
+    if (m->maskkey && (!mask || li.nloads))
+        return 0;
     uint32_t tsize = 256;
     while (tsize < li.nverts * 2)
         tsize <<= 1;
@@ -2771,6 +3188,14 @@ static int model_build(Model *m, const uint8_t *src, uint32_t have, const TLSpec
         }
         u16 *no = (u16 *)(tl + tlcap);
         gx_tl_write(li.pl, &sp, data, count, tl);
+        if (m->maskkey) {
+            const uint8_t *d = data;
+            for (uint32_t i = 0; i < count; i++) {
+                float t[3];
+                d = gx_vertex_texgen(li.pl, d, s_batch.ds.mask_coord, t);
+                tl[i].col[3] = (u8)(tl[i].col[3] * mask_alpha(mask, mmode, t) / 255);
+            }
+        }
         for (uint32_t i = 0; i < count; i++) {
             uint32_t *w = pack + nv * nw, *o = w, h = 0;
             memcpy(o, tl[i].pos, 12);
@@ -2979,37 +3404,44 @@ static int draw_list(uint32_t addr, const uint8_t *src, uint32_t size, uint32_t 
     batch_flush();
     ensure_space(0, 0);
     Batch *b = &s_batch;
-    int keep = s_state_ok && sig_matches(1);
-    if (!keep) {
-        PROF_PBEGIN(st);
-        int ok = tl_setup(b);
-        if (ok) {
-            b->sp.on = 0;
-            tl_spec(b);
-        }
-        PROF_PEND(st, PROF_STATE);
-        if (!ok)
-            return 0;
-    }
-    if (!b->sp.on || !gx_tl_can(pl, &b->sp))
+    PROF_PBEGIN(st);
+    int ok = tl_prepare(b);
+    PROF_PEND(st, PROF_STATE);
+    if (!ok)
         return 0;
+    if (!(b->sp.on | b->masked) || !gx_tl_can(pl, &b->sp))
+        return 0;
+    uint32_t maskkey = 0;
+    if (b->masked) {
+        const GXTexture *t = gx_get_texture_key(b->ds.mask_map);
+        maskkey = gx_texgen_state(pl, b->ds.mask_coord);
+        if (!t || !maskkey)
+            return 0;
+        maskkey = (maskkey ^ t->key * 0x9E3779B1u ^ BITS(g_gx.bp[BP_TX_MODE0(b->ds.mask_map)], 0, 4)) | 1;
+    }
     for (int u = 0; u < b->ds.nunits; u++)
         if (b->mode[u] != 1)
             return 0;
 
-    int has_color = (b->sp.vrgb | b->sp.va) && gx_plan_has_color(pl, b->sp.chan);
-    uint32_t spec = model_spec(&b->sp, has_color, own);
+    int has_color = b->masked || ((b->sp.vrgb | b->sp.va) && gx_plan_has_color(pl, b->sp.chan));
+    uint32_t spec = model_spec(&b->sp, has_color, own) | (uint32_t)b->masked << 24;
     uint32_t mw = gx_tl_mtx(&b->sp), mkey = own ? mw : 0;
     uint32_t h = (addr ^ spec * 0x85EBCA77u ^ plan) * 0x9E3779B1u;
-    Model *set = s_models[h >> 25], *m = NULL, *old = &set[0];
-    for (int w = 0; w < MODEL_WAYS; w++) {
-        Model *c = &set[w];
+    /* Two neighbouring sets: five lists of one scene can share a set, and two
+     * of them then threw each other out in every picture. */
+    Model *m = NULL, *old = s_models[h >> 25];
+    for (int w = 0; w < MODEL_WAYS * 2; w++) {
+        Model *c = &s_models[((h >> 25) + (uint32_t)w / MODEL_WAYS) % MODEL_SETS][w % MODEL_WAYS];
         if (c->size == size && c->addr == addr && c->plan == plan && c->spec == spec && c->mtx == mkey) {
             m = c;
             break;
         }
         if (c->last_use < old->last_use)
             old = c;
+    }
+    if (!m && old->size && old->last_use + 1 >= s_frame) {   /* all of them needed: leave them */
+        s_mstat[3]++;
+        return 0;
     }
     if (!m) {                              /* new: build it if it comes again */
         model_drop(old, 0);
@@ -3025,7 +3457,7 @@ static int draw_list(uint32_t addr, const uint8_t *src, uint32_t size, uint32_t 
         return 0;
     }
     PROF_PBEGIN(ck);
-    int same = !m->data || model_valid(m);
+    int same = !m->data || (m->maskkey == maskkey && model_valid(m));
     PROF_PEND(ck, PROF_CHECK);
     if (!same) {
         /* what changes all the time is better read from its arrays */
@@ -3035,7 +3467,16 @@ static int draw_list(uint32_t addr, const uint8_t *src, uint32_t size, uint32_t 
     }
     if (!m->data) {
         m->last_use = s_frame;
-        if (s_frame < m->retry || !model_build(m, src, have, &b->sp, has_color, own)) {
+        m->maskkey = maskkey;
+        int ok = s_frame >= m->retry && model_build(m, src, have, &b->sp, has_color, own);
+        if (!ok && s_frame >= m->retry && s_work_short && (s_vpos || s_vend < VBUF_VERTS)) {
+            /* The ground of world 1's map has 21,800 vertices. Drawn from its
+             * arrays it fills the buffer it would be prepared in, so it never
+             * was, and cost half of each picture. Once with all of it: */
+            split_frame();
+            ok = model_build(m, src, have, &b->sp, has_color, own);
+        }
+        if (!ok) {
             if (s_frame >= m->retry)
                 m->retry = s_frame + 60;
             s_mstat[3]++;
@@ -3045,16 +3486,7 @@ static int draw_list(uint32_t addr, const uint8_t *src, uint32_t size, uint32_t 
     }
     m->last_use = s_frame;
 
-    if (!keep) {
-        PROF_PBEGIN(st);
-        tl_uniforms(b);
-        apply_program(cached_program(&b->ds));
-        apply_fragment_ops();
-        set_scissor();
-        sig_save();
-        s_state_ok = 1;
-        PROF_PEND(st, PROF_STATE);
-    }
+    tl_apply(b);
     float cs[4];
     for (int k = 0; k < 4; k++)
         cs[k] = ((k < 3 ? b->sp.vrgb : b->sp.va) ? b->sp.amb[k] : b->sp.mcol[k]) * (1 / 65025.0f);
@@ -3174,6 +3606,7 @@ static int splash_begin(void)
 
 static void simple_env(int textured)
 {
+    s_env_ok = 0;
     C3D_TexEnv *env = C3D_GetTexEnv(0);
     C3D_TexEnvInit(env);
     C3D_TexEnvSrc(env, C3D_Both, textured ? GPU_TEXTURE0 : GPU_PRIMARY_COLOR, 0, 0);
@@ -3272,7 +3705,7 @@ static void copy_to_texture(int x0, int y0, int w, int h, int half, uint32_t cop
                 return;
             }
         }
-        g->rt = C3D_RenderTargetCreateFromTex(&g->tex, GPU_TEXFACE_2D, 0, -1);
+        g->rt = 1;
         g->used = 1;
         g->efb_copy = 1;
         g->key = dest;
@@ -3293,12 +3726,12 @@ static void copy_to_texture(int x0, int y0, int w, int h, int half, uint32_t cop
     float x1n = 2.0f * tw / g->fx / g->tex.width - 1.0f, y1n = 2.0f * th / g->fy / g->tex.height - 1.0f;
     static const float white[4] = {1, 1, 1, 1};
     quad(q, -1, -1, x1n, y1n, -0.5f, sx0, st0, sx1, st1, white);
-    C3D_FrameDrawOn(g->rt);
+    draw_on_tex(g);
     copy_env(copy_fmt);
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
     C3D_TexBind(0, &s_efb_tex);
     draw_verts(q, 6);
-    C3D_FrameDrawOn(s_efb_rt);
+    draw_on(&s_efb_rt->frameBuf);
     patch_textures(g, dest, copy_fmt);
 }
 
@@ -3340,7 +3773,7 @@ static void patch_textures(GpuTex *src, uint32_t dest, uint32_t copy_fmt)
         int x = (int)(off % row / bytes) * bw, y = (int)(off / row) * bh;
         if (x >= g->gw || y >= g->gh)
             continue;
-        if (!g->rt && !(g->rt = C3D_RenderTargetCreateFromTex(&g->tex, GPU_TEXFACE_2D, 0, -1)))
+        if (!g->rt && !(g->rt = drawable(&g->tex)))
             continue;
         CVert *q = alloc_verts(6);
         if (!q)
@@ -3351,14 +3784,14 @@ static void patch_textures(GpuTex *src, uint32_t dest, uint32_t copy_fmt)
         float ytop = 1.0f - 2.0f * y * sy, ybot = 1.0f - 2.0f * (y + src->h) * sy;
         static const float white[4] = {1, 1, 1, 1};
         quad(q, x0, ybot, x1, ytop, -0.5f, 0, (float)src->h / src->fy / src->tex.height, (float)src->w / src->fx / src->tex.width, 0, white);
-        C3D_FrameDrawOn(g->rt);
+        draw_on_tex(g);
         simple_env(1);
         C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
         C3D_TexSetFilter(&src->tex, g->w < g->gw ? GPU_LINEAR : GPU_NEAREST, GPU_NEAREST);
         C3D_TexBind(0, &src->tex);
         draw_verts(q, 6);
     }
-    C3D_FrameDrawOn(s_efb_rt);
+    draw_on(&s_efb_rt->frameBuf);
 }
 
 static void clear_rect(int x0, int y0, int w, int h)
@@ -3396,7 +3829,7 @@ void gfx_efb_copy(uint32_t trigger)
 static void efb_copy(uint32_t trigger)
 {
     batch_flush();
-    s_state_ok = 0;
+    s_todo = G_ALL;
     g_gfx_stage = 8;              /* EFB copy */
     uint32_t tl = g_gx.bp[BP_EFB_TL], sz = g_gx.bp[BP_EFB_SIZE];
     int x0 = (int)BITS(tl, 0, 10), y0 = (int)BITS(tl, 10, 10);
@@ -3540,7 +3973,7 @@ void gfx_present(void)
             q[i].tc[0][1] = ts[i];
             q[i].tc[1][0] = q[i].tc[1][1] = q[i].tc[2][0] = q[i].tc[2][1] = 0;
         }
-        C3D_FrameDrawOn(s_screen);
+        draw_on(&s_screen->frameBuf);
         simple_env(1);
         C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
         C3D_TexBind(0, &s_efb_tex);
@@ -3552,7 +3985,7 @@ void gfx_present(void)
         draw_verts(q, 6);
     }
     g_gfx_stage = 9;              /* present */
-    C3D_FrameEnd(0);
+    gpu_submit(1);
     s_in_frame = 0;
 frame_done:
     /* Decide before the next frame's drawing begins: exp_drop() in
@@ -3713,18 +4146,31 @@ frame_done:
                    (unsigned long)(g_gx_tl_stats[0] / nf),
                    (double)g_gx_tl_stats[1] / g_gx_tl_stats[0],
                    (double)g_gx_tl_stats[2] / g_gx_tl_stats[0]);
-        rt_log("[tl] batch state per frame: %lu matched by generation, %lu by comparing "
-               "%lu words, %lu real state changes",
-               (unsigned long)(s_sig_path[0] / nf), (unsigned long)(s_sig_path[1] / nf),
-               (unsigned long)(gfx_cpu_tl() ? s_nsig_regs : s_nsig),
-               (unsigned long)(s_sig_path[2] / nf));
-        memset(s_sig_path, 0, sizeof s_sig_path);
+        rt_log("[tl] batch state per frame: looked at %lu times unwritten, %lu with nothing changed that matters, %lu changed; "
+               "%lu small ones moved here", (unsigned long)(s_look[0] / nf), (unsigned long)(s_look[1] / nf),
+               (unsigned long)(s_look[2] / nf), (unsigned long)(s_apart / nf));
+        rt_log("[tl] set up per frame: textures %lu + %lu + %lu one by one, %lu all; combiners %lu, blending %lu, scissor %lu, "
+               "texgens %lu, post matrices %lu, projection %lu", (unsigned long)(s_ngroup[0] / nf), (unsigned long)(s_ngroup[1] / nf),
+               (unsigned long)(s_ngroup[2] / nf), (unsigned long)(s_ngroup[3] / nf), (unsigned long)(s_ngroup[4] / nf),
+               (unsigned long)(s_ngroup[5] / nf), (unsigned long)(s_ngroup[6] / nf), (unsigned long)(s_ngroup[7] / nf),
+               (unsigned long)(s_ngroup[8] / nf), (unsigned long)(s_ngroup[9] / nf));
+        memset(s_ngroup, 0, sizeof s_ngroup);
+        s_apart = 0;
+        memset(s_look, 0, sizeof s_look);
         memset(g_gx_tl_stats, 0, sizeof g_gx_tl_stats);
         memset(s_tl_verts, 0, sizeof s_tl_verts);
         struct mallinfo mi = mallinfo();
+        static uint64_t gpu_seen;
+        uint64_t gpu = (s_gpu_ticks - gpu_seen) * 1000000u / SYSCLOCK_ARM11;
+        gpu_seen = s_gpu_ticks;
+        rt_log("[gpu] commands of a picture: at most %lu of %lu KiB; cache written back in %.2f ms; "
+               "%.2f readings of what was drawn per picture", (unsigned long)(s_cmd_max * 4 >> 10), (unsigned long)(CMD_WORDS * 4 >> 10),
+               (double)s_flush_us / nf / 1000.0, (double)s_cpu_views / nf);
+        s_cmd_max = s_cpu_views = 0;
+        s_flush_us = 0;
         rt_log("[mem] GPU %.1f ms drawing per frame, heap %lu/%lu KiB used, linear free %lu KiB, VRAM free %lu KiB, "
                "GPU textures %lu KiB",
-               C3D_GetDrawingTime(), (unsigned long)(mi.uordblks >> 10), (unsigned long)(__ctru_heap_size >> 10),
+               (double)gpu / nf / 1000.0, (unsigned long)(mi.uordblks >> 10), (unsigned long)(__ctru_heap_size >> 10),
                (unsigned long)(linearSpaceFree() >> 10), (unsigned long)(vramSpaceFree() >> 10),
                (unsigned long)(s_gtex_bytes >> 10));
         gram_log();
