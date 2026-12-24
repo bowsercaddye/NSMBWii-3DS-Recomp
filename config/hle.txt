@@ -205,4 +205,6 @@ PSMTXMultVec         hle_PSMTXMultVec
 0x80164D50           wrap:lazy_CalcMaterial  # ScnRoot::CalcMaterial
 0x80168180           wrap:lazy_MdlNode       # m3d::mdl_c::getMatrixForNode
 0x802CD4B0           wrap:lazy_LightMaps     # EGG::LightTextureManager
+0x8000D000           wrap:water_Draw         # the surface of water, lava, sand... (water.c)
+0x800ECAE0           wrap:water_Waves        # its waves
 0x801D4710           wrap:hook_heap_free     # MEMFreeToExpHeap

@@ -255,7 +255,39 @@ guest thread.
 Three of the five are an allocation that failed on a full Old 3DS. The heap has over 1 MB
 free then, but in small pieces.
 
-## 7. Known problems
+## 7. A console's log, and water
+
+An Old 3DS, sound on, before the work below: the opening ran at 8.6 - 10.4 fps, the map of
+world 1 at 5.2, course 4-1 at about 1 fps for its first 25 s and then at 4 fps, the game at
+40% of its speed. In 4-1 the graphics thread needed 160 - 170 ms for a picture. Then it crashed.
+
+| What | Cause | Now |
+|---|---|---|
+| the crash | a sound given a new start before its new end: the length wrapped around | such a sound waits a turn (`voices.c`) |
+| 1 fps after 4-1 opens | the game unpacks its 1024x1024 sheet of blocks without telling anyone; the renderer converted it again in every picture for a while | the unpacking announces what it wrote (`hle_os.c`) |
+| light and indirect grids built anew in every picture | they depended on the camera, and were compared by what was left on the stack | kept, and moved by the vertex shader (`gfx_c3d.c`) |
+| **the water's surface**, drawn | 1100 strips, 8800 across, each its own primitive, for a screen 500 wide | only those on the screen (`water.c`) |
+| **the water's waves**, worked out in every step | 1100 strips times 20 possible splashes | the same numbers, bit by bit, from a loop in C |
+
+Course 4-1 standing still, in Azahar at 100% clock, sound on:
+
+| | before | grids and textures | water drawn | and its waves |
+|---|---|---|---|---|
+| graphics thread, ms a picture | 54.8 | 26.3 | 19.2 | 19.3 |
+| the game's part of a picture, ms | - | 30.4 | 9.5 | 9.6 |
+| one step, ms | - | 6.8 | 7.0 | 4.0 |
+| fps | 14.2 | 24 | 48 | 49 |
+
+Lava, poison and the pools of other courses are the same object. The water's pixels were
+compared in 4-1 on the PC and are equal; the heights were compared with the original code in
+2000 steps of five courses, with none different. The console has not run this version yet.
+
+The game's own functions can be profiled again: compile the generated code with
+`-finstrument-functions`, headers left out, and sample a call stack kept by the two hooks.
+The walk along the guest's stack (`stack_prof`) no longer sees much, because most functions
+do not write their frames any more.
+
+## 8. Known problems
 
 - The left half of the world 4 map is darker on the 3DS (seen in Azahar); the PC build is right.
 - A 128x128 texture can fail to load while a course starts; it is loaded a moment later.
@@ -266,20 +298,20 @@ free then, but in small pieces.
   from before it was made cheaper.
 - Emboss texture coordinates are still done by the CPU. No scene that uses them was found.
 
-## 8. What is next
+## 9. What is next
 
-1. **Measure this version on a real Old 3DS**, and keep the console's `log.txt`: the `[step]`
-   lines say whether the game or graphics is the limit there. Everything below depends on it.
-2. **The graphics thread**: about 0.11 ms for each draw handed to the GPU in Azahar, even for
-   a plain rectangle, and the map has 170 - 280 of them. It is the limit there. Copying and
-   comparing the 359 registers at every change of state is the first suspect.
+1. **Measure this version on a real Old 3DS** and keep its `log.txt`.
+2. **The graphics thread** is the limit everywhere now: about 0.1 ms for each draw handed to
+   the GPU in Azahar. Course 4-1 has 78 of them, 8-1 has 270 (37 ms), the maps of worlds 4 and
+   8 up to 460 (64 - 84 ms). Changes of state (850 a picture on the map of world 8) are the
+   first suspect.
 3. **Memory order of the code** (`config/func_order.ld`): Azahar cannot show the gain, it
    needs the console.
 
 60 fps is not a realistic goal for either console, and the Old 3DS will stay far from full
 speed.
 
-## 9. How to measure
+## 10. How to measure
 
 `log.txt` gets these lines every few seconds:
 

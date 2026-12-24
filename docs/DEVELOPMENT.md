@@ -128,6 +128,7 @@ One program. At start it looks at how much memory it got (`platform_3ds.c`, `g_o
 | `runtime/src/hle_input.c` | Wii Remote (KPAD/WPAD) from host input; skipping the intro |
 | `runtime/src/hle_main.c` | the main loop: steps of the game and pictures |
 | `runtime/src/hle_math.c`, `hle_lazy.c` | matrix functions in C; model work put off until a picture needs it |
+| `runtime/src/water.c` | the surface of water, lava and poison: only what is seen is drawn, its waves in C |
 | `runtime/src/frame_skip.c` | pictures left out, scenes held until loaded |
 | `runtime/src/hle_rel.c` | `OSLink` onto the pre-relocated RELs |
 | `runtime/src/map_still.c` | the scenery that stands still on the 3DS |
@@ -187,6 +188,7 @@ have to exist, empty. Those marked *N* hold a number.
 | `no_sig_split`, `no_need_mask`, `no_narrow_load`, `no_rev_read`, `no_gpu_color_texgen` | the same for smaller ones |
 | `cpu_tl` | all vertices transformed by the CPU |
 | `calc_always`, `light_always` | models and light maps worked out at every step, drawn or not |
+| `water_all` | draw the whole surface of the water, not only what is on the screen |
 | `no_bg_read` | Old 3DS: the game waits for short disc reads again |
 | `one_step`, `max_steps` *N* | one step of the game per picture / at most N (New 3DS) |
 | `audio_sync` | mix the sound on the game's thread |
