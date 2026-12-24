@@ -397,6 +397,8 @@ static void watchdog(void *arg)
         GSPGPU_ReadHWRegs(0x400034, &gpu, 4);
         snprintf(buf, sizeof buf, "GPU busy flags %08lX", (unsigned long)gpu);
         report_line(buf);
+        gfxSetDoubleBuffering(GFX_BOTTOM, false);     /* to the picture the text is written on */
+        gfxScreenSwapBuffers(GFX_BOTTOM, false);
         printf("\x1b[25;1H\x1b[31mSTOPPED: no picture for 30 seconds\x1b[0m\n"
                "stage %lu, GPU %08lX, frames %lu\nSee sdmc:/3ds/nsmbw/hang.txt",
                (unsigned long)g_gfx_stage, (unsigned long)gpu, (unsigned long)g_progress);
@@ -655,20 +657,120 @@ void plat_memory(uint32_t *heap, uint32_t *linear, uint32_t *title)
     *title = (uint32_t)osGetMemRegionFree(MEMREGION_APPLICATION);
 }
 
-static const char *s_note;                /* about the sound, on the title page */
+/* ---- the lower screen's pictures (hud_art.c)
+ *
+ * On a thread of their own, that has the graphics thread's core when that one
+ * waits: the scenery of a new place takes a good part of a second to read and
+ * put together, and none of it is worth a picture of the game. */
+static LightLock s_hud_lock;              /* held for good once the screens are closed */
 
-/* What hud_art.c drew, onto the screen: it has the same order of pixels. */
-static void show(const HudRect *r, int n)
+/* Onto the screen, which has the same order of pixels. `light`: 0 - 256. It has
+ * two pictures, one shown while the other is drawn: what was drawn on the one
+ * is still missing on the other, the next time. */
+static void show(const HudRect *r, int n, int light)
 {
+    static HudRect late[8];
+    static int late_n;
+    LightLock_Lock(&s_hud_lock);
     uint16_t *fb = (uint16_t *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
     const uint16_t *from = hud_art_pixels();
-    for (int i = 0; i < n; i++) {
-        for (int x = r[i].x; x < r[i].x + r[i].w; x++) {
-            size_t at = (size_t)(x * HUD_H + HUD_H - r[i].y - r[i].h);
-            memcpy(fb + at, from + at, (size_t)r[i].h * 2);
+    for (int i = r[0].w == HUD_W ? late_n : 0; i < late_n + n; i++) {
+        HudRect q = i < late_n ? late[i] : r[i - late_n];
+        for (int x = q.x; x < q.x + q.w; x++) {
+            size_t at = (size_t)(x * HUD_H + HUD_H - q.y - q.h), len = (size_t)q.h;
+            if (light >= 256) {
+                memcpy(fb + at, from + at, len * 2);
+            } else if (light <= 0) {
+                memset(fb + at, 0, len * 2);
+            } else {                      /* two at a time: whole columns begin at even ones */
+                const uint32_t *a = (const uint32_t *)(from + (at & ~1u));
+                uint32_t *b = (uint32_t *)(fb + (at & ~1u)), l = (uint32_t)light;
+                for (size_t k = (len + (at & 1) + 1) / 2; k--; a++, b++)
+                    *b = ((*a >> 11 & 0x001F001Fu) * l << 3 & 0xF800F800u) | ((*a >> 5 & 0x003F003Fu) * l >> 3 & 0x07E007E0u) |
+                         ((*a & 0x001F001Fu) * l >> 8 & 0x001F001Fu);
+            }
         }
-        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)(fb + r[i].x * HUD_H), (u32)(r[i].w * HUD_H * 2));
     }
+    svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)fb, HUD_W * HUD_H * 2);
+    memcpy(late, r, sizeof *r * (size_t)n);
+    late_n = n;
+    gfxScreenSwapBuffers(GFX_BOTTOM, false);
+    LightLock_Unlock(&s_hud_lock);
+}
+
+static void hud_thread(void *arg)
+{
+    static const HudRect all = {0, 0, HUD_W, HUD_H};
+    static MenuScreen m;
+    enum { FULL = 256, FADE_US = 350000, SOFT_US = 100000 };       /* from dark to light at least */
+    (void)arg;
+    s32 prio = 0x3F;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    uint64_t t0 = plat_time_us();
+    int ok = hud_art_load(), menu = 0, fresh = 1, shown = -1;
+    float lit = 0;
+    rt_log("lower screen: %s, ready in %lu ms", ok ? "pictures" : "text", (unsigned long)(plat_time_us() - t0) / 1000);
+    int dsp_audio_off(void);
+    const char *note = g_old3ds && dsp_audio_off() ? "Sound off: add enable_audio" : !plat_audio_init() ? "No sound: run the DSP1 app once"
+                     : dsp_audio_off() ? "Sound is off (no_audio)" : NULL;
+    if (ok)
+        gfxSetDoubleBuffering(GFX_BOTTOM, true);
+    hud_ready(ok);
+    /* a picture shown takes the place of the other at the next retrace: until
+     * then the other must not be drawn on */
+    int moving = 0;
+    for (t0 = plat_time_us(); ok; svcSleepThread(moving ? 28000000 : 17500000)) {
+        HudView v;
+        HudRect r[8];
+        uint64_t now = plat_time_us();
+        float us = now - t0 > 100000 ? 100000.0f : (float)(now - t0);
+        t0 = now;
+        hud_view(&v);
+        v.note = note;
+        if (g_menu_open) {
+            if ((menu_draw(&m) || !menu) && hud_art_menu(&m, !menu))
+                show(&all, 1, FULL);
+            menu = 1;
+            continue;
+        }
+        /* Another place: this one goes dark first, if the game has not done
+         * that already. And the light follows the game's, which moves a few
+         * steps at a time, smoothly. */
+        int other = !fresh && hud_art_other(&v);
+        float to = other ? 0 : (float)(v.light * (FULL / 32)), by = (to - lit) * us / SOFT_US, most = FULL * us / FADE_US;
+        by = by > most ? most : by < -most ? -most : by;
+        lit = to - lit < 1.5f && lit - to < 1.5f ? to : lit + by;
+        int n = 0, light = (int)lit;
+        moving = lit != to;
+        /* What is seen to change must do so at an even pace, and a new place
+         * be there when the game is: both before the graphics thread, that is
+         * busy just then. The rest of the time this is only for its pauses. */
+        svcSetThreadPriority(CUR_THREAD_HANDLE, moving || other || !v.light ? s_base_prio : prio);
+        if (!other || !light) {
+            uint64_t t = plat_time_us();
+            n = hud_art_draw(&v, fresh || menu, r, 8);
+            fresh = 0;
+            if (other) {
+                rt_log("lower screen: scenery %d in %lu ms", v.scene, (unsigned long)(plat_time_us() - t) / 1000);
+                t0 = plat_time_us();
+            }
+        }
+        if (light != shown || menu)
+            show(&all, 1, light);
+        else if (n && light)
+            show(r, n, light);
+        shown = light;
+        menu = 0;
+    }
+}
+
+void plat_hud_start(void)
+{
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    if (rt_debug_flag("debug_panel") || plat_cpu_count() < 2 || prio >= 0x3F ||
+        !create_thread(hud_thread, NULL, 32 * 1024, prio + 1, is_new3ds() ? 2 : 1))
+        hud_ready(0);
 }
 
 /* The menu, in place of the panel. Only the lines that changed are printed, in
@@ -701,32 +803,11 @@ void plat_status(uint32_t prims)
 {
     static int menu;
     HudView v;
-    int art = hud_view(&v);
-    if (g_menu_open) {
-        static const HudRect all = {0, 0, HUD_W, HUD_H};
-        static MenuScreen m;
-        if (!art)
-            panel_menu(!menu);
-        else if ((menu_draw(&m) || !menu) && hud_art_menu(&m, !menu))
-            show(&all, 1);
-        menu = 1;
+    if (hud_view(&v))                     /* pictures, or not known yet */
         return;
-    }
-    if (art) {
-        static int drawn;
-        HudRect r[8];
-        if (!drawn) {
-            int dsp_audio_off(void);
-            s_note = g_old3ds && dsp_audio_off() ? "Sound off: add enable_audio" : !plat_audio_init() ? "No sound: run the DSP1 app once"
-                   : dsp_audio_off() ? "Sound is off (no_audio)" : NULL;
-        }
-        v.note = s_note;
-        int n = hud_art_draw(&v, !drawn || menu, r, 8);
-        if (n) {
-            drawn = 1;
-            menu = 0;
-            show(r, n);
-        }
+    if (g_menu_open) {
+        panel_menu(!menu);
+        menu = 1;
         return;
     }
     int closed = menu;
@@ -826,6 +907,7 @@ static void quit_app(void)
     rt_log("quit requested");
     gx_sync();
     gspWaitForVBlank();
+    LightLock_Lock(&s_hud_lock);
     gfxExit();
     void (*before)(void) = __system_retAddr;
     aptExit();
@@ -1032,6 +1114,7 @@ int main(void)
     osSetSpeedupEnable(true);
     catch_crashes();
     init_priorities();
+    LightLock_Init(&s_hud_lock);
     /* Created before the main thread drops into the guest tier, and at the
      * service priority: a watchdog the guest can starve never reports the
      * hang it exists to report. */

@@ -8,6 +8,7 @@
 #endif
 
 static FILE *s_iso;
+static char s_path[128];
 static uint64_t s_part_data;   /* absolute offset of the game partition's data */
 
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
@@ -46,6 +47,22 @@ int iso_read_raw(uint64_t off, void *dst, uint32_t len)
     if (got < len)   /* trimmed image: unused tail reads as zeros */
         memset((uint8_t *)dst + got, 0, len - got);
     return 0;
+}
+
+/* The game's reads do not wait for these, nor these for them. One thread only. */
+int iso_read_aside(uint64_t off, void *dst, uint32_t len)
+{
+    static FILE *f;
+    if (!f) {
+        if (!(f = fopen(s_path, "rb")))
+            return -1;
+        setvbuf(f, NULL, _IONBF, 0);
+    }
+#ifdef __3DS__
+    return lseek(fileno(f), (off_t)(s_part_data + off), SEEK_SET) < 0 || read(fileno(f), dst, len) != (ssize_t)len ? -1 : 0;
+#else
+    return seek64(f, s_part_data + off) || fread(dst, 1, len, f) != len ? -1 : 0;
+#endif
 }
 
 volatile int g_opening;
@@ -110,6 +127,7 @@ uint64_t iso_partition_offset(void) { return s_part_data; }
 int iso_open(const char *path)
 {
     uint8_t hdr[0x62], b[8];
+    snprintf(s_path, sizeof s_path, "%s", path);
     s_iso = fopen(path, "rb");
     if (!s_iso)
         return -1;

@@ -5,13 +5,16 @@
 #define HUD_W 320
 #define HUD_H 240
 
-enum { HUD_TITLE, HUD_MAP, HUD_COURSE, HUD_LOADING };
+enum { HUD_TITLE, HUD_MAP, HUD_COURSE };
 /* the powers as the game numbers them; the item that gives one has its number too */
 enum { POWER_SMALL, POWER_SUPER, POWER_FIRE, POWER_MINI, POWER_PROPELLER, POWER_PENGUIN, POWER_ICE, POWERS };
 
 typedef struct {
     int page, world, level;               /* both from 0, as in the names of the course files */
     int lives, coins, star[3];
+    int scene, who;                       /* the scenery (hud_scene.h); the character */
+    int track, mid;                       /* thousandths of the course behind the player, and its flag; -1: none */
+    int light;                            /* 0: black, 32: all of it; not the picture's business */
     int item;                             /* what is in reserve: a power, 0 for nothing */
     int fps10;                            /* pictures a second, times 10 */
     const char *note;                     /* a warning on the title page, or NULL */
@@ -19,16 +22,17 @@ typedef struct {
 
 typedef struct { int x, y, w, h; } HudRect;
 
-#define HUD_ITEM_X 174                    /* the box of the item in reserve */
-#define HUD_ITEM_Y 50
+#define HUD_ITEM_X 112                    /* the box of the item in reserve */
+#define HUD_ITEM_Y 90
 #define HUD_ITEM_W 96
 
-/* The game's thread: reads the fonts and icons from the disc once, and the
- * pictures of a course when it changes. 0 if they cannot be had. */
+/* All of this is for one thread. Reads the fonts and icons from the disc, once;
+ * 0 if they cannot be had. */
 int hud_art_load(void);
-void hud_art_course(int world, int level);
-/* The thread that draws: brings the picture up to date and says which parts of
- * it changed (at most `max`, 0 when nothing did). `again` draws it all. */
+/* Brings the picture up to date and says which parts of it changed (at most
+ * `max`, 0 when nothing did). `again` draws it all. A new place is read from
+ * the disc: a fraction of a second. */
+int hud_art_other(const HudView *v);        /* is that another place than the one drawn? */
 int hud_art_draw(const HudView *v, int again, HudRect *r, int max);
 /* The menu instead: all of the screen, when it changed. After it, `again`. */
 #include "menu.h"

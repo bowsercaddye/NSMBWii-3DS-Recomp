@@ -10,8 +10,11 @@
 #include "runtime.h"
 #include "platform.h"
 #include "guest_ram.h"
+#include "gx_state.h"
 #include "menu.h"
 #include "hud.h"
+#include "hud_scene.h"
+#include "hud_track.h"
 #include "ppc_funcs.h"
 
 #define SCENE_NEXT   0x80428730u          /* u16, 0x2EE: none asked for */
@@ -20,6 +23,12 @@
 #define SCENE_MAP    3u
 #define SCENE_STAGE  5u
 #define SCENE_INTRO  7u                   /* the black page with the course's name */
+#define MOVIE        0x8042A1B8u          /* dScMovie_c, while there is one: the birthday */
+#define MAP_CUTS     0x8042A1ACu          /* dCsSeqMng_c: what plays on the map; */
+#define M_CUT        424u                 /* which, below 0: none. Each is a list of steps: */
+#define CUT_STEPS    0x8031D8B4u          /* number and argument, up to CUT_END */
+#define CUT_END      5u
+#define CUT_WIPE     8u                   /* the wipe into a course */
 #define COURSE       0x80315B90u
 #define COURSE_DEMOS 0x27u
 #define MAP_WORLD    0x8042A24Du          /* the world of the map shown */
@@ -30,6 +39,14 @@
 #define NOT_TAKEN    4u
 #define P_THERE      0x80429CA8u          /* a bit for each player in the course */
 #define CAMERA       0x80429E00u
+#define STAGE        0x8042A1C8u          /* dScStage_c; the part of the course the player is in */
+#define S_FILE       0x120Eu
+#define FADER        0x8042A440u          /* what closes the picture now, */
+#define COLOR_FADER  0x80429F18u          /* and the plain one; the others are the circle, .. */
+#define F_STATE      4u
+#define SOUNDS       0x8042A488u          /* SndAudioMgr */
+#define SE_KEEP      185u                 /* SE_SYS_STOCK_ITEM: of the map's own items */
+#define SE_LET_GO    186u                 /* SE_SYS_STOCK_ITEM_USE */
 
 /* objects */
 #define EN_ITEM      0x3Cu
@@ -37,16 +54,20 @@
 #define Y            176u
 #define Z            180u
 #define P_STATE      5344u                /* the player's power */
+#define P_DEMO       4128u                /* flags; this one: a scene moves him, not the player */
+#define P_DEMO_BIT   0x00040000u
 #define I_KIND       3530u                /* the item: what it is */
 #define I_TAKEN      3052u                /* and whether a player touched it, and who */
 #define I_BY         3583u
 
 static volatile int s_item, s_drop;       /* a power; asked to let it go */
-static volatile int s_on;                 /* 1: there are pictures */
+static volatile int s_on = -1;            /* 1: there are pictures, 0: only text, -1: not yet known */
 static HudView s_view;
 static int s_saved;
 
 uint32_t act_player(uint32_t i);          /* actors.c */
+
+void hud_ready(int ok) { s_on = ok; }
 
 int hud_view(HudView *v)
 {
@@ -81,6 +102,15 @@ static void reserve_file(int write)
     s_saved = s_item;
 }
 
+static void sound(PPCContext *c, uint32_t id)
+{
+    c->r[3] = ld32(SOUNDS);
+    c->r[4] = id;
+    c->r[5] = 1;
+    if (c->r[3])
+        f_80195380(c);                    /* startSystemSe */
+}
+
 /* The game's function for an item the player touched: 1 when it is used up. */
 void hud_PickUp(PPCContext *c, void (*orig)(PPCContext *c))
 {
@@ -98,6 +128,9 @@ void hud_PickUp(PPCContext *c, void (*orig)(PPCContext *c))
     /* no use for it: it is kept; else what he had is */
     s_item = ld32(player + P_STATE) == had ? gives : (int)had;
     rt_log("[reserve] had %lu, took %d: %d is kept", (unsigned long)had, gives, s_item);
+    uint32_t used = c->r[3];
+    sound(c, SE_KEEP);
+    c->r[3] = used;
 }
 
 /* from the top of the screen, over the player: as the red ring does it */
@@ -127,13 +160,61 @@ static void drop(PPCContext *c)
         c->r[7] = 0;
         f_80064610(c);                    /* dStageActor_c::create */
         rt_log("[reserve] %d let go: %08lX", s_item, (unsigned long)c->r[3]);
-        if (c->r[3])
+        if (c->r[3]) {
             s_item = 0;
+            sound(c, SE_LET_GO);
+        }
     }
     c->r[1] = sp;
 }
 
 /* --------------------------------------------------------------- the page */
+
+/* Is it a scene to watch? The movies, the bosses' entrances and ends, the
+ * airship over the map. Then this screen is dark. */
+static int cutscene(uint32_t scene, int level)
+{
+    static int steps;
+    if (ld32(MOVIE))
+        return 1;
+    if (scene == SCENE_STAGE) {
+        uint32_t player = act_player(0);
+        return level > (int)COURSE_DEMOS || (level < (int)COURSE_DEMOS && player && ld32(player + P_DEMO) & P_DEMO_BIT);
+    }
+    uint32_t q = scene == SCENE_MAP ? ld32(MAP_CUTS) : 0, cut = q ? ld32(q + M_CUT) : ~0u;
+    int watch = cut < 0x35;
+    if (watch && cut >= 1 && cut <= 3)    /* only the player back from a course, and the path opening */
+        watch = 0;
+    for (uint32_t at = watch ? ld32(CUT_STEPS + 4 * cut) : 0, i = 0; at && i < 40 && ld32(at) != CUT_END; i++, at += 8)
+        if (ld32(at) == CUT_WIPE && ld32(at + 4))
+            watch = 0;                    /* only the way into a course */
+    steps = watch ? steps + 1 : 0;
+    /* some are over in a moment: no need to go dark for those */
+    return watch && (steps > 60 || !s_view.light);
+}
+
+/* How much of the game's picture is to be seen, 0 - 32: as its own fader opens
+ * and closes, this screen follows. */
+static int light(uint32_t scene, int level)
+{
+    enum { SHUT, OPEN, OPENING, CLOSING };
+    static uint32_t was;
+    static int step, begun;
+    uint32_t f = ld32(FADER), state = f ? ld32(f + F_STATE) : OPEN;
+    int len = f == ld32(COLOR_FADER) ? 31 : 61;
+    if (state != was) {
+        was = state;
+        step = 0;
+    } else if (step < len && !g_gfx_hold) {
+        step++;
+    }
+    begun |= state == CLOSING;            /* until then the title page is there, while the game starts */
+    if (!begun)
+        return 32;
+    if (scene == SCENE_INTRO || cutscene(scene, level))
+        return 0;
+    return state == OPEN ? 32 : state == OPENING ? 32 * step / len : state == CLOSING ? 32 - 32 * step / len : 0;
+}
 
 void hud_step(PPCContext *c)
 {
@@ -141,9 +222,7 @@ void hud_step(PPCContext *c)
     if (!started) {
         started = 1;
 #ifdef __3DS__
-        uint64_t t0 = plat_time_us();
-        s_on = !rt_debug_flag("debug_panel") && hud_art_load();
-        rt_log("lower screen: %s, ready in %lu ms", s_on ? "pictures" : "text", (unsigned long)(plat_time_us() - t0) / 1000);
+        plat_hud_start();
 #endif
         reserve_file(0);
     }
@@ -151,18 +230,19 @@ void hud_step(PPCContext *c)
     int world = ld8(COURSE + 12), level = ld8(COURSE + 13), page = HUD_TITLE;
     int course = world < 9 && level < (int)COURSE_DEMOS && !ld8(COURSE + 7);
     if (now == SCENE_MAP)
-        page = course && (next == SCENE_INTRO || next == SCENE_STAGE) ? HUD_LOADING : HUD_MAP;
-    else if (course)
-        page = now == SCENE_STAGE ? HUD_COURSE : now == SCENE_INTRO ? HUD_LOADING : HUD_TITLE;
+        page = HUD_MAP;
+    else if (course && (now == SCENE_STAGE || now == SCENE_INTRO))
+        page = HUD_COURSE;
     if (page == HUD_MAP) {
         level = 0;
         world = ld8(MAP_WORLD) < 9 ? ld8(MAP_WORLD) : 0;
     }
     if (page == HUD_TITLE)
         world = level = 0;
-    if (s_on)
-        hud_art_course(world, level);
     HudView v = s_view;
+    v.light = light(now, ld8(COURSE + 13));
+    if (page == HUD_COURSE && v.page == page && v.light)      /* the next one's names are not for this one's end */
+        world = v.world, level = v.level;
     v.page = page;
     v.world = world;
     v.level = level;
@@ -171,6 +251,34 @@ void hud_step(PPCContext *c)
     v.coins = (int)ld32(P_COINS + 4 * who);
     for (uint32_t i = 0; i < 3; i++)
         v.star[i] = page == HUD_COURSE && ld32(STAR_COINS + 4 * i) != NOT_TAKEN;
+    v.who = (int)who;
+    static int made;                      /* 1: this course's track is known, 2: and the player is in it */
+    int boss = level == LEVEL_TOWER || level == LEVEL_CASTLE || level == LEVEL_SHIP;
+    uint32_t stage = now == SCENE_STAGE && page == HUD_COURSE ? ld32(STAGE) : 0, player = stage ? act_player(0) : 0;
+    if (page != HUD_COURSE) {
+        made = 0;
+        v.scene = scene_of_world(world, 0);
+        v.track = v.mid = -1;
+    } else if (!player) {
+        if (made == 2 || (made && !track_ready()))
+            made = 0;
+        if (!made && track_ready()) {     /* its scenery can be read while the course is made */
+            made = 1;
+            track_make(boss);
+            v.scene = track_start_scene();
+            if (v.scene < 0)
+                v.scene = scene_of_world(world, level);
+        }
+    } else {
+        if (made != 2) {
+            made = 2;
+            track_make(boss);
+        }
+        v.track = track_at(ld8(stage + S_FILE), ldf32(player + X), ldf32(player + Y), &v.scene);
+        v.mid = track_mid();
+        if (level == LEVEL_GHOST)         /* it is for the player to find out */
+            v.track = v.mid = -1;
+    }
     s_view = v;
 #ifndef __3DS__
     /* test: NSMBW_RESERVE="step:item ...", that item is let go then */
@@ -187,8 +295,9 @@ void hud_step(PPCContext *c)
     static HudView p;
     if (memcmp(&p, &v, sizeof v)) {
         p = v;
-        rt_log("[hud] page %d, %d-%d, %d lives, %d coins, stars %lu %lu %lu", v.page, v.world + 1, v.level + 1, v.lives, v.coins,
-               (unsigned long)ld32(STAR_COINS), (unsigned long)ld32(STAR_COINS + 4), (unsigned long)ld32(STAR_COINS + 8));
+        rt_log("[hud] %lu: page %d, %d-%d, %d lives, %d coins, stars %lu %lu %lu, light %d, scenery %d, track %d (%d)", (unsigned long)step,
+               v.page, v.world + 1, v.level + 1, v.lives, v.coins, (unsigned long)ld32(STAR_COINS), (unsigned long)ld32(STAR_COINS + 4),
+               (unsigned long)ld32(STAR_COINS + 8), v.light, v.scene, v.track, v.mid);
     }
 #endif
     if (s_drop) {

@@ -65,6 +65,7 @@ uint8_t port_splash(int x, int y);                              /* port_art.c */
 void port_patch_font(uint32_t off, uint8_t *p, uint32_t len);
 uint32_t iso_open_course(const char *path);                     /* its size, 0 without one */
 #define ISO_COURSE_OFFSET 0x3C0000000ull                        /* where iso_read serves it */
+int iso_read_aside(uint64_t part_offset, void *dst, uint32_t len); /* for the lower screen's thread: a file of its own */
 int iso_read_raw(uint64_t disc_offset, void *dst, uint32_t len);
 /* sound_3ds.c: samples read from the disc when first played */
 int samples_skip(uint64_t off, uint32_t guest, const uint8_t *data, uint32_t n);
