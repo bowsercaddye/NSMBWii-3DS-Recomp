@@ -31,15 +31,20 @@
  * for the display before the next picture makes up for it, so the game never
  * runs faster than it should.
  *
+ * The menu on the lower screen (menu.c) sets both numbers while the game runs;
+ * until it does, these files in the data folder count:
+ *
  *   max_steps    most steps for one picture (default below)
- *   fps_limit    most pictures a second, 15 to 60 (default 60)
- *   one_step     the original pairing: one step, one picture. An Old 3DS
- *                always has it: its steps alone take longer than real time
+ *   fps_limit    most pictures a second, 5 to 60 (default 60)
+ *   one_step     the original pairing: one step, one picture, and the game in
+ *                slow motion when late. An Old 3DS starts with it. A limit then
+ *                only makes pictures wait.
  */
 #include "runtime.h"
 #include "platform.h"
 #include "guest_ram.h"
 #include "ppc_funcs.h"
+#include "menu.h"
 
 #define MAX_STEPS 5
 #define FPS_LIMIT 60             /* a picture for every step, if there is time */
@@ -81,25 +86,42 @@ static int home_menu(PPCContext *c, uint32_t ret)
     return ld32(c->r[3] + HBM_STATE) == 2;
 }
 
+static int s_max_steps, s_limit;     /* s_limit: pictures a second, 0: none */
+
+/* what the menu says, or the files; again whenever the menu changes it */
+static void pacing(void)
+{
+    static int own_steps, own_limit, opt_steps, opt_fps;
+    if (!own_steps) {
+        own_steps = g_old3ds || rt_debug_flag("one_step") ? 1 : rt_debug_num("max_steps", MAX_STEPS);
+        own_limit = rt_debug_num("fps_limit", FPS_LIMIT);
+    } else if (opt_steps == g_opt_steps && opt_fps == g_opt_fps) {
+        return;
+    }
+    opt_steps = g_opt_steps;
+    opt_fps = g_opt_fps;
+    s_max_steps = opt_steps ? opt_steps : own_steps;
+    s_limit = opt_fps ? opt_fps : own_limit;
+    s_limit = s_limit < 5 ? 5 : s_limit > 60 ? 60 : s_limit;
+    g_step_pacing = s_max_steps > 1;
+    if (!g_step_pacing && s_limit == 60)
+        s_limit = 0;
+    rt_log("main loop: up to %d steps for one picture, %d pictures a second", s_max_steps, s_limit ? s_limit : 60);
+}
+
 void hle_main_step(PPCContext *c)
 {
-    static int max_steps, registered = 1, run;
-    static int limit;                /* pictures a second, 0: none */
-    static int need, owed;           /* steps of this picture; sixtieths carried over */
+    static int registered = 1, run;
+    static int need = 1, owed;       /* steps of this picture; sixtieths carried over */
     static uint64_t last;
     static int64_t bank;             /* time to be stepped through; negative: early */
     static uint64_t t_paint, t_step, t_wait, t_gx, t_win;
     static uint32_t n_step, n_paint;
-    if (!max_steps) {
-        max_steps = g_old3ds || rt_debug_flag("one_step") ? 1 : rt_debug_num("max_steps", MAX_STEPS);
-        g_step_pacing = max_steps > 1;
-        int fps = rt_debug_num("fps_limit", FPS_LIMIT);
-        limit = g_step_pacing ? (fps < 15 ? 15 : fps > 60 ? 60 : fps) : 0;
-        if (limit && max_steps < 4)
-            max_steps = 4;
+    static uint64_t next_picture;    /* one step a picture, with a limit */
+    pacing();
+    int max_steps = s_max_steps, limit = g_step_pacing ? s_limit : 0;
+    if (!limit)
         need = 1;
-        rt_log("main loop: up to %d steps for one picture", max_steps);
-    }
 
     uint64_t t0 = plat_time_us(), t1;
     if (last)
@@ -123,6 +145,14 @@ void hle_main_step(PPCContext *c)
         g_vi_hurry = g_step_pacing && bank >= STEP_US;
         if (limit && bank < STEP_US)
             g_vi_due_us = t0 + (uint64_t)(STEP_US - bank);
+        if (!g_step_pacing && s_limit) {
+            while (plat_time_us() < next_picture) {
+                rt_poll(c);
+                plat_sleep_us(200);
+            }
+            uint64_t now = plat_time_us(), every = 1000000u / (uint32_t)s_limit;
+            next_picture = now - next_picture > every ? now + every : next_picture + every;
+        }
         uint32_t presents = gx_presents();
         CALL(800E46E0, 800E4E78);                     /* wait for the display, begin the picture */
         g_vi_hurry = 0;
@@ -191,9 +221,11 @@ void hle_main_step(PPCContext *c)
     /* Will a picture follow this step? Not while another step is already due,
      * short of the limit. Anything out of the ordinary -- the Home menu, a disc
      * error -- keeps the original pairing. */
+    menu_step(c);
+    int64_t early = limit ? -(int64_t)(need > 4 ? need : 4) * STEP_US : 0;
     bank -= STEP_US;
-    if (bank < (limit ? -4 * STEP_US : 0))
-        bank = limit ? -4 * STEP_US : 0;
+    if (bank < early)
+        bank = early;
     run++;
     int busy = max_steps > 1 && gx_pictures_behind() > 0 && run < HARD_STEPS && bank >= STEP_US;
     int draw = (!busy && run >= need && (bank < STEP_US || run >= max_steps)) || menu || dvd_now || registered;
@@ -236,6 +268,21 @@ void hle_main_step(PPCContext *c)
     c->r[1] = sp;
 
     n_step++;
+    {
+        static uint64_t since;
+        static uint32_t steps, pictures;
+        steps++;
+        pictures += (uint32_t)(paint && !skip_picture());
+        uint64_t now = plat_time_us(), span = now - since;
+        if (span >= 1000000 || g_menu_open) {
+            if (!g_menu_open && since) {
+                g_stat_steps = (float)steps * 1e6f / (float)span;
+                g_stat_fps = (float)pictures * 1e6f / (float)span;
+            }
+            since = g_menu_open ? 0 : now;
+            steps = pictures = 0;
+        }
+    }
     t1 = plat_time_us();
     t_step += t1 - t0;
     if (!t_win)

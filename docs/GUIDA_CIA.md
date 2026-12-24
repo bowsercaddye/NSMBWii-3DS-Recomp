@@ -66,8 +66,25 @@ I salvataggi finiscono in `SD:/3ds/nsmbw/save/`.
 | Y | correre, lanciare |
 | X / L / R | girare su sé stessi, afferrare |
 | START | pausa |
-| SELECT | tasto − |
+| SELECT (pressione breve) | tasto − |
+| SELECT (tenuto premuto) | menu, vedi sotto |
 | START + SELECT | uscire |
+
+## Il menu
+
+Tenendo premuto SELECT per mezzo secondo si apre un menu sullo schermo inferiore. Si usa col
+touch o con i tasti (L/R cambia scheda, A sceglie, B chiude); intanto il gioco è fermo.
+
+| Scheda | Cosa c'è |
+|---|---|
+| FPS | limite da 5 a 60 fps, e quanti passi di gioco fare al massimo per ogni immagine. Con 1, quando il 3DS non ce la fa, il gioco va al rallentatore (è la scelta iniziale su Old 3DS). Con 2 - 5 il gioco va più veloce, ma mostra meno immagini |
+| LIVELLI | porta in qualsiasi mondo o livello, anche non ancora sbloccato, e sceglie il potenziamento di partenza |
+| GIOCO | volume, vite, ricominciare il livello, tornare alla mappa |
+| INFO | fps, velocità del gioco, memoria libera |
+
+I livelli si scelgono solo dopo aver aperto un file di salvataggio. Quello che si finisce viene
+salvato come al solito: per fare prove conviene usare un file a parte. Limite, passi e volume
+restano in `options.txt`, in `SD:/3ds/nsmbw/`.
 
 ## Audio
 

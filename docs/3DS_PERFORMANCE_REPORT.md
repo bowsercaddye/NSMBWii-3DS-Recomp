@@ -206,6 +206,11 @@ The frame rate of the map in Azahar stays at 22 - 23: the graphics thread is the
 The console has 16 KiB of instruction cache, so smaller code should give it more; not measured.
 `rel_image.bin` changed with this: the program and that file only work together.
 
+**Speed of the game against pictures.** The menu on the lower screen lets an Old 3DS make up to
+5 steps for one picture. In Azahar at 100%, with 3 steps, the map and courses ran at full speed
+(60 steps a second) with 12 - 26 pictures a second; with one step they run at the speed of the
+pictures, about 20 steps a second. It starts with one step: what a console gains is not measured.
+
 The sound library's step has to be as long as the real time. Counted as 3 ms, every sound
 lasted several times too long, and the game seemed frozen after "Select Players", where it
 waits for one to end.
@@ -252,6 +257,7 @@ free then, but in small pieces.
 
 ## 7. Known problems
 
+- The left half of the world 4 map is darker on the 3DS (seen in Azahar); the PC build is right.
 - A 128x128 texture can fail to load while a course starts; it is loaded a moment later.
 - The coloured noise with a model cache of 4 MB (see §5) is avoided, not understood.
 - On a New 3DS one 1024x1024 texture finds no memory while course 1-1 loads; no picture showed

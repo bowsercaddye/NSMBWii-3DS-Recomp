@@ -117,7 +117,8 @@ The Wii Remote is held sideways, as the game expects.
 | 1 (run, fireball) | `X` | Y |
 | Shake (spin, pick up) | `C` | X / L / R |
 | + (pause) | `Enter` | START |
-| − | `Backspace` | SELECT |
+| − | `Backspace` | SELECT (short press) |
+| Menu: frame rate limit, courses, lives, volume | | hold SELECT |
 | A / B (menus) | `A` / `B` | — |
 | Quit | close the window | START + SELECT |
 

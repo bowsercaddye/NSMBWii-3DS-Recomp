@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "platform.h"
+#include "menu.h"
 #include "runtime.h"
 #include "guest_ram.h"
 #include "ppc_context.h"   /* g_trace_ring: the profiler samples it */
@@ -609,7 +610,7 @@ static void panel_port(void)
     panel_line("    X                     View Map");
     panel_line("    START                 Pause / Menu");
     panel_line("    SELECT                Select World");
-    panel_line("");
+    panel_line(plat_italian() ? "    SELECT (tieni premuto) Menu" : "    SELECT (hold)         Menu");
     panel_line("    START + SELECT        Quit");
     panel_line("");
     panel_line("  -----------------------------------");
@@ -640,14 +641,72 @@ static void panel_fps(void)
     shown = 0;
 }
 
+int plat_italian(void)
+{
+    static int it = -1;
+    if (it < 0) {
+        u8 lang = CFG_LANGUAGE_EN;
+        if (R_SUCCEEDED(cfguInit())) {
+            CFGU_GetSystemLanguage(&lang);
+            cfguExit();
+        }
+        it = lang == CFG_LANGUAGE_IT;
+    }
+    return it;
+}
+
+void plat_memory(uint32_t *heap, uint32_t *linear, uint32_t *title)
+{
+    struct mallinfo mi = mallinfo();
+    *heap = (uint32_t)mi.fordblks;
+    *linear = linearSpaceFree();
+    *title = (uint32_t)osGetMemRegionFree(MEMREGION_APPLICATION);
+}
+
+/* The menu, in place of the panel. Only the lines that changed are printed, in
+ * runs of one colour. */
+static void panel_menu(int fresh)
+{
+    static MenuScreen now, was;
+    static const char *const color[] = {
+        [MC_TEXT] = "\x1b[0m", [MC_TITLE] = "\x1b[0;33;1m", [MC_BUTTON] = "\x1b[0;37;44m",
+        [MC_ON] = "\x1b[0;30;42m", [MC_FOCUS] = "\x1b[0;30;43m", [MC_NOTE] = "\x1b[0;36m",
+    };
+    if (!menu_draw(&now) && !fresh)
+        return;
+    for (int r = 0; r < 30; r++) {
+        if (!fresh && !memcmp(now.ch[r], was.ch[r], 40) && !memcmp(now.color[r], was.color[r], 40))
+            continue;
+        panel_at(r + 1, 1);
+        /* the last cell of the last line would scroll the screen */
+        for (int c = 0, e, end = r == 29 ? 39 : 40; c < end; c = e) {
+            for (e = c; e < end && now.color[r][e] == now.color[r][c]; e++) {}
+            printf("%s%.*s", color[now.color[r][c]], e - c, &now.ch[r][c]);
+        }
+    }
+    printf("\x1b[0m");
+    fflush(stdout);
+    was = now;
+}
+
 void plat_status(uint32_t prims)
 {
+    static int menu;
+    if (g_menu_open) {
+        panel_menu(!menu);
+        menu = 1;
+        return;
+    }
+    int closed = menu;
+    menu = 0;
+    if (closed)
+        printf("\x1b[2J");
     static int debug = -1;
     if (debug < 0)
         debug = rt_debug_flag("debug_panel");
     if (!debug) {
         static int drawn;
-        if (!drawn) {
+        if (!drawn || closed) {
             drawn = 1;
             panel_port();
         }
@@ -743,6 +802,10 @@ static void quit_app(void)
     svcExitProcess();
 }
 
+static int s_minus;                       /* reads of the pad SELECT still counts for */
+static u32 s_keys_off;
+static int s_audio_ok = -1;               /* plat_audio_init() */
+
 int plat_frame(void)
 {
     /* HOME takes the GPU away until the player comes back: the graphics thread
@@ -754,12 +817,37 @@ int plat_frame(void)
     hidScanInput();
     if ((hidKeysHeld() & (KEY_START | KEY_SELECT)) == (KEY_START | KEY_SELECT))
         quit_app();
+    static const struct { u32 key, menu; } map[] = {
+        {KEY_DUP | KEY_CPAD_UP, MENU_UP}, {KEY_DDOWN | KEY_CPAD_DOWN, MENU_DOWN},
+        {KEY_DLEFT | KEY_CPAD_LEFT, MENU_LEFT}, {KEY_DRIGHT | KEY_CPAD_RIGHT, MENU_RIGHT},
+        {KEY_A, MENU_OK}, {KEY_B, MENU_BACK}, {KEY_L, MENU_PREV}, {KEY_R, MENU_NEXT}, {KEY_SELECT, MENU_SELECT},
+    };
+    uint32_t down = 0, held = 0;
+    for (unsigned i = 0; i < sizeof map / sizeof map[0]; i++) {
+        down |= hidKeysDown() & map[i].key ? map[i].menu : 0;
+        held |= hidKeysHeld() & map[i].key ? map[i].menu : 0;
+    }
+    touchPosition t;
+    hidTouchRead(&t);
+    int touched = (hidKeysHeld() & KEY_TOUCH) != 0;
+    if (menu_input(down, held, touched ? t.px : -1, touched ? t.py : -1))
+        s_minus = 3;
+    /* the keys that closed the menu are not the game's until released */
+    if (g_menu_open)
+        s_keys_off = ~0u;
+    else
+        s_keys_off &= hidKeysHeld();
+    static int volume = 100;
+    if (volume != g_opt_volume && s_audio_ok > 0) {
+        volume = g_opt_volume;
+        ndspSetMasterVol((float)volume / 100.0f);
+    }
     return 1;
 }
 
 uint32_t plat_input(void)
 {
-    u32 k = hidKeysHeld();
+    u32 k = g_menu_open ? 0 : hidKeysHeld() & ~s_keys_off;
     uint32_t b = 0;
     if (k & (KEY_DUP | KEY_CPAD_UP)) b |= PAD_UP;
     if (k & (KEY_DDOWN | KEY_CPAD_DOWN)) b |= PAD_DOWN;
@@ -770,7 +858,10 @@ uint32_t plat_input(void)
     if (k & (KEY_X | KEY_L | KEY_R)) b |= PAD_SHAKE;
     if (k & KEY_X) b |= PAD_A;          /* "View Map"; no use in a course alone */
     if (k & KEY_START) b |= PAD_PLUS;
-    if (k & KEY_SELECT) b |= PAD_MINUS;
+    if (s_minus && !g_menu_open) {       /* on release: held, it opens the menu */
+        s_minus--;
+        b |= PAD_MINUS;
+    }
     return b;
 }
 
@@ -784,7 +875,7 @@ uint32_t plat_input(void)
 #define AUDIO_PRIME 4                 /* blocks queued before playing */
 static ndspWaveBuf s_wbuf[AUDIO_NBUF];
 static int16_t *s_pcm;
-static int s_fill_buf, s_fill_pos, s_audio_ok = -1, s_held;
+static int s_fill_buf, s_fill_pos, s_held;
 static uint32_t s_aud_blocks, s_aud_dry, s_aud_full;
 static int s_aud_peak;
 

@@ -3,11 +3,14 @@
 #include <stdio.h>
 #include "runtime.h"
 #include "platform.h"
+#include "menu.h"
 
 void rt_main(void)
 {
     char path[512];
     rt_log("NSMBW recomp runtime");
+    menu_load();
+    plat_italian();                       /* asks a service once, here and not while playing */
 
     if (mem_init())
         rt_fatal("not enough memory");

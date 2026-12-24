@@ -46,6 +46,10 @@ left are in [3DS_PERFORMANCE_REPORT.md](3DS_PERFORMANCE_REPORT.md).
 - **Pictures**: when the console is late the game goes on without drawing some of them, and
   leaves out the work that only a picture needs (`frame_skip.c`, `hle_lazy.c`). A new scene
   opens once what it needs is loaded.
+- **Menu**: `menu.c` is the page logic, `platform_3ds.c` prints it on the lower screen. To
+  change scene it calls the functions the world map uses: `dInfo_c::startGame` and
+  `dScWMap_c::setNextWorldScene`. On the PC, `NSMBW_WARP="step:world:course ..."` does the
+  same, with course 0 for a world's map.
 - **OS, IOS, disc**: replaced by native code. The disc is read straight from the ISO; the
   NAND (saves) is a folder on the host.
 

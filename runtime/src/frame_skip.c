@@ -8,6 +8,7 @@
  * to be drawn is cleared after them in any case. */
 #include <stdlib.h>
 #include "runtime.h"
+#include "menu.h"
 
 typedef void (*orig_t)(PPCContext *c);
 
@@ -108,7 +109,7 @@ void load_MainLoop(PPCContext *c, orig_t orig)
             rt_log("scene ready after %lu ms and %lu frames", (unsigned long)(us / 1000), (unsigned long)s_hold_frames);
         }
     }
-    int hold = g_gfx_hold;
+    int hold = g_gfx_hold || g_menu_open;     /* the menu: the game waits, and is still drawn */
     uint32_t stop = ld32(STOP_PROC);
     if (hold)
         st32(STOP_PROC, stop | STOP_EXECUTE);
