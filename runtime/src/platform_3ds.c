@@ -659,9 +659,12 @@ void plat_memory(uint32_t *heap, uint32_t *linear, uint32_t *title)
 
 /* ---- the lower screen's pictures (hud_art.c)
  *
- * On a thread of their own, that has the graphics thread's core when that one
- * waits: the scenery of a new place takes a good part of a second to read and
- * put together, and none of it is worth a picture of the game. */
+ * On a thread of their own: the scenery of a new place takes a good part of a
+ * second to read and put together. On a New 3DS it has the graphics thread's
+ * core when that one waits. On an Old one it cannot: a title gets a single
+ * thread on core 1, and that is the graphics thread (Azahar lets it have more,
+ * a console does not). So there it shares core 0 with the game. */
+static int s_hud_shares;
 static LightLock s_hud_lock;              /* held for good once the screens are closed */
 
 /* Onto the screen, which has the same order of pixels. `light`: 0 - 256. It has
@@ -691,7 +694,13 @@ static void show(const HudRect *r, int n, int light)
             }
         }
     }
-    svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)fb, HUD_W * HUD_H * 2);
+    int x0 = HUD_W, x1 = 0;
+    for (int i = 0; i < late_n + n; i++) {
+        const HudRect *q = i < late_n ? &late[i] : &r[i - late_n];
+        x0 = q->x < x0 ? q->x : x0;
+        x1 = q->x + q->w > x1 ? q->x + q->w : x1;
+    }
+    svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)(fb + x0 * HUD_H), (u32)(x1 - x0) * HUD_H * 2);
     memcpy(late, r, sizeof *r * (size_t)n);
     late_n = n;
     gfxScreenSwapBuffers(GFX_BOTTOM, false);
@@ -719,7 +728,7 @@ static void hud_thread(void *arg)
     /* a picture shown takes the place of the other at the next retrace: until
      * then the other must not be drawn on */
     int moving = 0;
-    for (t0 = plat_time_us(); ok; svcSleepThread(moving ? 28000000 : 17500000)) {
+    for (t0 = plat_time_us(); ok; svcSleepThread(moving ? 28000000 : s_hud_shares ? 45000000 : 17500000)) {
         HudView v;
         HudRect r[16];
         uint64_t now = plat_time_us();
@@ -744,8 +753,9 @@ static void hud_thread(void *arg)
         moving = lit != to;
         /* What is seen to change must do so at an even pace, and a new place
          * be there when the game is: both before the graphics thread, that is
-         * busy just then. The rest of the time this is only for its pauses. */
-        svcSetThreadPriority(CUR_THREAD_HANDLE, moving || other || !v.light ? s_base_prio : prio);
+         * busy just then. The rest of the time this is only for its pauses,
+         * but the game's thread has hardly any: a small change goes before it. */
+        svcSetThreadPriority(CUR_THREAD_HANDLE, moving || other || !v.light || s_hud_shares ? s_base_prio : prio);
         if (!other || !light) {
             uint64_t t = plat_time_us();
             n = hud_art_draw(&v, fresh || menu, r, 16);
@@ -768,9 +778,13 @@ void plat_hud_start(void)
 {
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    if (rt_debug_flag("debug_panel") || plat_cpu_count() < 2 || prio >= 0x3F ||
-        !create_thread(hud_thread, NULL, 32 * 1024, prio + 1, is_new3ds() ? 2 : 1))
+    s_hud_shares = !is_new3ds();
+    if (rt_debug_flag("debug_panel")) {
         hud_ready(0);
+    } else if (prio >= 0x3F || !create_thread(hud_thread, NULL, 32 * 1024, prio + 1, s_hud_shares ? -2 : 2)) {
+        rt_log("lower screen: no thread (priority %ld), text only", (long)prio + 1);
+        hud_ready(0);
+    }
 }
 
 /* The menu, in place of the panel. Only the lines that changed are printed, in

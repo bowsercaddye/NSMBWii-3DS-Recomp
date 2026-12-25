@@ -59,6 +59,10 @@ screen 11.5 against 3.5 for one version, 18 against 5 - 7 for the next.
 - Azahar goes on after an access to an address where nothing is mapped, and a console stops
   there. It writes `unmapped` in its own log (`user/log/azahar_log.txt`): there must be none
   before a version goes to a console. One that had some closed at once on a real Old 3DS.
+- Azahar lets a title start any number of threads on core 1. An Old 3DS allows **one**, and the
+  graphics thread is it. For some versions the pictures of the lower screen had a second one:
+  right in Azahar, only the old text on a console. A console's log must have the line
+  `lower screen: pictures`.
 
 ## 3. Where the time goes
 

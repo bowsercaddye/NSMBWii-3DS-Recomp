@@ -577,9 +577,18 @@ int hud_art_draw(const HudView *v, int again, HudRect *r, int max)
             }
         }
         if (v->track >= 0) {
-            PART(TRACK_AT(v->track) != TRACK_AT(was.track) || v->mid != was.mid, TRACK_L - 18, TRACK_Y - 17, TRACK_R - 24 - TRACK_L + 36, 34)
+            /* from the head's old place to the new one, and all of the flag if they reach it */
+            int now = TRACK_AT(v->track), old = TRACK_AT(was.track), x0 = (now < old ? now : old) - 17, x1 = (now > old ? now : old) + 17;
+            for (int k = 0; k < 2; k++) {
+                int m = k ? v->mid : was.mid;
+                if (m >= 0 && (v->mid != was.mid || (x0 < TRACK_AT(m) + 22 && x1 > TRACK_AT(m) - 2))) {
+                    x0 = x0 < TRACK_AT(m) - 2 ? x0 : TRACK_AT(m) - 2;
+                    x1 = x1 > TRACK_AT(m) + 22 ? x1 : TRACK_AT(m) + 22;
+                }
+            }
+            PART(now != old || v->mid != was.mid, x0, TRACK_Y - 17, x1 - x0, 34)
                 int who = I_WHO + (v->who & 3), w = s_icon[who].w * 30 / 34, h = s_icon[who].h * 30 / 34;
-                if (v->mid >= 0) {
+                if (v->mid >= 0 && (all || (x0 < TRACK_AT(v->mid) + 22 && x1 > TRACK_AT(v->mid) - 2))) {
                     int m = TRACK_AT(v->mid);
                     box(m - 1, TRACK_Y - 11, 3, 22, 1, RGB(72, 72, 80), 32);
                     icon(m + 1, TRACK_Y - 12, 20, 14, I_FLAG, 0, 32);
