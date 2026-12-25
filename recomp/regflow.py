@@ -398,7 +398,7 @@ class Regs:
     def through(self):
         """What an unknown caller may read on return and this function never
         writes: if it is a result, it is that of the last function called
-        from here, and in the context already."""
+        from here, which leaves it in the context, or finish() puts it there."""
         return self.world.need & ~self.ret_need & ~self.wrote if self.taken else 0
 
     def must_define(self, regs, wrapped):
@@ -647,6 +647,8 @@ class Regs:
         r1_out = self.balanced and self.r1def and (flushed | passed) & R1
         used = 0
         entry = self.after_in()
+        through = self.through()
+        last = self.last_calls() if through else ()
         for k, it in enumerate(items):
             if it[0] == "label":
                 continue
@@ -684,7 +686,10 @@ class Regs:
             if flow == "call" and to and to.fast:
                 want = (self.after_s[k] | self.handed(self.after_w[k], to)) & to.ret
                 used |= want
-                call = to.take(call, want, var)
+                # the result of this one too, and not in the context by itself
+                on = through & to.ret if k in last else 0
+                call = to.take(call, want | on, lambda b: var(b) if want >> b & 1 else ctx(b))
+                post = "".join(f" {ctx(b)} = {var(b)};" for b in _list(on & want))
                 text, count = NAMED.subn(lambda m: call, text)
                 assert count == 1, text
             elif flow == "tail" and to and to.fast:
@@ -694,7 +699,7 @@ class Regs:
                 else:
                     # to the context what this one does not return itself
                     name = lambda b: var(b) if ret >> b & 1 else ctx(b)
-                    call = to.take(call, (self.at_return() | ret) & to.ret, name)
+                    call = to.take(call, (self.at_return() | through | ret) & to.ret, name)
                     used |= ret & to.ret
                     if ret:
                         call += " " + self.give(lambda b: var(b) if to.ret >> b & 1 else ctx(b))
@@ -709,13 +714,15 @@ class Regs:
                 text = text.replace("return;", self.give(var))
             if flow in ("ret", "tail"):
                 if self.balanced:
-                    out &= ~R1
+                    # as it was on entry: the context has it, unless it was given by hand
+                    if r1_out or flow == "ret" or not given & R1:
+                        out &= ~R1
                     if r1_out:
                         pre += "c->r[1] = r1; "
                         used |= R1
                 pre += "".join(f"{ctx(b)} = h{var(b)}; " for b in _list(lend))
             pre += "".join(f"{ctx(b)} = {var(b)}; " for b in _list(out))
-            post = "".join(f" {var(b)} = {ctx(b)};" for b in _list(back))
+            post += "".join(f" {var(b)} = {ctx(b)};" for b in _list(back))
             used |= out | back
             if pre and flow in ("ret", "tail") and text.startswith("if ("):
                 cond, act = crflow._split_if(text)

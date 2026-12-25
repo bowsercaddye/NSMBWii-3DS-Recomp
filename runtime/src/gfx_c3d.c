@@ -4308,6 +4308,7 @@ frame_done:
                (unsigned long)(s_gtex_bytes >> 10));
         gram_log();
         samples_log();
+        iso_log();
         memset(s_tl_count, 0, sizeof s_tl_count);
         s_tl_gentype = 0;
     }

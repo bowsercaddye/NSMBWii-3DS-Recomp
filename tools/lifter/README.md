@@ -54,7 +54,8 @@ The input is random, so a few functions differ in registers that hold nothing: `
 function that never sets it, or `r3` after one that returns nothing. When the functions got
 parameters it was 93 of 39,007; each kind was looked at.
 
-`tools/compare_runs.py` asks the same of the whole game while it plays.
+`tools/compare_runs.py` asks the same of the whole game while it plays. Do both: `abtest.py` does
+not look at the stack, and a run only sees the courses it goes to.
 
 ## `codegen_cost.py`
 

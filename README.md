@@ -23,11 +23,14 @@ and compiled for the console's own processor, no emulator involved.*
 
 | | |
 |---|---|
-| <img src="docs/images/3ds_title.png" width="400" alt="Title screen on the 3DS"> | <img src="docs/images/3ds_map.png" width="400" alt="World 1 map on the 3DS"> |
-| <img src="docs/images/3ds_course.png" width="400" alt="Course 1-1 on the 3DS"> | <img src="docs/images/3ds_birthday.png" width="400" alt="Princess Peach's birthday, in the opening, on the 3DS"> |
+| <img src="docs/images/3ds_title.png" width="400" alt="Title screen on the 3DS"> | <img src="docs/images/3ds_map.png" width="400" alt="World 5 map on the 3DS"> |
+| <img src="docs/images/3ds_course.png" width="400" alt="Course 4-1 on the 3DS, with all the counters of the Wii on the upper screen"> | <img src="docs/images/3ds_nsmb2_ui.png" width="400" alt="Course 5-1 on the 3DS, with only coins and time on the upper screen"> |
+| <img src="docs/images/3ds_menu_ui.png" width="400" alt="The menu on the lower screen, with the choice of the counters"> | <img src="docs/images/3ds_birthday.png" width="400" alt="Princess Peach's birthday, in the opening, on the 3DS"> |
 
-*Both screens of the Old 3DS version, in the Azahar emulator. The frame rate on the lower
-screen is the emulator's: a real console is much slower, see [below](#what-works).*
+*Both screens of the Old 3DS version, in the Azahar emulator. Second row: the counters of the
+upper screen as on the Wii (left) and as in New Super Mario Bros. 2 (right); the menu switches
+between them. The frame rate on the lower screen is the emulator's: a real console is much
+slower, see [below](#what-works).*
 
 </div>
 
@@ -43,27 +46,35 @@ screen is the emulator's: a real console is much slower, see [below](#what-works
 | 16:9 picture | ✅ | ✅ | ✅ |
 | Sound | ✅ | ⚠️ on, needs `dspfirm.cdc` | ⚠️ works, off by default: it costs speed |
 | Lower screen: way to the goal, star coins, score, coins, item in reserve, menu | — | ✅ | ✅ |
+| Upper screen: counters as on the Wii, or as in New Super Mario Bros. 2 | as on the Wii | ✅ | ✅ |
 | Save data | ✅ | ✅ | ✅ |
 
 The 3DS version is **one `.cia` for every model**: it sees at start which console it is on.
 
 **How fast is it on a 3DS?**
 
-Not fast enough yet on an Old one. Measured on a **real Old 3DS, with sound** (24 December
-2026, the version before this one):
+Not fast enough yet on an Old one. Measured on a **real Old 3DS, with sound**, with earlier
+versions:
 
-| Scene | Pictures per second |
-|---|---|
-| Course 1-2 | about 11 |
-| Course 1-3 | about 10 |
-| Course 5-1 | 8 - 9 |
+| Scene | Pictures per second | |
+|---|---|---|
+| Map of world 5 | about 9 | 25 December 2026 |
+| Course 1-2 | about 11 | 24 December |
+| Course 1-3 | about 10 | 24 December |
+| Course 5-1 | 8 - 9 | 24 December |
 
 Older versions, on the same console: title screen 24, course 4-1 6 - 9, course 8-1 3.4 - 6,
 castle of world 8 3.8 - 6.7, map of world 1 6, map of world 8 4.4.
 
-This version has less to do for every step of the game and for every picture, but it has
-**not been measured on a console yet**. In the Azahar emulator, set to the speed of an Old
-3DS, it makes about 30 pictures a second on the map of world 1 and 35 in course 1-1.
+In a course this version has less to do for every step of the game and for every picture, but
+that has **not been measured on a console yet**. In the Azahar emulator, set to the speed of
+an Old 3DS, it makes about 36 pictures a second on the map of world 5, 33 in course 4-1 and 45
+in course 1-1.
+
+**Loading** was slow on the console: 69 seconds for the map of world 5, because the game asks
+for its files in hundreds of small pieces and the SD card takes a tenth of a second for each.
+They are read ahead now. With a card that slow in the emulator the map went from 35 seconds
+to 9.5; the console is still to be timed.
 
 **A real console is slower than the emulator**, which does not count the time spent waiting
 for memory: up to four times slower on an Old 3DS. Nothing has been measured on a real New
@@ -94,7 +105,7 @@ make cia                                          #    ...or for the 3DS (devkit
 ## Where the files go
 
 **3DS**: install `nsmbw3ds.cia` with FBI, and put the game data on the SD card. It stays
-there: after an update only the `.cia` (~12 MB) has to be installed again.
+there: after an update only the `.cia` (~10 MB) has to be installed again.
 
 ```
 SD:/3ds/nsmbw/
@@ -128,7 +139,7 @@ The Wii Remote is held sideways, as the game expects.
 | A on the world map ("View Map") | `A` | X |
 | + (pause) | `Enter` | START |
 | − | `Backspace` | SELECT (short press) |
-| Menu: frame rate limit, courses, bosses, lives, volume, mono or stereo | | hold SELECT |
+| Menu: frame rate limit, courses, bosses, lives, volume, mono or stereo, counters (`UI`) | | hold SELECT |
 | Let the item in reserve fall | | touch it on the lower screen |
 | A / B (menus) | `A` / `B` | — |
 | Quit | close the window | START + SELECT |

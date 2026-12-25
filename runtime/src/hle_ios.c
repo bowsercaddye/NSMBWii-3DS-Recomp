@@ -191,7 +191,13 @@ static int ios_seek(int fd, int32_t off, int whence)
  * one takes long, and the game stood still meanwhile. A thread of its own waits
  * for it here, and the game gets its answer when it comes, as on a Wii. */
 #define BG_READ 0x8000u
-static uint8_t *s_bg_buf;
+/* What follows on the disc is read with it. The game asks for that next: the map
+ * of a world is 160 files of a few KiB in a row, and a request took a tenth of a
+ * second whatever its size, a minute in all. Two places, for the music goes on
+ * meanwhile. */
+#define AHEAD 0x20000u
+static struct { uint8_t *b; uint64_t off; uint32_t tick; volatile uint32_t len; } s_ahead[2];
+static int s_bg_to;                        /* the one being filled */
 static plat_sem *s_bg_go;
 static volatile int s_bg;                  /* 0: nothing, 1: being read, 2: there */
 static struct { uint64_t off; uint32_t out, len, cb, usr; } s_bg_rd;
@@ -201,7 +207,7 @@ static void bg_thread(void *arg)
     (void)arg;
     for (;;) {
         plat_sem_wait(s_bg_go);
-        iso_read_now(s_bg_rd.off, s_bg_buf, s_bg_rd.len);
+        s_ahead[s_bg_to].len = iso_read_ahead(s_bg_rd.off, s_ahead[s_bg_to].b, AHEAD);
         s_bg = 2;
         rt_raise();
     }
@@ -211,14 +217,33 @@ int ios_reading(void) { return s_bg; }
 
 static void complete(uint32_t cb, uint32_t usr, int ret);
 
+/* 1: the disc read asked for was in memory, and is answered */
+static int from_memory(void)
+{
+    static uint32_t tick;
+    for (int i = 0; i < 2; i++) {
+        uint64_t at = s_bg_rd.off - s_ahead[i].off;
+        if (s_bg_rd.off < s_ahead[i].off || at + s_bg_rd.len > s_ahead[i].len)
+            continue;
+        const uint8_t *b = s_ahead[i].b + at;
+        s_ahead[i].tick = ++tick;
+        samples_skip(s_bg_rd.off, s_bg_rd.out, b, s_bg_rd.len);
+        guest_write(s_bg_rd.out, b, s_bg_rd.len);
+        complete(s_bg_rd.cb, s_bg_rd.usr, 1);
+        return 1;
+    }
+    return 0;
+}
+
 void ios_poll(void)
 {
     if (s_bg != 2)
         return;
-    samples_skip(s_bg_rd.off, s_bg_rd.out, s_bg_buf, s_bg_rd.len);
-    guest_write(s_bg_rd.out, s_bg_buf, s_bg_rd.len);
     s_bg = 0;
-    complete(s_bg_rd.cb, s_bg_rd.usr, 1);
+    if (!from_memory()) {                  /* the card did not answer: once more */
+        s_bg = 1;
+        plat_sem_post(s_bg_go);
+    }
 }
 
 /* 1: it is on its way */
@@ -234,7 +259,7 @@ static int bg_read(uint32_t in, uint32_t out, uint32_t cb, uint32_t usr)
         on = getenv("NSMBW_BG_READ") != NULL;
 #endif
         if (on)
-            on = (s_bg_buf = malloc(BG_READ)) && (s_bg_go = plat_sem_create()) &&
+            on = (s_ahead[0].b = malloc(AHEAD)) && (s_ahead[1].b = malloc(AHEAD)) && (s_bg_go = plat_sem_create()) &&
                  plat_service_thread_start(bg_thread, NULL, 16 * 1024) == 0;
     }
     while (s_bg) {                         /* in the order they were asked for */
@@ -249,9 +274,36 @@ static int bg_read(uint32_t in, uint32_t out, uint32_t cb, uint32_t usr)
     s_bg_rd.len = len;
     s_bg_rd.cb = cb;
     s_bg_rd.usr = usr;
+    iso_seen(off, len);
+    int kept = from_memory();
+    iso_count(kept);
+    if (kept)
+        return 1;
+    s_bg_to = s_ahead[1].tick < s_ahead[0].tick;
+    s_ahead[s_bg_to].len = 0;
+    s_ahead[s_bg_to].off = off;
     s_bg = 1;
     plat_sem_post(s_bg_go);
     return 1;
+}
+
+/* Where the game's memory is one piece of ours, the disc can be read right into
+ * it, and in fewer requests than through s_xfer. */
+#define DIRECT 0x80000u
+static uint8_t *direct(uint32_t guest, uint32_t len)
+{
+    uint8_t *p = guest_ptr(guest);
+    for (uint32_t n = 0x10000 - (guest & 0xFFFF); n < len; n += 0x10000)
+        if ((uint8_t *)guest_ptr(guest + n) != p + n)
+            return NULL;
+#ifdef RT_LAZY_RAM
+    for (uint32_t n = 0; n < len; n += 0x1000)
+        if (!gram_backed(guest + n))
+            return NULL;
+    if (!gram_backed(guest + len - 1))
+        return NULL;
+#endif
+    return p;
 }
 
 static int di_ioctl(uint32_t cmd, uint32_t in, uint32_t in_len, uint32_t out, uint32_t out_len)
@@ -274,10 +326,18 @@ static int di_ioctl(uint32_t cmd, uint32_t in, uint32_t in_len, uint32_t out, ui
             rt_log("DI read %08llX len %lX (vsync %lu)", (unsigned long long)off, (unsigned long)len,
                    (unsigned long)hw_frame_count());
         }
-        for (uint32_t n = 0; n < len; n += sizeof s_xfer) {
-            uint32_t k = len - n < sizeof s_xfer ? len - n : sizeof s_xfer;
+        for (uint32_t n = 0, k; n < len; n += k) {
+            k = len - n < sizeof s_xfer ? len - n : sizeof s_xfer;
             if (samples_skip(off + n, out + n, NULL, k))
                 continue;
+            uint32_t big = len - n < DIRECT ? len - n : DIRECT;
+            uint8_t *to = n && big > k ? direct(out + n, big) : NULL;   /* the first piece tells what it is */
+            if (to) {
+                k = big;
+                iso_read(off + n, to, k);
+                gx_mem_written(out + n, k);
+                continue;
+            }
             iso_read(off + n, s_xfer, k);
             samples_skip(off + n, out + n, s_xfer, k);
             guest_write(out + n, s_xfer, k);

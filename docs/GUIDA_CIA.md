@@ -79,13 +79,14 @@ touch o con i tasti (L/R cambia scheda, A sceglie, B chiude); intanto il gioco �
 | Scheda | Cosa c'è |
 |---|---|
 | FPS | limite da 5 a 60 fps, e quanti passi di gioco fare al massimo per ogni immagine. Con 1, quando il 3DS non ce la fa, il gioco va al rallentatore (è la scelta iniziale su Old 3DS). Con 2 - 5 il gioco va più veloce, ma mostra meno immagini |
-| LIVELLI | porta in qualsiasi mondo o livello, anche non ancora sbloccato, e sceglie il potenziamento di partenza |
-| GIOCO | volume, vite, ricominciare il livello, tornare alla mappa |
+| LEVELS | porta in qualsiasi mondo o livello, anche non ancora sbloccato, o direttamente al boss, e sceglie il potenziamento di partenza |
+| GAME | volume, mono o stereo, vite, ricominciare il livello, tornare alla mappa |
+| UI | i contatori sullo schermo superiore durante i livelli. **NSMBWii**: tutti, come sulla Wii. **NSMB2**: restano solo le monete, al posto delle vite, e il tempo; vite, monete stella e punti si leggono sullo schermo inferiore |
 | INFO | fps, velocità del gioco, memoria libera |
 
 I livelli si scelgono solo dopo aver aperto un file di salvataggio. Quello che si finisce viene
-salvato come al solito: per fare prove conviene usare un file a parte. Limite, passi e volume
-restano in `options.txt`, in `SD:/3ds/nsmbw/`.
+salvato come al solito: per fare prove conviene usare un file a parte. Limite, passi, audio e
+UI restano in `options.txt`, in `SD:/3ds/nsmbw/`.
 
 ## Audio
 

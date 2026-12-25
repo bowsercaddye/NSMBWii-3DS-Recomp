@@ -16,7 +16,7 @@
 #include "hud.h"
 #include "ppc_funcs.h"
 
-volatile int g_opt_fps, g_opt_steps, g_opt_volume = 100, g_opt_stereo, g_menu_open;
+volatile int g_opt_fps, g_opt_steps, g_opt_volume = 100, g_opt_stereo, g_opt_ui, g_menu_open;
 volatile float g_stat_fps, g_stat_steps;
 
 #define HOLD_US 400000u                   /* SELECT this long opens the menu */
@@ -223,9 +223,11 @@ void menu_load(void)
         if (sscanf(line, "steps=%d", &v) == 1 && v >= 0 && v <= 5) g_opt_steps = v;
         if (sscanf(line, "volume=%d", &v) == 1 && v >= 0 && v <= 100) g_opt_volume = v;
         if (sscanf(line, "stereo=%d", &v) == 1) g_opt_stereo = v == 1;
+        if (sscanf(line, "ui=%d", &v) == 1) g_opt_ui = v == 1;
     }
     fclose(f);
-    rt_log("options: %d fps at most, %d steps for a picture, volume %d%%, %s", g_opt_fps, g_opt_steps, g_opt_volume, g_opt_stereo ? "stereo" : "mono");
+    rt_log("options: %d fps at most, %d steps for a picture, volume %d%%, %s, counters as in %s", g_opt_fps, g_opt_steps, g_opt_volume,
+           g_opt_stereo ? "stereo" : "mono", g_opt_ui ? "NSMB2" : "NSMBWii");
 }
 
 static void save(void)
@@ -238,13 +240,13 @@ static void save(void)
     FILE *f = fopen(path, "w");
     if (!f)
         return;
-    fprintf(f, "fps=%d\nsteps=%d\nvolume=%d\nstereo=%d\n", g_opt_fps, g_opt_steps, g_opt_volume, g_opt_stereo);
+    fprintf(f, "fps=%d\nsteps=%d\nvolume=%d\nstereo=%d\nui=%d\n", g_opt_fps, g_opt_steps, g_opt_volume, g_opt_stereo, g_opt_ui);
     fclose(f);
 }
 
 /* ---------------------------------------------------------------- pages */
 
-enum { TAB_FPS, TAB_LEVELS, TAB_GAME, TAB_INFO, TABS };
+enum { TAB_FPS, TAB_LEVELS, TAB_GAME, TAB_UI, TAB_INFO, TABS };
 static volatile int s_tab, s_world, s_changed = 1;
 static volatile int s_focus = -1;         /* index of a button, for the keys */
 
@@ -254,7 +256,7 @@ typedef struct { Button b[MAX_BUTTONS]; int n; } Page;
 
 /* what a button does: a group, and which one of it */
 enum { DO_TAB = 0, DO_FPS_SET = 100, DO_FPS_ADD = 200, DO_STEPS = 300, DO_WORLD = 400, DO_COURSE = 500,
-       DO_MAP = 600, DO_POWER = 700, DO_LIVES = 800, DO_VOLUME = 900, DO_RESTART = 1000, DO_CLOSE = 1100, DO_BOSS = 1200, DO_BOSS_HERE = 1300, DO_STEREO = 1400 };
+       DO_MAP = 600, DO_POWER = 700, DO_LIVES = 800, DO_VOLUME = 900, DO_RESTART = 1000, DO_CLOSE = 1100, DO_BOSS = 1200, DO_BOSS_HERE = 1300, DO_STEREO = 1400, DO_UI = 1500 };
 
 static void button(Page *p, int row, int col, int w, int id, int on, const char *text)
 {
@@ -283,9 +285,10 @@ static void build(Page *p)
 {
     char t[24];
     p->n = 0;
-    static const char *const tab[TABS] = {"FPS", "LEVELS", "GAME", "INFO"};
-    for (int i = 0; i < TABS; i++)
-        button(p, 2, i * 10, i == TABS - 1 ? 10 : 9, DO_TAB + i, s_tab == i, tab[i]);
+    static const char *const tab[TABS] = {"FPS", "LEVELS", "GAME", "UI", "INFO"};
+    static const uint8_t wide[TABS] = {6, 9, 8, 6, 7};
+    for (int i = 0, at = 0; i < TABS; at += wide[i++] + 1)
+        button(p, 2, at, wide[i], DO_TAB + i, s_tab == i, tab[i]);
     button(p, 27, 26, 13, DO_CLOSE, 0, "Close");
     switch (s_tab) {
     case TAB_FPS: {
@@ -346,6 +349,10 @@ static void build(Page *p)
             }
         }
         break;
+    case TAB_UI:
+        button(p, 9, 1, 18, DO_UI + 0, !g_opt_ui, "NSMBWii");
+        button(p, 9, 21, 18, DO_UI + 1, g_opt_ui, "NSMB2");
+        break;
     }
 }
 
@@ -382,6 +389,7 @@ static void press(int id)
         return;
     }
     case DO_STEREO: g_opt_stereo = arg; s_unsaved = 1; return;
+    case DO_UI: g_opt_ui = arg; s_unsaved = 1; return;
     case DO_RESTART: warp(GO_COURSE, (int)ld8(COURSE + 12), (int)ld8(COURSE + 13)); close_menu(); return;
     case DO_BOSS: warp_boss(s_world, arg); close_menu(); return;
     case DO_BOSS_HERE: {
@@ -537,6 +545,13 @@ int menu_draw(MenuScreen *m)
         centered(m, 7, MC_TITLE, t);
         if (!in_game())
             centered(m, 15, MC_NOTE, "The rest appears while you play.");
+        break;
+    case TAB_UI:
+        centered(m, 6, MC_TITLE, "Counters on the upper screen");
+        text(m, 14, 1, MC_NOTE, "NSMBWii: all of them, as on the Wii.");
+        text(m, 17, 1, MC_NOTE, "NSMB2: only the coins and the time.");
+        text(m, 19, 1, MC_NOTE, "Lives, star coins and score are on");
+        text(m, 21, 1, MC_NOTE, "the lower screen.");
         break;
     case TAB_INFO: {
         snprintf(t, sizeof t, "Pictures a second     %5.1f", (double)g_stat_fps);

@@ -52,7 +52,10 @@ void guest_read(void *dst, uint32_t addr, uint32_t len);
 /* iso.c: unencrypted Wii disc image, game partition */
 int iso_open(const char *path);
 int iso_read(uint64_t part_offset, void *dst, uint32_t len);   /* partition-relative */
-int iso_read_now(uint64_t part_offset, void *dst, uint32_t len); /* for ios_poll's thread: iso_read lets that finish */
+uint32_t iso_read_ahead(uint64_t part_offset, void *dst, uint32_t len);  /* for ios_poll's thread: iso_read lets that finish */
+void iso_seen(uint64_t part_offset, uint32_t len);             /* the game asks for what that thread has read */
+void iso_count(int kept);
+void iso_log(void);
 void ios_poll(void);                                           /* answer a read that has come in */
 int ios_reading(void);                                         /* 1: one is under way */
 /* Which part of the opening the game last loaded files for. */

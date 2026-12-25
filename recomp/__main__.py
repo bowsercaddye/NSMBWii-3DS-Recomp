@@ -179,9 +179,9 @@ def main():
 
     # the ones it may be asked for on return, and of r3, r4, f1 the ones it writes at all
     write_if_changed(os.path.join(args.out_dir, "ppc_results.txt"),
-                     "".join(f"{a:08X} {r.at_return() & mask:08X} {r.at_return() >> 32 & mask:08X} "
+                     "".join(f"{a:08X} {b & mask:08X} {b >> 32 & mask:08X} "
                              f"{r.gives & mask:08X} {r.gives >> 32 & mask:08X} {int(r.taken)}\n"
-                             for a, r in sorted(regs.items())))
+                             for a, r in sorted(regs.items()) for b in (r.at_return() | r.through() & r.gives,)))
 
     # chunks left over from a previous run with more functions
     n_chunks = (len(funcs) + CHUNK - 1) // CHUNK

@@ -198,6 +198,68 @@ static void drop(PPCContext *c)
     c->r[1] = sp;
 }
 
+/* ---------------------------------------- the counters on the upper screen */
+
+/* dGameDisplay_c and its layout, gameScene_37.brlyt. As in New Super Mario
+ * Bros. 2, if the player wants it so: the lower screen has the lives, the star
+ * coins and the score, the upper one only the time, and the coins in the place
+ * of the lives. */
+#define G_LAYOUT  0x70u                   /* m2d::EmbedLayout_c */
+#define G_READY   1099u
+#define G_PANES   1256u                   /* in the order of the names at 0x80327498 */
+enum { PANE_LIVES = 2, PANE_COINS = 3, AREA_LIVES = 6, AREA_COINS = 7, AREA_SCORE = 8, STAR_1 = 17, STAR_3 = 19 };
+#define DISPLAY   0x8042A328u             /* dGameDisplay_c, while there is one */
+#define G_STARS   1172u                   /* for each star coin the picture of an empty place, and of the coin */
+#define PANE_Y    48u
+#define PANE_FLAG 187u                    /* bit 0: visible */
+#define MOVED     0x40u                   /* a bit the game has no use for: this layout is changed */
+
+void hud_Counters(PPCContext *c, void (*orig)(PPCContext *c))
+{
+    static float up;
+    uint32_t g = c->r[3], sp = c->r[1], area = ld8(g + G_READY) ? ld32(g + G_PANES + 4 * AREA_COINS) : 0;
+    int want = g_opt_ui;
+    if (area && !(ld8(area + PANE_FLAG) & MOVED) == want) {
+        #define PANE(i) ld32(g + G_PANES + 4 * (i))
+        float y = ldf32(area + PANE_Y);
+        if (want)
+            up = ldf32(PANE(AREA_LIVES) + PANE_Y) + ldf32(PANE(PANE_LIVES) + PANE_Y) - y - ldf32(PANE(PANE_COINS) + PANE_Y);
+        stf32(area + PANE_Y, want ? y + up : y - up);
+        st8(area + PANE_FLAG, ld8(area + PANE_FLAG) ^ MOVED);
+        for (uint32_t i = AREA_LIVES; i <= STAR_3; i++)
+            if (i == AREA_LIVES || i == AREA_SCORE || i >= STAR_1)
+                st8(PANE(i) + PANE_FLAG, (ld8(PANE(i) + PANE_FLAG) & ~1u) | !want);
+        #undef PANE
+        c->r[1] = sp - 64;
+        st32(c->r[1], sp);
+        c->r[3] = g + G_LAYOUT;
+        ppc_call_indirect(c, ld32(ld32(g + G_LAYOUT + 8) + 16));     /* where the panes are now, */
+        c->r[3] = g;
+        c->r[4] = 1;
+        c->r[5] = AREA_COINS;
+        f_801582B0(c);                    /* and where the player makes the coins fade */
+        c->r[1] = sp;
+        c->r[3] = g;
+    }
+    orig(c);
+}
+
+/* As the game shows it: a coin of this visit, or one the save file has. */
+static int star_coin(uint32_t i)
+{
+    uint32_t g = ld32(DISPLAY);
+    if (g && ld8(g + G_READY))
+        return ld8(ld32(g + G_STARS + 8 * i + 4) + PANE_FLAG) & 1;
+    return ld32(STAR_COINS + 4 * i) != NOT_TAKEN;
+}
+
+/* sparks at the lives and the star coins */
+void hud_Spark(PPCContext *c, void (*orig)(PPCContext *c))
+{
+    if (!g_opt_ui)
+        orig(c);
+}
+
 /* --------------------------------------------------------------- the page */
 
 /* Is it a scene to watch? The movies, the bosses' entrances and ends, the
@@ -300,7 +362,7 @@ void hud_step(PPCContext *c)
         v.best = s_best[world][level];
     }
     for (uint32_t i = 0; i < 3; i++)
-        v.star[i] = page == HUD_COURSE && ld32(STAR_COINS + 4 * i) != NOT_TAKEN;
+        v.star[i] = page == HUD_COURSE && star_coin(i);
     v.who = (int)who;
     static int made;                      /* 1: this course's track is known, 2: and the player is in it */
     int boss = level == LEVEL_TOWER || level == LEVEL_CASTLE || level == LEVEL_SHIP;

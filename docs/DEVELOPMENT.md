@@ -58,6 +58,14 @@ left are in [3DS_PERFORMANCE_REPORT.md](3DS_PERFORMANCE_REPORT.md).
   is let go the way the ring of the red coins does it: an item actor made over the player.
   On the PC there is no lower screen; `NSMBW_RESERVE="step:item ..."` lets items go (1
   mushroom, 2 fire, 3 mini, 4 propeller, 5 penguin, 6 ice) and the log says what is kept.
+- **Counters on the upper screen**: `hud_Counters` in `hud.c` wraps the `execute` of the game's
+  `dGameDisplay_c` and changes its layout (`gameScene_37.brlyt`) when the menu's UI option
+  changes: some panes invisible, the coins moved to where the lives were. The option is `ui=1`
+  in `options.txt`, on the PC too.
+- **Disc on the 3DS**: a request takes about 120 ms on a real SD card, however small it is, and
+  the game reads some files a few KiB at a time. `hle_ios.c` reads 128 KiB ahead for those, and
+  large files go straight to guest memory in pieces of 512 KiB. The `[disc]` lines of the log
+  count requests, KiB and time for each scene.
 - **OS, IOS, disc**: replaced by native code. The disc is read straight from the ISO; the
   NAND (saves) is a folder on the host.
 
@@ -91,7 +99,9 @@ translates each (`lift.py`) and then looks at all of them together (`crflow.py`)
 - **Replaced functions**: `config/hle.txt` lists the guest functions done in native code,
   and calls to them are direct. `python tools/compare_runs.py old.exe new.exe` plays the
   same courses with two PC builds and compares all of the guest's memory after every frame:
-  a replacement that leaves a different bit anywhere shows.
+  a replacement that leaves a different bit anywhere shows. Use a save file with a few worlds
+  open and `NSMBW_WARP` to get into courses: a run that stays in the opening proves nothing
+  about them. What may differ is what is left over on the guest's stack.
 
 A change in here is judged with the [lifter tools](../tools/lifter/README.md).
 
@@ -155,7 +165,7 @@ One program. At start it looks at how much memory it got (`platform_3ds.c`, `g_o
 | `runtime/src/collide.c` | who touches whom: the pairs that are nowhere near each other are left out before the game's own check |
 | `runtime/src/coins.c` | the coins' and animated blocks' pictures, kept and used again |
 | `runtime/src/water.c` | the surface of water, lava and poison: only what is seen is drawn, its waves in C |
-| `runtime/src/menu.c`, `hud.c`, `hud_art.c` | the lower screen: the menu, the page while playing, the item in reserve |
+| `runtime/src/menu.c`, `hud.c`, `hud_art.c` | the lower screen: the menu, the page while playing, the item in reserve; the counters on the upper one |
 | `runtime/src/credits.c` | the roll of the credits, at the pace of the game's steps |
 | `runtime/src/actors.c` | finding an object by its number, in C |
 | `runtime/src/frame_skip.c` | pictures left out, scenes held until loaded |

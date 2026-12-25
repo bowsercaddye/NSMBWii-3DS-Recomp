@@ -238,5 +238,10 @@ PSMTXMultVec         hle_PSMTXMultVec
 # --- The item kept in reserve on the lower screen (runtime/src/hud.c)
 0x936BE560           wrap:hud_PickUp         # daEnItem_c: the player takes it
 
+# --- Counters on the upper screen as in New Super Mario Bros. 2, if chosen (runtime/src/hud.c)
+0x80157F90           wrap:hud_Counters       # dGameDisplay_c::execute
+0x801590B0           wrap:hud_Spark          # its sparks: a life more,
+0x801597A0           wrap:hud_Spark          # a star coin
+
 # --- The credits keep up with their music (runtime/src/credits.c)
 0x935A9630           wrap:credits_Roll       # the actor that has the names go by

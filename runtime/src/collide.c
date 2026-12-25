@@ -11,7 +11,8 @@
  * A thing (dCc_c): +4 its actor, +8 a friend it never touches, +16 the next in
  * the list, +28 +32 the centre from the actor's, +36 +40 half its width and
  * height, +44 what it is (a number), +48 what it can touch (bits), +158 its
- * shape, +159 and +160 where it is, +161 bit 1 not now. */
+ * shape, +159 (bits, one has to be the same) and +160 where it is, +161 bit 1
+ * not now. */
 #include <math.h>
 #include "runtime.h"
 #include "guest_ram.h"
@@ -20,6 +21,8 @@
 #define FIRST_THING   (0x8042F680u - 22560)
 #define NEXT          16
 #define MOST          192
+#define SQUARES       0x80310DB0u          /* the function for two boxes: */
+#define PLAIN         0x8008CBA0u          /* this, or another in a course that goes round */
 
 void f_8008C6E0(PPCContext *c);           /* one pair: r3 r4, r5 1 */
 
@@ -30,6 +33,8 @@ typedef struct {
 } Thing;
 
 static float getf(uint32_t a) { return (float)ldf32(a); }
+
+static int s_round;                       /* x means little: ask the game */
 
 static void look(Thing *t, uint32_t a)
 {
@@ -51,12 +56,14 @@ static void look(Thing *t, uint32_t a)
         t->w = t->shape == 1 ? fmaxf(t->w, t->h) + 1.0f : INFINITY;
         t->h = t->w;
     }
+    if (s_round)
+        t->w = INFINITY;
 }
 
 /* 0: the game's function would do nothing with these two */
 static inline int may_touch(const Thing *a, const Thing *b)
 {
-    return (a->touches & b->is) && (b->touches & a->is) && a->layer == b->layer && !(a->where & b->where) &&
+    return (a->touches & b->is) && (b->touches & a->is) && a->layer == b->layer && (a->where & b->where) &&
            fabsf(a->x - b->x) < a->w + b->w && fabsf(a->y - b->y) < a->h + b->h &&
            !(a->off | b->off) && a->actor != b->actor && b->actor != a->other && a->actor != b->other;
 }
@@ -74,6 +81,7 @@ void hle_Collisions(PPCContext *c)
 {
     static Thing t[MOST];
     uint32_t a = ld32(FIRST_THING);
+    s_round = ld32(SQUARES) != PLAIN;
     while (a) {
         int n = 0;
         uint32_t p = a;

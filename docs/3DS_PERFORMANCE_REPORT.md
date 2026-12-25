@@ -386,8 +386,8 @@ the ground. The ideas are from
 - **Light maps** are drawn when something they are made from has changed: 20 copies less in every
   third picture.
 - **Collisions** (`collide.c`, SonWauWau's idea): pairs that are nowhere near each other are left
-  out before the game's own check, which decides about the rest. The game's memory is the same to
-  the last bit after 5600 frames in five courses (`tools/compare_runs.py`).
+  out before the game's own check, which decides about the rest. The first version had the test
+  for the kinds of things the wrong way round, so nothing touched anything; see below.
 - Three functions of GX that put state away and back, in C.
 
 Start of 1-2 with sound, Azahar with the processor at 35%, before and after, in milliseconds:
@@ -409,6 +409,30 @@ What was looked at in SonWauWau's port and brings nothing here: other compiler f
 lower resolution (the GPU waits for the processor, not the other way round); five screen buffers
 (the renderer never waits for the display).
 
+### Three mistakes, and loading
+
+The first version with these changes went to a console, and the player could not move on the
+map of world 5. The comparisons that should have shown it had never left the opening. With a save
+file and `NSMBW_WARP` into 21 courses, the game's memory now is that of the version before all
+this, except for leftovers on the stack and in memory nobody has set (`tools/compare_runs.py`). What was wrong:
+
+- **Results lost** (`regflow.py`). A function that only hands on the result of the last one it
+  calls is "through". If that one returns its result as a C value, nobody put it into the context
+  for a caller known only at run time: 132 places. One answers "is the piranha still walking?".
+- **The stack pointer not handed on** (`regflow.py`). A function that gets r1 as a parameter and
+  ends with a jump to another one left the context's r1 as it was, and the two shared a stack
+  frame: 106 functions, most of them making effects, which appeared in the wrong place.
+- **Collisions** the wrong way round, as said above.
+
+`abtest.py` had seen neither of the first two: it did not look at results that are handed on, and
+leaves the stack out. It looks at the former now.
+
+**Loading.** The map of world 5 took 69 s on the console and the title 27 s. A request to
+the file system takes about 120 ms there, however small, and the map made some 260 of them. Short
+reads now bring the next 128 KiB with them, kept in two buffers, and large files go directly
+into guest memory in pieces of 512 KiB: 53 requests. With 100 ms added to each in Azahar the
+map went from 35 s to 9.5. To be timed on a console: the log has it in the `[disc]` lines.
+
 ## 10. How to measure
 
 `log.txt` gets these lines every few seconds:
@@ -422,6 +446,7 @@ lower resolution (the GPU waits for the processor, not the other way round); fiv
 | `[sound]` | turns of the sound library, what each costs the game's core, and how much of it is `voices.c` |
 | `[tl]` | draws, primitives, and what fell back to the CPU |
 | `[models]` | models drawn from the cache, refused, rebuilt, checked again |
+| `[disc]` | requests to the SD card in a scene, KiB, time, the longest one, and how many reads came from memory |
 | `[mem]`, `[ram]` | free memory of each kind; guest memory in use |
 
 - Compare the **same scene**: the opening alone goes from 10 to 50 fps.

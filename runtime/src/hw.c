@@ -234,8 +234,10 @@ static void gx_thread(void *arg)
     for (;;) {
         uint32_t r = s_ring_r, w = s_ring_w;
         if (r == w) {
-            /* spin briefly, then sleep until the producer publishes */
-            int spins = 0;
+            /* spin briefly, then sleep until the producer publishes. On an
+             * Old 3DS the system's services share this core: while it spun,
+             * the reads of the disc waited */
+            int spins = g_old3ds ? 1980 : 0;
             while (s_ring_w == r && spins++ < 2000)
                 plat_sleep_us(0);
             if (s_ring_w == r) {
