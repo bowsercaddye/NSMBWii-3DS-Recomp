@@ -431,7 +431,27 @@ leaves the stack out. It looks at the former now.
 the file system takes about 120 ms there, however small, and the map made some 260 of them. Short
 reads now bring the next 128 KiB with them, kept in two buffers, and large files go directly
 into guest memory in pieces of 512 KiB: 53 requests. With 100 ms added to each in Azahar the
-map went from 35 s to 9.5. To be timed on a console: the log has it in the `[disc]` lines.
+map went from 35 s to 9.5.
+
+### 1.1.0 on a console
+
+A real Old 3DS with sound, at most three steps of the game a picture. Medians of the log's
+five-second windows, times in milliseconds:
+
+| Scene | Windows | fps | Speed of the game | Step | Picture | Graphics |
+|---|---|---|---|---|---|---|
+| 1-1 | 28 | 10.7 | 54% | 20.1 | 26.2 | 43.7 |
+| castle of world 8 (8-24) | 129 | 8.6 | 31% | 30.9 | 41.0 | 60.1 |
+| credits (1-42) | 41 | 4.7 | 17% | 74.2 | 50.0 | 89.3 |
+
+In courses the game's own core is the limit now: several steps and what a picture needs take
+longer than the graphics thread. On maps it is the graphics thread, with 90 ms and more. The map
+of world 5 loaded in 5 - 10 s, 3.1 s of them reading (85 requests).
+
+Open: the map of world 1 made 8 - 9.5 fps, then stayed at 2.3 - 2.6 for half a minute, with about
+395 ms a picture on the graphics thread. In that time the log has 46 models a picture that are
+"not kept" (0 before), so they are prepared again for every picture. Why the model cache
+turns them away is not known yet.
 
 ## 10. How to measure
 

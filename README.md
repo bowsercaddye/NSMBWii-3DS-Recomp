@@ -9,6 +9,7 @@ and compiled for the console's own processor, no emulator involved.*
 
 ![3DS](https://img.shields.io/badge/New%203DS%20%2F%20Old%203DS-in%20progress-orange)
 ![Windows](https://img.shields.io/badge/Windows-playable-brightgreen)
+![Version](https://img.shields.io/badge/version-1.1.0-blue)
 ![Status](https://img.shields.io/badge/status-experimental-yellow)
 
 </div>
@@ -66,32 +67,22 @@ The 3DS version is **one `.cia` for every model**: it sees at start which consol
 
 **How fast is it on a 3DS?**
 
-Not fast enough yet on an Old one. Measured on a **real Old 3DS, with sound**, with earlier
-versions:
+Measured on a **real Old 3DS, with sound**, version 1.1.0:
 
-| Scene | Pictures per second | |
-|---|---|---|
-| Map of world 5 | about 9 | 25 December 2026 |
-| Course 1-2 | about 11 | 24 December |
-| Course 1-3 | about 10 | 24 December |
-| Course 5-1 | 8 - 9 | 24 December |
+| Scene | Pictures per second |
+|---|---|
+| Title screen | about 14 |
+| Map of world 1 | about 9, at times down to 2 |
+| Course 1-1 | about 11 |
+| Bowser's castle | about 9 |
+| Credits | about 5 |
 
-Older versions, on the same console: title screen 24, course 4-1 6 - 9, course 8-1 3.4 - 6,
-castle of world 8 3.8 - 6.7, map of world 1 6, map of world 8 4.4.
+It is slow, but it can be played: Bowser's castle has been finished on that console, through to
+the end of the credits. A world map takes about 10 seconds to load.
 
-In a course this version has less to do for every step of the game and for every picture, but
-that has **not been measured on a console yet**. In the Azahar emulator, set to the speed of
-an Old 3DS, it makes about 36 pictures a second on the map of world 5, 33 in course 4-1 and 45
-in course 1-1.
-
-**Loading** was slow on the console: 69 seconds for the map of world 5, because the game asks
-for its files in hundreds of small pieces and the SD card takes a tenth of a second for each.
-They are read ahead now. With a card that slow in the emulator the map went from 35 seconds
-to 9.5; the console is still to be timed.
-
-**A real console is slower than the emulator**, which does not count the time spent waiting
-for memory: up to four times slower on an Old 3DS. Nothing has been measured on a real New
-3DS. The lower screen shows the frame rate while you play.
+No figures from a real New 3DS yet. The Azahar emulator shows much higher frame rates than a
+console, because it does not count the time spent waiting for memory. The lower screen shows
+the frame rate while you play.
 
 Where the time goes and what comes next is in the
 [performance report](docs/3DS_PERFORMANCE_REPORT.md).
@@ -177,8 +168,7 @@ The full list is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#switches-on-the-3d
 <details>
 <summary><b>Is it playable on an Old 3DS or 2DS?</b></summary>
 
-It starts and draws the game, but it is far too slow to play, and it will stay well under
-full speed. The console gives a program 80 MB (with more, the HOME Menu crashes) and has a
+It runs, courses and bosses included, but at about 10 pictures a second, well under full speed. The console gives a program 80 MB (with more, the HOME Menu crashes) and has a
 third of the clock of a New one, so large textures are at half size and in 16-bit color, and
 the sound is off. An empty file `enable_audio` turns it on: the console's sound chip then
 plays the sounds by itself, without reverb. It still costs some of the frame rate.
