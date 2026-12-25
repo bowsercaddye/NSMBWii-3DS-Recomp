@@ -207,7 +207,7 @@ have to exist, empty. Those marked *N* hold a number.
 | `enable_audio` | sound on an Old 3DS too (needs `dspfirm.cdc`) |
 | `soft_mix` | with it, mix on the processor as before, instead of the sound chip |
 | `all_sounds` | also footsteps, wing beats and wind |
-| `fps_limit` *N* | most pictures a second, 15 to 60 (default 60) |
+| `fps_limit` *N* | most pictures a second, 5 to 60 (default 60) |
 | `no_preload` | open a scene at once, and load while it plays |
 | `no_skip_intro` | do not skip the opening by itself |
 | `skip_intro` *N* | stop skipping it after N frames (3000) |

@@ -41,7 +41,8 @@ slower, see [below](#what-works).*
 
 Windows 10 or 11, nothing to install:
 
-1. Download `NSMBWii-3DS-Builder.exe` from the **Releases** page.
+1. Download `NSMBWii-3DS-Builder.exe` from the **Releases** page (**not published yet**: until
+   then, follow [Get started](#get-started)).
 2. Drop your own disc on it: an unencrypted ISO, or the folder you get in Dolphin with
    *Properties > Filesystem > Data Partition > Extract Files...*. Only the American
    release, SMNE01 revision 2, works.
@@ -67,17 +68,18 @@ The 3DS version is **one `.cia` for every model**: it sees at start which consol
 
 **How fast is it on a 3DS?**
 
-Measured on a **real Old 3DS, with sound**, version 1.1.0:
+Measured on a **real Old 3DS, with sound**, version 1.1.0, with up to 3 steps of the game for
+each picture (menu, `FPS`):
 
-| Scene | Pictures per second |
-|---|---|
-| Title screen | about 14 |
-| Map of world 1 | about 9, at times down to 2 |
-| Course 1-1 | about 11 |
-| Bowser's castle | about 9 |
-| Credits | about 5 |
+| Scene | Pictures per second | Speed of the game |
+|---|---|---|
+| Map of world 1 | about 9, at times down to 2 | about 75%, then 14% |
+| Course 1-1 | about 11 | about 55% |
+| Bowser's castle | about 9 | about 30% |
+| Credits | about 5 | about 17% |
 
-It is slow, but it can be played: Bowser's castle has been finished on that console, through to
+An Old 3DS starts with 1 step for each picture, which makes the game itself slower. So it is in
+slow motion, but it can be played: Bowser's castle has been finished on that console, through to
 the end of the credits. A world map takes about 10 seconds to load.
 
 No figures from a real New 3DS yet. The Azahar emulator shows much higher frame rates than a
@@ -164,7 +166,7 @@ An empty file with one of these names in `SD:/3ds/nsmbw/`:
 | `no_skip_intro` | watch the opening instead of skipping it |
 | `no_audio` | no sound. It is on by default on a New 3DS, with `SD:/3ds/dspfirm.cdc` |
 | `enable_audio` | sound on an Old 3DS too, with `SD:/3ds/dspfirm.cdc` |
-| `fps_limit` | holds a number, 15 to 60: most pictures a second (default: no limit) |
+| `fps_limit` | holds a number, 5 to 60: most pictures a second (default 60) |
 
 The full list is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#switches-on-the-3ds).
 
