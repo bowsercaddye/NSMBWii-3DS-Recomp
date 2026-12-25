@@ -82,46 +82,54 @@ Where the time goes and what comes next is in the
 
 ## Get started
 
-You need:
-- your own *New Super Mario Bros. Wii* disc image, **USA rev 2 (SMNE01)**, unencrypted;
-- **Python 3.10+** and, depending on the target, **Visual Studio** (Windows) or
-  **devkitPro** (3DS).
+You build the game yourself, on a Windows PC, from your own disc. One script does the work.
 
-Then it is three steps:
+### For the 3DS
 
-```bash
-python tools/extract_disc.py nsmbwii.iso game     # 1. extract the disc
-python -m recomp game build/gen                   # 2. translate the game code
-python tools/build_pc.py                          # 3. build for Windows...
-make cia                                          #    ...or for the 3DS (devkitPro shell)
-```
+You need a 3DS or 2DS with custom firmware (Luma3DS) and FBI.
 
-👉 **Step by step, with every tool and where each file goes:
-[docs/BUILDING.md](docs/BUILDING.md)**
+1. **Install** [Python](https://www.python.org/) 3.10 or later (tick *"Add python.exe to PATH"*)
+   and [devkitPro](https://devkitpro.org/wiki/Getting_Started) with the group **3ds-dev**.
+2. **Download this project**: *Code > Download ZIP*, and unpack it.
+3. **Put your disc image** in the project folder, with the name `nsmbwii.iso`. It has to be the
+   American release, **USA rev 2 (SMNE01)**, and **unencrypted**.
+4. **Open a terminal** in the project folder and write:
 
-## Where the files go
+   ```powershell
+   .\build quick
+   ```
 
-**3DS**: install `nsmbw3ds.cia` with FBI, and put the game data on the SD card. It stays
-there: after an update only the `.cia` (~10 MB) has to be installed again.
+   The first time takes a while. At the end it says `DONE`.
+5. **Copy these files to the SD card**:
 
-```
-SD:/3ds/nsmbw/
-├── game.iso          your disc image (FAT32: must be under 4 GB)
-└── rel_image.bin     from build/gen/
-```
+   | File on the PC | Where on the SD card |
+   |---|---|
+   | `nsmbwii.iso` | `SD:/3ds/nsmbw/game.iso` (note the new name) |
+   | `build/gen/rel_image.bin` | `SD:/3ds/nsmbw/rel_image.bin` |
+   | `nsmbw3ds.cia` | anywhere |
 
-Saves go to `SD:/3ds/nsmbw/save/`, the log to `SD:/3ds/nsmbw/log.txt`. With
-`make cia-full` the game data is inside the `.cia` instead, and there is nothing to copy.
+   On a FAT32 card the disc image has to be smaller than 4 GB.
+6. **Install** `nsmbw3ds.cia` with FBI and start the game from the HOME Menu.
 
-**Windows**: next to the project, in `pcdata/`:
+For sound you also need `SD:/3ds/dspfirm.cdc`, made on your console with the homebrew **DSP1**.
+On an Old 3DS add an empty file `SD:/3ds/nsmbw/enable_audio`.
 
-```
-pcdata/
-├── game.iso          your disc image
-└── rel_image.bin     from build/gen/
-```
+**To update**, download the new version and do step 4 again. Then copy `rel_image.bin` and
+install the `.cia` again; `game.iso` and your saves stay where they are.
 
-Saves go to `%LOCALAPPDATA%\NSMBWii\`.
+### For Windows
+
+1. **Install** Python, as above, and [Visual Studio 2022](https://visualstudio.microsoft.com/downloads/)
+   with *"Desktop development with C++"*. devkitPro is not needed.
+2. Do steps 2 and 3 above.
+3. Write `.\build pc` in the terminal, then start `build\pc\nsmbw_pc.exe`.
+
+### More
+
+- Saves and the log are in `SD:/3ds/nsmbw/` on the 3DS. On Windows the saves are in
+  `%LOCALAPPDATA%\NSMBWii\`.
+- Every step by hand, the other kinds of build and what to do when something fails:
+  **[docs/BUILDING.md](docs/BUILDING.md)**. In Italian: [docs/GUIDA_CIA.md](docs/GUIDA_CIA.md).
 
 ## Controls
 
