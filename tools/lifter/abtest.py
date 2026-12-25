@@ -7,7 +7,8 @@ function runs on the same random registers and memory in both; calls that
 leave the chunk go to a stand-in that spoils the volatile registers. What has
 to agree: memory outside the stack, the calls made and the registers their
 callees read, r3, r4 and f1 on return, and r1, r2, r13-r31, f14-f31. The new
-version leaves ppc_reads.txt in its folder: the registers each function reads.
+version leaves ppc_reads.txt in its folder: the registers each function reads,
+and ppc_results.txt: the ones it may be asked for when it returns.
 """
 import glob
 import json
@@ -26,9 +27,9 @@ HARNESS = r'''
 #include <math.h>
 #include "ab_context.h"
 typedef void (*fn_t)(PPCContext *);
-typedef struct { uint32_t addr; fn_t o, n; } pair_t;
+typedef struct { uint32_t addr; fn_t o, n; uint32_t r, f; } pair_t;
 extern const pair_t pairs[]; extern const int npairs;
-typedef struct { uint32_t addr, r, f; } reads_t;
+typedef struct { uint32_t addr, r, f, gr, gf; } reads_t;
 extern const reads_t reads[]; extern const int nreads;
 uintptr_t g_membias[65536];
 volatile uint32_t g_rt_pending;
@@ -50,8 +51,8 @@ void ab_ext(PPCContext *c, uint32_t t)
     for (int i = 0; i < 8; i++) { if (q && q->r >> (i + 3) & 1) l->r[i] = c->r[i + 3]; if (q && q->f >> (i + 1) & 1) l->f[i] = c->f[i + 1].d; }
     ncall++;
     uint32_t keep = rs; rs = t * 2654435761u + ncall * 7919u;
-    c->r[0] = value(); for (int i = 3; i <= 12; i++) c->r[i] = value();
-    for (int i = 0; i <= 13; i++) c->f[i].d = c->ps1[i] = (double)(float)((int)(rnd() >> 12) - 500000) / 64.0;
+    c->r[0] = value(); for (int i = 3; i <= 12; i++) { uint32_t v = value(); if (!q || i > 4 || q->gr >> i & 1) c->r[i] = v; }
+    for (int i = 0; i <= 13; i++) { double v = (double)(float)((int)(rnd() >> 12) - 500000) / 64.0; if (!q || i != 1 || q->gf >> i & 1) c->f[i].d = c->ps1[i] = v; }
     c->ctr = value(); ppc_set_cr(c, (ppc_get_cr(c) & 0x00FFF000u) | (rnd() & 0xFF000FFFu), 0xFF); c->ca = rnd() & 1;
     rs = keep;
 }
@@ -123,8 +124,8 @@ int main(int argc, char **argv)
                 else if (!samef(x->f[j], y->f[j])) { sprintf(w, "call %d to %08X: f%d %g / %g", i, x->t, j + 1, x->f[j], y->f[j]); why = w; } }
         }
         for (size_t i = 0; i < sizeof heap_a && !why && !a; i += 4) { uint32_t x, y; memcpy(&x, heap_o + i, 4); memcpy(&y, heap_a + i, 4); if (x != y && !samew(bswap32(x), bswap32(y)) && !nans(i)) { sprintf(w, "memory %05X: %08X / %08X", (unsigned)i - SL, bswap32(x), bswap32(y)); why = w; } }
-        for (int i = 0; i < 32 && !why && !a; i++) if (i != 0 && (i < 5 || i > 12) && !samew(co.r[i], cn.r[i]) && !(i > 13 && cn.r[i] == start.r[i])) { sprintf(w, "r%d %08X / %08X", i, co.r[i], cn.r[i]); why = w; }
-        for (int i = 1; i < 32 && !why && !a; i++) if ((i < 2 || i > 13) && !samef(co.f[i].d, cn.f[i].d) && !(i > 13 && samef(cn.f[i].d, start.f[i].d))) { sprintf(w, "f%d %g / %g", i, co.f[i].d, cn.f[i].d); why = w; }
+        for (int i = 0; i < 32 && !why && !a; i++) if (i != 0 && (i < 5 || i > 12) && (i < 3 || i > 12 || pairs[k].r >> i & 1) && !samew(co.r[i], cn.r[i]) && !(i > 13 && cn.r[i] == start.r[i])) { sprintf(w, "r%d %08X / %08X", i, co.r[i], cn.r[i]); why = w; }
+        for (int i = 1; i < 32 && !why && !a; i++) if (((i < 2 && pairs[k].f >> i & 1) || i > 13) && !samef(co.f[i].d, cn.f[i].d) && !(i > 13 && samef(cn.f[i].d, start.f[i].d))) { sprintf(w, "f%d %g / %g", i, co.f[i].d, cn.f[i].d); why = w; }
         if (why && ab_stray) { strays++; if (!strayed++) snprintf(first, sizeof first, "%s", why); why = 0; }
         if (!why && q == runs - 1 && strayed >= runs) { why = first; printf("all runs read stack not written: "); }
         if (why) { bad++; printf("%08X run %d: %s\n", pairs[k].addr, q, why); break; }
@@ -183,6 +184,32 @@ def mentions(d):
     return own
 
 
+def by_hand(t, d):
+    """The version with q_XXXXXXXX, in the terms of the one without: calls that
+    leave the chunk put the parameters where the stand-in looks for them."""
+    t = re.sub(r"^void f_\w+\(PPCContext \*k\).*\n", "", t, flags=re.M)      # the doors for C
+    t = re.sub(r"^\s*\w+\(c, (o_\w+)\);", r"\t\1(c);", t, flags=re.M)       # hooks
+    own = set(re.findall(r"^\w+ q_([0-9A-F]{8})\(", t, re.M))
+    protos, outside = [], []
+    for m in re.finditer(r"^(\w+) q_([0-9A-F]{8})\((.*)\);", open(os.path.join(d, "ppc_funcs.h"), encoding="utf-8").read(), re.M):
+        if f"q_{m[2]}(" not in t:
+            continue
+        if m[2] in own:
+            protos.append(f"static {m[1]} q_{m[2]}({m[3]});")
+            continue
+        s = "".join({"r": "c->r[%s] = r%s; ", "f": "c->f[%s].d = f%s; ", "p": "c->ps1[%s] = p%s; "}[x] % (n, n)
+                    for x, n in re.findall(r"\b([rfp])(\d+)\b", m[3]))
+        back = {"void": "", "uint32_t": "return c->r[3]; ", "double": "return c->f[1].d; ",
+                "uint64_t": "return (uint64_t)c->r[4] << 32 | c->r[3]; ",
+                "rt_pair": "{ rt_pair q = {c->f[1].d, c->ps1[1]}; return q; } "}[m[1]]
+        outside.append(f"static {m[1]} q_{m[2]}({m[3]}) {{ {s}ab_ext(c, 0x{m[2]}u); {back}}}")
+    t = re.sub(r"^(\w+ q_[0-9A-F]{8}\()", r"static \1", t, flags=re.M)
+    t = re.sub(r"\bx_([0-9A-F]{8})\(RT_CTX(_AGAIN)?\)", r"f_\1(PPCContext *c)", t)
+    t = re.sub(r"\bx_([0-9A-F]{8})\(RT_C\)", r"f_\1(c)", t)
+    t = re.sub(r"\bx_([0-9A-F]{8})\b", r"f_\1", t)
+    return "typedef struct { double a, b; } rt_pair;\n" + "\n".join(protos + outside) + "\n" + t
+
+
 def main():
     old, new, work, chunk = sys.argv[1:5]
     runs = sys.argv[5] if len(sys.argv) > 5 else "6"
@@ -191,16 +218,20 @@ def main():
     texts, have = [], []
     for d in (old, new):
         t = open(os.path.join(d, f"ppc_recomp_{chunk}.c"), encoding="utf-8").read()
+        if "RT_CTX" in t:
+            t = by_hand(t, d)
         texts.append(t)
         have.append(set(re.findall(r"^void f_([0-9A-F]{8})\(", t, re.M)))
     names = sorted(have[0] & have[1])
+    native = set(re.findall(r"^void (?!f_|x_)(\w+)\(PPCContext \*c\);",
+                            open(os.path.join(new, "ppc_funcs.h"), encoding="utf-8").read(), re.M))
     for tag, t, h in zip("on", texts, have):
         t = re.sub(r"^\t/\*.*\n", "", t, flags=re.M)
         t = re.sub(r"^\s*\w+\(c, \(void \(\*\)\(PPCContext \*\)\)(g_\w+)\);", r"\t\1(c);", t, flags=re.M)
         t = re.sub(r"\bf_([0-9A-F]{8})\(c\)", helper, t)
         t = re.sub(r"\bhle_([sr])\w+gpr_(\d+)\(c\)", r"ab_\1g(c, \2)", t)
         t = re.sub(r"\bgoto (L_\w+);", r"{ AB_STEP goto \1; }", t)
-        t = re.sub(r"\bhle_(\w+)\(c\)", "ab_ext(c, 1)", t)
+        t = re.sub(r"\b(\w+)\(c\)", lambda m: "ab_ext(c, 1)" if m[1] in native else m[0], t)
         t = re.sub(r"\bf_([0-9A-F]{8})\(c\)", lambda m: f"{tag}_{m[1]}(c)" if m[1] in h else f"ab_ext(c, 0x{m[1]}u)", t)
         t = re.sub(r"\bf_([0-9A-F]{8})\(PPC", rf"{tag}_\1(PPC", t)
         protos = "".join(f"void {tag}_{n}(PPCContext *c);\n" for n in sorted(h))
@@ -209,14 +240,14 @@ def main():
                     t.replace('#include "ppc_funcs.h"', "")))
     hdr = open("runtime/include/ppc_context.h", encoding="utf-8").read()
     # every loop loads, stores or polls sooner or later: count those
-    hdr = hdr.replace("RT_INLINE uint8_t *host_ptr(uint32_t a)\n{",
-                      "extern int ab_steps; extern jmp_buf ab_out;\n#define AB_STEP if (--ab_steps < 0) longjmp(ab_out, 1);\n"
-                      "RT_INLINE uint8_t *host_ptr(uint32_t a) { AB_STEP")
+    hdr = hdr.replace("typedef struct PPCContext {", """extern int ab_steps; extern jmp_buf ab_out; extern uint8_t ab_shadow[]; extern int ab_stray;
+#define AB_STEP if (--ab_steps < 0) longjmp(ab_out, 1);
+#define AB_LD(a, n) { uint32_t a_ = (a); if (a_ >> 16 == 0x8170u) for (int i_ = 0; i_ < (n); i_++) if (!ab_shadow[(a_ + i_) & 0xFFFF]) ab_stray = 1; }
+#define AB_ST(a, n) { uint32_t a_ = (a); if (a_ >> 16 == 0x8170u) for (int i_ = 0; i_ < (n); i_++) ab_shadow[(a_ + i_) & 0xFFFF] = 1; }
+typedef struct PPCContext {""", 1)
+    hdr = hdr.replace("RT_INLINE uint8_t *host_ptr(uint32_t a)\n{", "RT_INLINE uint8_t *host_ptr(uint32_t a) { AB_STEP")
     hdr = hdr.replace("RT_INLINE uint8_t *host_ptr_o(uint32_t b, int32_t o) {",
                       "RT_INLINE uint8_t *host_ptr_o(uint32_t b, int32_t o) { AB_STEP")
-    hdr = hdr.replace("#define AB_STEP", "extern uint8_t ab_shadow[]; extern int ab_stray;\n"
-        "#define AB_LD(a, n) { uint32_t a_ = (a); if (a_ >> 16 == 0x8170u) for (int i_ = 0; i_ < (n); i_++) if (!ab_shadow[(a_ + i_) & 0xFFFF]) ab_stray = 1; }\n"
-        "#define AB_ST(a, n) { uint32_t a_ = (a); if (a_ >> 16 == 0x8170u) for (int i_ = 0; i_ < (n); i_++) ab_shadow[(a_ + i_) & 0xFFFF] = 1; }\n#define AB_STEP", 1)
     n = [0]
     def mark(m):
         n[0] += 1
@@ -227,12 +258,16 @@ def main():
     write(os.path.join(work, "ab_context.h"), hdr)
     reads = [l.split() for l in open(os.path.join(new, "ppc_reads.txt"))]
     said = mentions(old)
+    asked, gives = {}, {}
+    for l in map(str.split, open(os.path.join(new, "ppc_results.txt"))):
+        asked[l[0]] = f"0x{l[1]}u, 0x{l[2]}u"
+        gives[l[0]] = f"0x{l[3]}u, 0x{l[4]}u"
     reads = [(a, f"{int(r, 16) & said.get(a, (~0, ~0))[0]:X}", f"{int(fl, 16) & said.get(a, (~0, ~0))[1]:X}") for a, r, fl in reads]
     with open(os.path.join(work, "h.c"), "w", encoding="utf-8") as f:
         f.write(HARNESS + "".join(f"void o_{n}(PPCContext *c); void n_{n}(PPCContext *c);\n" for n in names) +
-                "const pair_t pairs[] = {" + ",\n".join(f"{{0x{n}u, o_{n}, n_{n}}}" for n in names) +
+                "const pair_t pairs[] = {" + ",\n".join(f"{{0x{n}u, o_{n}, n_{n}, {asked.get(n, '~0u, ~0u')}}}" for n in names) +
                 f"}}; const int npairs = {len(names)};\nconst reads_t reads[] = {{" +
-                ",".join(f"{{0x{a}u,0x{r}u,0x{fl}u}}" for a, r, fl in reads) + f"}}; const int nreads = {len(reads)};\n")
+                ",".join(f"{{0x{a}u,0x{r}u,0x{fl}u, {gives[a]}}}" for a, r, fl in reads) + f"}}; const int nreads = {len(reads)};\n")
     env = msvc_env()
     cl = ["cl", "/nologo", "/O1", "/Oi", "/w", "/bigobj", "/std:c11", "/D_CRT_SECURE_NO_WARNINGS", "/MP3",
           "/DRT_NO_TRACE", "/I.", "/I" + os.path.abspath("runtime/include"),

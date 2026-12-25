@@ -1,10 +1,13 @@
 """PowerPC (Gekko/Broadway) -> C lifter.
 
-Every guest function becomes `void f_XXXXXXXX(PPCContext *c)`. Guest state lives
-in the context struct; memory goes through the big-endian accessors defined in
-runtime/include/ppc_context.h.
+Every guest function becomes `void x_XXXXXXXX(RT_CTX)`: the guest state lives in
+the context struct c, which on a 3DS is in a register of its own and not passed
+(see RT_CTX_REG in ppc_context.h). Memory goes through the big-endian accessors
+defined there too. Most functions have a second form, q_XXXXXXXX, with
+parameters: see regflow.py.
 """
 import contextlib
+import re
 
 from . import crflow, regflow
 from .analyze import resolve_const
@@ -35,6 +38,9 @@ def h32(v):
     return f"0x{v & 0xFFFFFFFF:08X}u"
 
 
+CALL = re.compile(r"\b(x_[0-9A-F]{8})\(c\)")
+
+
 class Unhandled(Exception):
     pass
 
@@ -43,6 +49,30 @@ class Unhandled(Exception):
 # pointer variables (__piReg, __cpReg, ...) or base + chan*stride, so every
 # access there is checked at runtime.
 SDK_RANGE = (0x8019F000, 0x80230000)
+# The parts of it that the game calls for every triangle and every letter, and
+# that are known well enough to do without: the matrix library, GX, and the
+# strings and fonts of nw4r::ut. In GX the hardware is behind four pointers
+# that GXInit writes (__piReg, __cpReg, __peReg, __memReg): the functions that
+# load one of them, and GXInit itself, stay checked.
+NO_HW_RANGES = ((0x801C0610, 0x801CA000), (0x80229170, 0x80230000))
+HW_POINTERS = range(0x8042A890, 0x8042A8A0, 4)
+SDA_BASE = 0x8042F680               # r13
+
+
+def touches_hw(fn):
+    """True if the function may be handed a hardware address at runtime."""
+    if any(i.opcd == 15 and ((i.simm << 16) & 0xFE000000) == 0xCC000000 and
+           not (i.simm & 0xFFFF == 0xCC01 and in_ranges(fn.start, NO_HW_RANGES))
+           for i in fn.insns):
+        return True
+    if in_ranges(fn.start, NO_HW_RANGES):
+        return any(i.opcd == 32 and i.rA == 13 and SDA_BASE + i.d in HW_POINTERS
+                   for i in fn.insns)
+    return SDK_RANGE[0] <= fn.start < SDK_RANGE[1]
+
+
+def in_ranges(a, ranges):
+    return any(lo <= a < hi for lo, hi in ranges)
 
 
 class FunctionLifter:
@@ -58,9 +88,7 @@ class FunctionLifter:
         self.plain = False          # registers stay in the context
         self.sum_temps = False      # needs t0, t1, t2
         self.const_at = None, None  # last answer of const_base()
-        self.hw_func = (SDK_RANGE[0] <= fn.start < SDK_RANGE[1] or
-                        any(i.opcd == 15 and ((i.simm << 16) & 0xFE000000) == 0xCC000000
-                            for i in fn.insns))
+        self.hw_func = touches_hw(fn)
 
     # ------------------------------------------------------------------ utils
     def emit(self, s, flow=None, arg=None, meta=None):
@@ -168,7 +196,7 @@ class FunctionLifter:
     def fname(self, target):
         """C name to call a function by: its replacement, if it has one."""
         o = self.overrides.get(target, "")
-        return o if o and not o.startswith("wrap:") else f"f_{target:08X}"
+        return o if o and not o.startswith("wrap:") else f"x_{target:08X}"
 
     def is_spin_loop(self, i):
         """Backward branch over a body without stores or calls: a busy-wait on
@@ -227,8 +255,7 @@ class FunctionLifter:
         # context must be re-read after a longjmp resumes it, and that is one
         # place where promising no aliasing could let the compiler keep a stale
         # guest register in a host one.
-        q = "PPCContext *c" if self.has_setjmp else "PPCContext *RT_RESTRICT c"
-        return f"void f_{self.fn.start:08X}({q}) {{"
+        return f"void x_{self.fn.start:08X}({'RT_CTX_AGAIN' if self.has_setjmp else 'RT_CTX'}) {{"
 
     def lift(self):
         """First half: the function as items, or None if it is replaced."""
@@ -276,20 +303,27 @@ class FunctionLifter:
 
     def text(self, body, bodies, regs=None, wrapped=()):
         """Second half, once crflow.solve() knows every function."""
-        name = f"f_{self.fn.start:08X}"
+        name = f"x_{self.fn.start:08X}"
         if body is None:
             return [self.header(), f"\tRT_TRACE({h32(self.fn.start)});",
                     f"\t{self.override}(c);", "}", ""]
-        own = regs[self.fn.start].finish(regs, wrapped) if regs else []
+        r = regs[self.fn.start] if regs else None
+        own = r.finish(regs, wrapped) if r else []
         decls, lines = crflow.render(body, bodies)
         decls = own + decls
+        lines = [CALL.sub(r"\1(RT_C)", l) for l in lines]
         if self.sum_temps:
             decls.append("\tuint32_t t0, t1, t2;")
+        if r and r.fast:
+            end = ["\t" + r.give(lambda b: "0")] if r.ret else []
+            return [r.signature(self.fn.start) + " {"] + decls + lines + end + ["}", ""] + r.door(self.fn.start)
         out = [self.header()] + decls + lines + ["}", ""]
         if self.wrap:
             # the recompiled body moves to g_XXXXXXXX; the hook decides when to run it
-            out[0] = "static " + out[0].replace(name, "g" + name[1:], 1)
-            out += [f"void {name}(PPCContext *c) {{", f"\t{self.wrap}(c, (void (*)(PPCContext *))g{name[1:]});", "}", ""]
+            g, o = "g" + name[1:], "o" + name[1:]
+            out[0] = "static " + out[0].replace(name, g, 1)
+            out += [f"static void {o}(PPCContext *k) {{ RT_ENTER(k, {g}); }}",
+                    f"void {name}(RT_CTX) {{", f"\t{self.wrap}(c, {o});", "}", ""]
         return out
 
     def insn(self, i):

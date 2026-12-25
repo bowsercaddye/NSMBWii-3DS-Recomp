@@ -12,6 +12,7 @@ enum { POWER_SMALL, POWER_SUPER, POWER_FIRE, POWER_MINI, POWER_PROPELLER, POWER_
 typedef struct {
     int page, world, level;               /* both from 0, as in the names of the course files */
     int lives, coins, star[3];
+    int score, got, best;                 /* coins: all he has, those of this visit to the course, the most of one */
     int scene, who;                       /* the scenery (hud_scene.h); the character */
     int track, mid;                       /* thousandths of the course behind the player, and its flag; -1: none */
     int light;                            /* 0: black, 32: all of it; not the picture's business */
@@ -22,9 +23,10 @@ typedef struct {
 
 typedef struct { int x, y, w, h; } HudRect;
 
-#define HUD_ITEM_X 112                    /* the box of the item in reserve */
-#define HUD_ITEM_Y 90
-#define HUD_ITEM_W 96
+#define HUD_ITEM_X 191                    /* the box of the item in reserve */
+#define HUD_ITEM_Y 94
+#define HUD_ITEM_W 112
+#define HUD_ITEM_H 108
 
 /* All of this is for one thread. Reads the fonts and icons from the disc, once;
  * 0 if they cannot be had. */

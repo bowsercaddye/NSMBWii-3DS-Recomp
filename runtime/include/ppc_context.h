@@ -5,6 +5,13 @@
 #include <math.h>
 #include <setjmp.h>
 
+#ifdef __3DS__
+#define RT_CTX_REG 1
+#ifdef RT_GUEST_CODE
+register struct PPCContext *c __asm__("r9");   /* before any function: see RT_CTX */
+#endif
+#endif
+
 #ifdef _MSC_VER
 #include <stdlib.h>
 #include <intrin.h>
@@ -44,6 +51,29 @@ typedef struct { uint8_t lt, gt, eq, so; } crf_t;
 /* the bits of a floating point register kept in a C variable */
 RT_INLINE uint64_t d2u(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
 RT_INLINE double u2d(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
+
+/* On a 3DS the context pointer has a register of the ARM to itself, r9, in all
+ * recompiled code: 110,000 calls need not pass it on, and the functions need not
+ * keep it. The runtime's C code knows nothing of it and may use r9 as it likes,
+ * as long as it gives it back, which the calling convention asks of it anyway. So
+ *   - recompiled code calls C functions the usual way, c being their argument;
+ *   - C code enters recompiled code through RT_ENTER(context, function), or
+ *     ppc_call_indirect(), or an f_XXXXXXXX (config/hle.txt knows which).
+ * Functions of the table (ppc_func_t) are of the first kind. Elsewhere c is an
+ * ordinary parameter. (Idea: SonWauWau's port to the New 3DS.) */
+#ifdef RT_CTX_REG
+#define RT_CTX void
+#define RT_CTX_AGAIN void
+#define RT_CTX_
+#define RT_C
+#define RT_C_
+#else
+#define RT_CTX PPCContext *RT_RESTRICT c
+#define RT_CTX_AGAIN PPCContext *c      /* the function has a setjmp: c is read again after it */
+#define RT_CTX_ PPCContext *RT_RESTRICT c,
+#define RT_C c
+#define RT_C_ c,
+#endif
 
 typedef struct PPCContext {
     uint32_t r[32];
@@ -351,7 +381,18 @@ void ppc_psq_st(PPCContext *c, uint32_t ea, int w, int gqr, int frs);
 void ppc_lswi(PPCContext *c, uint32_t ea, int rd, int n);
 void ppc_stswi(PPCContext *c, uint32_t ea, int rs, int n);
 
+#ifdef RT_CTX_REG
+typedef void (*ppc_func_t)(void);
+void rt_enter(PPCContext *k, ppc_func_t fn);
+#define RT_ENTER(k, fn) rt_enter(k, fn)
+#ifdef RT_GUEST_CODE
+void rt_call(uint32_t target);
+#define ppc_call_indirect(c, t) rt_call(t)
+#endif
+#else
 typedef void (*ppc_func_t)(PPCContext *c);
+#define RT_ENTER(k, fn) fn(k)
+#endif
 typedef struct { uint32_t addr; ppc_func_t fn; } ppc_func_entry_t;
 extern const ppc_func_entry_t g_ppc_funcs[];
 extern const uint32_t g_ppc_func_count;

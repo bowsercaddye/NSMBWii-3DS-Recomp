@@ -213,6 +213,19 @@ PSMTXMultVec         hle_PSMTXMultVec
 0x80162D00           act_ById                # the object with that number
 0x8005F900           act_Player              # daPyMng_c::getPlayer
 
+# --- What is at a point of the course: a few hundred questions a step (runtime/src/tiles.c)
+0x800776F0           tile_Type               # its type, from x, y and the layer
+0x80077700           tile_Kind               # its kind
+0x80101AA0           tile_WrapX              # x in a course that goes round
+0x800789A0           tile_Left               # the edges of the picture
+0x80078B40           tile_Right
+0x80078A70           tile_LeftLast
+0x80078C10           tile_RightLast
+0x80079060           tile_Zoom               # how much of the course it shows
+0x80078EF0           tile_ZoomStart
+0x80078D00           tile_ZoomBase
+0x802E1AB4           hle_strcmp
+
 # --- The item kept in reserve on the lower screen (runtime/src/hud.c)
 0x936BE560           wrap:hud_PickUp         # daEnItem_c: the player takes it
 

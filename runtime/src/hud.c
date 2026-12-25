@@ -35,12 +35,15 @@
 #define P_WHO        0x80354E60u          /* four words each: the character of each player, */
 #define P_LIVES      0x80354E90u          /* and by character */
 #define P_COINS      0x80354EA0u
+#define SCORE        0x80429CC0u
 #define STAR_COINS   0x803741B0u          /* three words; 4: not taken */
 #define NOT_TAKEN    4u
 #define P_THERE      0x80429CA8u          /* a bit for each player in the course */
 #define CAMERA       0x80429E00u
 #define STAGE        0x8042A1C8u          /* dScStage_c; the part of the course the player is in */
 #define S_FILE       0x120Eu
+#define INFO         0x80429F7Cu          /* dInfo_c; where the last checkpoint touched is: */
+#define I_POINT      32u                  /* world, course, part, entrance. 0xFF: none */
 #define FADER        0x8042A440u          /* what closes the picture now, */
 #define COLOR_FADER  0x80429F18u          /* and the plain one; the others are the circle, .. */
 #define F_STATE      4u
@@ -80,7 +83,7 @@ int hud_view(HudView *v)
 void hud_touch(int x, int y)
 {
     if (s_item && s_view.page == HUD_COURSE && x >= HUD_ITEM_X - 6 && x < HUD_ITEM_X + HUD_ITEM_W + 6 &&
-        y >= HUD_ITEM_Y - 6 && y < HUD_ITEM_Y + HUD_ITEM_W + 6)
+        y >= HUD_ITEM_Y - 6 && y < HUD_ITEM_Y + HUD_ITEM_H + 6)
         s_drop = 1;
 }
 
@@ -100,6 +103,33 @@ static void reserve_file(int write)
         s_item = v;
     fclose(f);
     s_saved = s_item;
+}
+
+/* The most coins of one visit to each course, as in New Super Mario Bros. 2:
+ * the game itself keeps no such number. */
+static uint16_t s_best[9][COURSE_DEMOS];
+static int s_best_new;
+
+static void best_file(int write)
+{
+    char path[128];
+    snprintf(path, sizeof path, "%scoins.txt", plat_data_dir());
+    FILE *f = fopen(path, write ? "w" : "r");
+    unsigned w, l, n;
+    if (!f)
+        return;
+    if (write) {
+        for (w = 0; w < 9; w++)
+            for (l = 0; l < COURSE_DEMOS; l++)
+                if (s_best[w][l])
+                    fprintf(f, "%u %u %u\n", w + 1, l + 1, s_best[w][l]);
+    } else {
+        while (fscanf(f, "%u %u %u", &w, &l, &n) == 3)
+            if (w - 1 < 9 && l - 1 < COURSE_DEMOS && n < 1000)
+                s_best[w - 1][l - 1] = (uint16_t)n;
+    }
+    fclose(f);
+    s_best_new = 0;
 }
 
 static void sound(PPCContext *c, uint32_t id)
@@ -230,6 +260,7 @@ void hud_step(PPCContext *c)
         plat_hud_start();
 #endif
         reserve_file(0);
+        best_file(0);
     }
     uint32_t now = ld16(SCENE_NOW), next = ld16(SCENE_NEXT);
     int world = ld8(COURSE + 12), level = ld8(COURSE + 13), page = HUD_TITLE;
@@ -248,12 +279,26 @@ void hud_step(PPCContext *c)
     v.light = light(now, ld8(COURSE + 13));
     if (page == HUD_COURSE && v.page == page && v.light)      /* the next one's names are not for this one's end */
         world = v.world, level = v.level;
+    int same = page == HUD_COURSE && v.page == page && v.world == world && v.level == level;
     v.page = page;
     v.world = world;
     v.level = level;
     uint32_t who = ld32(P_WHO) & 3;
     v.lives = (int)ld32(P_LIVES + 4 * who);
     v.coins = (int)ld32(P_COINS + 4 * who);
+    v.score = (int)ld32(SCORE);
+    if (!same)
+        v.got = 0;
+    else if (v.coins != s_view.coins && v.got < 999)       /* after 99 comes 0, and a life */
+        v.got += (v.coins - s_view.coins + 100) % 100;
+    v.best = 0;
+    if (page == HUD_COURSE && world < 9 && level < (int)COURSE_DEMOS) {
+        if (v.got > s_best[world][level]) {
+            s_best[world][level] = (uint16_t)v.got;
+            s_best_new = 1;
+        }
+        v.best = s_best[world][level];
+    }
     for (uint32_t i = 0; i < 3; i++)
         v.star[i] = page == HUD_COURSE && ld32(STAR_COINS + 4 * i) != NOT_TAKEN;
     v.who = (int)who;
@@ -280,7 +325,8 @@ void hud_step(PPCContext *c)
             track_make(boss);
         }
         v.track = track_at(ld8(stage + S_FILE), ldf32(player + X), ldf32(player + Y), &v.scene);
-        v.mid = track_mid();
+        uint32_t info = ld32(INFO);       /* its flag is there once it is the player's */
+        v.mid = info && ld8(info + I_POINT) == world && ld8(info + I_POINT + 1) == level ? track_mid() : -1;
         if (level == LEVEL_GHOST)         /* it is for the player to find out */
             v.track = v.mid = -1;
     }
@@ -313,5 +359,7 @@ void hud_step(PPCContext *c)
     static int was;
     if (page != was && page != HUD_COURSE && s_item != s_saved)
         reserve_file(1);
+    if (page != was && page != HUD_COURSE && s_best_new)
+        best_file(1);
     was = page;
 }

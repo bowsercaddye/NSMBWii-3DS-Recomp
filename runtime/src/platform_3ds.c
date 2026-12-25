@@ -669,7 +669,7 @@ static LightLock s_hud_lock;              /* held for good once the screens are 
  * is still missing on the other, the next time. */
 static void show(const HudRect *r, int n, int light)
 {
-    static HudRect late[8];
+    static HudRect late[16];
     static int late_n;
     LightLock_Lock(&s_hud_lock);
     uint16_t *fb = (uint16_t *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
@@ -721,7 +721,7 @@ static void hud_thread(void *arg)
     int moving = 0;
     for (t0 = plat_time_us(); ok; svcSleepThread(moving ? 28000000 : 17500000)) {
         HudView v;
-        HudRect r[8];
+        HudRect r[16];
         uint64_t now = plat_time_us();
         float us = now - t0 > 100000 ? 100000.0f : (float)(now - t0);
         t0 = now;
@@ -748,7 +748,7 @@ static void hud_thread(void *arg)
         svcSetThreadPriority(CUR_THREAD_HANDLE, moving || other || !v.light ? s_base_prio : prio);
         if (!other || !light) {
             uint64_t t = plat_time_us();
-            n = hud_art_draw(&v, fresh || menu, r, 8);
+            n = hud_art_draw(&v, fresh || menu, r, 16);
             fresh = 0;
             if (other) {
                 rt_log("lower screen: scenery %d in %lu ms", v.scene, (unsigned long)(plat_time_us() - t) / 1000);

@@ -340,6 +340,36 @@ been measured in Azahar:
 - In Azahar on an Old 3DS, an unaligned load that crosses a 4 KiB page reads its second half
   from the wrong place. Display lists are read with `gx_be16()` and `gx_be32()` for that.
 
+## 25 December 2026
+
+The version of the evening before, on a real Old 3DS with sound, at most three steps of the
+game a picture. Medians of the log's five-second windows, in milliseconds for the game's core
+(a step of the game, and what it does for a picture) and for the graphics thread:
+
+| Course | fps | Step | Picture | Graphics |
+|---|---|---|---|---|
+| 1-2 | 11.3 | 15.9 | 34.5 | 53 |
+| 1-3 | 9.9 | 21.4 | 37.6 | 62 |
+| 5-1 | 8.6 | 19.2 | 43 | 75 |
+
+Both cores are busy: neither the game nor graphics alone is the limit any more. Since then,
+measured only in Azahar:
+
+- **Parameters and results in real registers, the guest's state in r9** (see "Calls" in
+  [DEVELOPMENT.md](DEVELOPMENT.md)). The recompiled code went from 8,757,090 to 8,158,894
+  bytes. In Azahar 3 - 10% off the game's core; less code should count for more on a console.
+- **What is at a point of the course** (`tiles.c`) and `strcmp` in C. In a profile of a course on
+  the PC the first took, with what it calls, about 10% of the game's time.
+- **GX and the matrix library without checks**: every access of the console's system library
+  asked whether the address was a hardware register, by a call. In GX only the functions that
+  load one of the four pointers to registers need it. In Azahar, at 100%, what the game's core
+  does for a picture went from 12.6 to 10.7 ms on the map of world 1, and from 8.3 to 7.2 in 1-1.
+
+The first two come from [SonWauWau's port to the New 3DS](https://github.com/SonWauWau/nsmbw-new-3ds).
+What was looked at there and is not worth it here: other compiler flags (`-fno-tree-pre`,
+`-fno-gcse`, no unwind tables: less than 0.1% of the code), collisions, coins and the blur of
+the distance in C (0.1 - 2% of a step).
+
 ## 10. How to measure
 
 `log.txt` gets these lines every few seconds:

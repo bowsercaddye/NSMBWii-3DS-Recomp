@@ -42,35 +42,28 @@ screen is the emulator's: a real console is much slower, see [below](#what-works
 | Graphics | ✅ | ✅ mostly | ✅ mostly, smaller textures |
 | 16:9 picture | ✅ | ✅ | ✅ |
 | Sound | ✅ | ⚠️ on, needs `dspfirm.cdc` | ⚠️ works, off by default: it costs speed |
-| Lower screen: course, way to the goal, item in reserve, menu | — | ✅ | ✅ |
+| Lower screen: way to the goal, star coins, score, coins, item in reserve, menu | — | ✅ | ✅ |
 | Save data | ✅ | ✅ | ✅ |
 
 The 3DS version is **one `.cia` for every model**: it sees at start which console it is on.
 
 **How fast is it on a 3DS?**
 
-Not fast enough yet on an Old one. Measured on a **real Old 3DS, with sound**, on the
-version before this one (24 December 2026):
+Not fast enough yet on an Old one. Measured on a **real Old 3DS, with sound** (24 December
+2026, the version before this one):
 
 | Scene | Pictures per second |
 |---|---|
-| Title screen, file select | 24 |
-| Course 1-1 | 7 - 10 |
-| Course 4-1 | 6 - 9 |
-| Course 8-1 | 3.4 - 6 |
-| World 8, castle | 3.8 - 6.7 |
-| World 1 map | 6.1 - 6.5 |
-| World 8 map | 4.4 |
+| Course 1-2 | about 11 |
+| Course 1-3 | about 10 |
+| Course 5-1 | 8 - 9 |
 
-This version draws much faster, but it has **not been measured on a console yet**. Old 3DS,
-in the Azahar emulator, before and after:
+Older versions, on the same console: title screen 24, course 4-1 6 - 9, course 8-1 3.4 - 6,
+castle of world 8 3.8 - 6.7, map of world 1 6, map of world 8 4.4.
 
-| Scene | Before | This version |
-|---|---|---|
-| World 1 map | 12 | 24 - 32 |
-| World 4 map | 11.5 | 25 |
-| World 8 map | 16 | 23.5 |
-| Course 1-1 | 34 - 41 | 46 - 50 |
+This version has less to do for every step of the game and for every picture, but it has
+**not been measured on a console yet**. In the Azahar emulator, set to the speed of an Old
+3DS, it makes about 30 pictures a second on the map of world 1 and 35 in course 1-1.
 
 **A real console is slower than the emulator**, which does not count the time spent waiting
 for memory: up to four times slower on an Old 3DS. Nothing has been measured on a real New
@@ -233,6 +226,10 @@ GPU), audio, disc, saves, Wii Remote. Technical details are in
 - [devkitPro](https://devkitpro.org/), libctru and citro3d for the 3DS toolchain;
   [Project_CTR](https://github.com/3DSGuy/Project_CTR) for makerom, included in
   `tools/bin/` with [its licenses](tools/bin/makerom-LICENSES.txt).
+- [SonWauWau's port to the New 3DS](https://github.com/SonWauWau/nsmbw-new-3ds), for ideas
+  that make the recompiled code faster: parameters and results in real registers, one
+  register for the guest's state, and native code for what a course asks all the time. They
+  are written anew here, no code was taken over.
 
 -claude codex has nothing on cc
 

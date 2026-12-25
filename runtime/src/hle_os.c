@@ -1024,6 +1024,10 @@ static void check_interrupts(PPCContext *c)
         return;
     extern volatile int g_vi_hurry;
     g_rt_pending = g_vi_hurry;           /* waiting only for the display: not for the tick */
+#ifndef __3DS__
+    extern int plat_fake_clock(int waiting);      /* the tick keeps real time: do without it */
+    g_rt_pending |= plat_fake_clock(ld32(0x800000E4) == 0);
+#endif
 #ifdef __3DS__
     if (ld32(0x800000E4) == 0 && idle_skip())
         g_rt_pending = 1;                /* and look again at once */

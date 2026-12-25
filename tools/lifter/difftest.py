@@ -65,11 +65,13 @@ def build(tree, asm, workdir, tag):
            str(syms["k_end"]), gen)
     if r.returncode:
         return None, "lifter: " + r.stderr[-1500:]
+    # functions were called f_XXXXXXXX before they had parameters (regflow.py)
+    pre = "x" if "void x_" in open(gen).read() else "f"
     exe = f"{workdir}/run_{tag}"
     r = sh("gcc", "-O2", "-std=gnu11", "-w",
            "-I", f"{tree}/runtime/include",
-           f"-DENTRY_SYM=f_{BASE + syms['k']:08X}",
-           f"-DCALLEE_SYM=f_{BASE + syms['f_callee']:08X}",
+           f"-DENTRY_SYM={pre}_{BASE + syms['k']:08X}",
+           f"-DCALLEE_SYM={pre}_{BASE + syms['f_callee']:08X}",
            f'-DGEN_FILE="{gen}"', f"{HERE}/harness.c", "-o", exe, "-lm")
     if r.returncode:
         return None, "cc: " + r.stderr[-1500:]

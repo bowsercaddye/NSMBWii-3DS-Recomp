@@ -13,7 +13,7 @@ import struct
 import sys
 
 # the runtime's own share of a frame
-RUNTIME = ["ppc_call_indirect", "lookup_function", "gx_fifo_write8", "gx_fifo_write16", "gx_fifo_write32",
+RUNTIME = ["rt_call", "rt_enter", "ppc_call_indirect", "gx_fifo_write8", "gx_fifo_write16", "gx_fifo_write32",
            "gx_fifo_writef", "wg_st8", "wg_st16", "wg_st32", "wg_stf32", "wg_refill", "fifo_put", "gx_put",
            "ppc_psq_l", "ppc_psq_st", "gx_mem_written", "rt_poll_slow"]
 
@@ -31,7 +31,7 @@ def main():
     for n in RUNTIME:
         print(f"\t*(.text.{n})")
     for a in seen:
-        print(f"\t*(.text.f_{a:08X} .text.g_{a:08X})")
+        print(f"\t*(.text.q_{a:08X} .text.x_{a:08X} .text.g_{a:08X})")
     print("}")
 
 

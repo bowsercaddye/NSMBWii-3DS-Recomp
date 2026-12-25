@@ -56,7 +56,7 @@ if r.returncode:
 dis = sh("arm-none-eabi-objdump", "-d", "gen.o").stdout
 counts, cur = {}, None
 for line in dis.splitlines():
-    m = re.match(r"^[0-9a-f]+ <(f_[0-9A-F]+)>:", line)
+    m = re.match(r"^[0-9a-f]+ <(x_[0-9A-F]+)>:", line)
     if m: cur = m.group(1); counts[cur] = [0, 0, 0]
     elif cur and re.match(r"^\s+[0-9a-f]+:\s+[0-9a-f]+\s+\S", line):
         counts[cur][0] += 1
@@ -67,7 +67,7 @@ for line in dis.splitlines():
 print(f"{'kernel':<10} {'insns':>6} {'loads':>6} {'stores':>7}")
 tot = [0, 0, 0]
 for n in names:
-    k = "f_%08X" % (BASE + syms[n])
+    k = "x_%08X" % (BASE + syms[n])
     c = counts.get(k, [0, 0, 0])
     print(f"{n:<10} {c[0]:>6} {c[1]:>6} {c[2]:>7}")
     tot = [t + x for t, x in zip(tot, c)]

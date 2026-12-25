@@ -314,7 +314,27 @@ def discover(prog, extra_starts=()):
         starts |= new
     for fn in funcs:
         _labels(fn)
+    prog.taken = data_ptrs | prog.special_entries() | _named_by_code(prog, funcs)
     return funcs
+
+
+def _named_by_code(prog, funcs):
+    """Functions whose address some code may put together: any lis and any
+    addi or ori of one function that fit, whatever lies between them."""
+    starts = {f.start for f in funcs}
+    out = set()
+    for fn in funcs:
+        high, low = set(), set()
+        for i in fn.insns:
+            if i.opcd == 15 and i.rA == 0:
+                high.add(i.simm << 16 & 0xFFFFFFFF)
+            elif i.opcd == 14 and i.rA not in (0, 1, 2, 13):
+                low.add(i.simm)
+            elif i.opcd == 24:
+                low.add(i.uimm)
+        out |= {v for h in high if prog.section_at(h) or prog.section_at(h - 0x8000)
+                for v in ((h + l) & 0xFFFFFFFF for l in low) if v in starts}
+    return out
 
 
 def _partition(prog, code_insns, starts):

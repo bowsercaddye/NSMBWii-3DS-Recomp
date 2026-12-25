@@ -50,6 +50,12 @@ It takes one `ppc_recomp_<chunk>.c` at a time and compares memory, the calls mad
 registers they read, and what a caller may read afterwards. Its output contains game code:
 keep it out of the repository.
 
+The input is random, so a few functions differ in registers that hold nothing: `f1` after a
+function that never sets it, or `r3` after one that returns nothing. When the functions got
+parameters it was 93 of 39,007; each kind was looked at.
+
+`tools/compare_runs.py` asks the same of the whole game while it plays.
+
 ## `codegen_cost.py`
 
 Translates the kernels in `kernels.s`, compiles them for the 3DS's ARM11 and counts

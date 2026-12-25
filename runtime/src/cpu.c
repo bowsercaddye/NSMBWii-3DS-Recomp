@@ -1,52 +1,8 @@
-/* Out-of-line pieces of the guest CPU: indirect calls, SPRs, paired-single
+/* Out-of-line pieces of the guest CPU: SPRs, paired-single
  * quantization and traps. */
 #include <stdio.h>
 #include <string.h>
 #include "runtime.h"
-
-/* indirect calls (virtual functions, function pointers) hit a small cache, two
- * entries to a set, before the binary search over ~39,000 functions. Functions
- * start at multiples of 16: indexed by addr >> 2, as it was, three quarters of
- * the entries stayed empty and half of a frame's functions threw each other
- * out, each time for 16 steps through memory no cache holds. */
-#define CALL_CACHE 4096
-static struct { uint32_t addr; ppc_func_t fn; } s_call_cache[CALL_CACHE];
-
-static ppc_func_t search_function(uint32_t addr);
-
-ppc_func_t lookup_function(uint32_t addr)
-{
-    uint32_t h = (addr >> 4 ^ addr >> 15) & (CALL_CACHE - 1);
-    if (s_call_cache[h].addr == addr && s_call_cache[h].fn)
-        return s_call_cache[h].fn;
-    ppc_func_t fn = s_call_cache[h ^ 1].addr == addr ? s_call_cache[h ^ 1].fn : NULL;
-    if (fn)
-        return fn;
-    fn = search_function(addr);
-    if (fn) {
-        if (s_call_cache[h].fn)            /* the newest in front */
-            s_call_cache[h ^ 1] = s_call_cache[h];
-        s_call_cache[h].addr = addr;
-        s_call_cache[h].fn = fn;
-    }
-    return fn;
-}
-
-static ppc_func_t search_function(uint32_t addr)
-{
-    uint32_t lo = 0, hi = g_ppc_func_count;
-    while (lo < hi) {
-        uint32_t mid = (lo + hi) / 2;
-        uint32_t a = g_ppc_funcs[mid].addr;
-        if (a == addr)
-            return g_ppc_funcs[mid].fn;
-        if (a < addr)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    return NULL;
-}
 
 /* generated: sorted address/name pairs */
 typedef struct { uint32_t addr; const char *name; } sym_t;
@@ -92,13 +48,9 @@ static const char *where(uint32_t addr)
     return buf[k];
 }
 
-void ppc_call_indirect(PPCContext *c, uint32_t target)
+void rt_no_function(PPCContext *c, uint32_t target)
 {
-    ppc_func_t fn = lookup_function(target);
-    if (!fn)
-        rt_fatal("indirect call to unknown function %08lX (lr=%s)",
-                 (unsigned long)target, where(c->lr));
-    fn(c);
+    rt_fatal("indirect call to unknown function %08lX (lr=%s)", (unsigned long)target, where(c->lr));
 }
 
 void ppc_unimplemented(PPCContext *c, uint32_t addr, uint32_t word)

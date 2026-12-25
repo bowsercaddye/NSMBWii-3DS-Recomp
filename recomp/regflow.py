@@ -18,6 +18,16 @@ return is its own from end to end, so the save, the restore and, if nothing
 else is in it, the stack frame are not needed. The C compiler does that job
 again for the host's registers.
 
+Most calls name the function they go to. Then the arguments need not go
+through the context either: such a function is written as q_XXXXXXXX, which
+takes the registers it reads as parameters and returns the one its callers
+read, and x_XXXXXXXX is the way into it from the table of functions.
+What a register is needed for is kept apart: "s" is read for certain, "w"
+perhaps, by a function known only at run time, and "p" is read for certain by
+this function or by one that it hands it on to.
+(The idea of doing this to the whole program is from SonWauWau's port to the
+New 3DS, https://github.com/SonWauWau/nsmbw-new-3ds.)
+
 Bits: 0-31 r, 32-63 f (first half), 64-95 ps1 (second half), 96 lr, 97 ctr.
 """
 import re
@@ -39,9 +49,17 @@ VOL = _bits((0, 0), (3, 12), (32, 45), (64, 77), (LR, CTR))
 NV = _bits((1, 2), (13, 31), (46, 63))     # a callee gives them back unchanged
 PNV = _bits((78, 95))                      # second halves of f14-f31
 ALL = VOL | NV | PNV
-RET = _bits((3, 4), (33, 33), (65, 65))    # what a call may return
+R3, R4, F1, P1 = 1 << 3, 1 << 4, 1 << 33, 1 << 65
+RET = R3 | R4 | F1 | P1                    # what a call may return
 ARGS = R1 | _bits((3, 10), (33, 40))       # what a call may be given
+FIRST = _bits((32, 63))
+FARGS = _bits((33, 40), (65, 72))
+PARAMS = _bits((3, 10)) | FARGS
+INTS = 4                                   # what travels in the ARM's registers
+FLOATS = 8
 
+RET_TYPES = {0: "void", R3: "uint32_t", R3 | R4: "uint64_t", F1: "double", F1 | P1: "rt_pair"}
+NAMED = re.compile(r"\bx_[0-9A-F]{8}\(c\);")
 TOKEN = re.compile(r"\bc->(?:r\[(\d+)\]|f\[(\d+)\]\.(d|u)|ps1\[(\d+)\]|(lr|ctr)\b)")
 ASSIGN = re.compile(r"\s*=(?!=)\s*")
 # calls in a statement that do nothing but compute
@@ -97,6 +115,21 @@ def use_def(text):
     return use, d
 
 
+def both(d):
+    """fmr moves the first half alone, and nobody passes the second one on by
+    itself: with a new first half, the old second one is not meant."""
+    return d | (d & FIRST) << 32
+
+
+class World:
+    """What holds for every function known only at run time."""
+    __slots__ = ("args", "need")
+
+    def __init__(self):
+        self.args = ARGS                   # and second halves, if one of them reads any
+        self.need = R3 | F1                # and r4 and ps1[1], if a caller reads them
+
+
 def _list(m):
     b = 0
     while m:
@@ -110,7 +143,7 @@ class Regs:
     """What is known of the register use of one function."""
     __slots__ = ("body", "plain", "use", "dfn", "pure", "drop", "managed", "balanced", "frameless",
                  "s_in", "w_in", "ret_need", "clob", "after_s", "after_w", "adjust", "flushed", "dirty",
-                 "lost", "r1def", "mdef")
+                 "lost", "r1def", "mdef", "taken", "world", "p_in", "p_ret", "odd", "wrote", "bare", "gives", "params", "ret", "fast")
 
     def __init__(self, body, plain):
         self.body = body
@@ -119,6 +152,12 @@ class Regs:
         self.ret_need = 0
         self.s_in = self.w_in = 0
         self.lost = 0
+        self.p_in = self.p_ret = self.odd = 0
+        self.params, self.ret, self.fast = (), 0, False
+        self.taken, self.world = True, World()
+        self.wrote = 0
+        self.gives = RET
+        self.bare = set()
         self.mdef = VOL
         self.drop = set()
         for k, it in enumerate(body.items):
@@ -138,7 +177,25 @@ class Regs:
             self.use.append(u)
             self.dfn.append(d)
             self.pure.append(pure)
+            if it[0] == "code" and it[2] in ("call", "tail") and self._no_floats(k):
+                self.bare.add(k)
+        for d in self.dfn:
+            self.wrote |= d
         self._frame()
+
+    def _no_floats(self, k):
+        """Is it a call with a variable list of arguments, and none in f1-f8?
+        The caller says so in bit 6 of the condition register, right before."""
+        items = self.body.items
+        for j in range(k - 1, max(k - 40, -1), -1):
+            it = items[j]
+            if it[0] == "set":
+                for bit, expr in it[1]:
+                    if bit == 6:
+                        return expr == "0"
+            elif it[0] == "label" or it[2] is not None:
+                return False
+        return False
 
     # ------------------------------------------------------------- the frame
     def _frame(self):
@@ -316,21 +373,33 @@ class Regs:
         st.update(new)
 
     # --------------------------------------------------------------- liveness
-    def callee(self, arg, regs, wrapped):
+    def callee(self, arg, regs, wrapped, k=None):
         """(read, read as an argument, changed for good) by a call. An
         argument is never older than the call before: by the calling
         convention nothing else survives in a volatile register."""
         t = regs.get(arg)
         if t is None:
-            return 0, ARGS, 0
-        w = t.w_in | t.s_in & VOL
-        if arg in wrapped:
-            w |= ARGS
-        return t.s_in & ~VOL, w, t.clob
+            w = self.world.args if arg is None else ARGS
+        else:
+            w = t.w_in | t.s_in & VOL
+            if arg in wrapped:
+                w |= ARGS
+        if k in self.bare:
+            w &= ~FARGS
+        return (t.s_in & ~VOL, w, t.clob) if t else (0, w, 0)
 
     def at_return(self):
         """What a caller may read when this function is done."""
-        return (RET | self.ret_need) & ~self.managed | self.clob | (R1 if self.r1def else 0)
+        return (self.result() & ~self.through()) & ~self.managed | self.clob | (R1 if self.r1def else 0)
+
+    def result(self):
+        return (self.ret_need | (self.world.need if self.taken else 0)) & (self.gives | ~RET)
+
+    def through(self):
+        """What an unknown caller may read on return and this function never
+        writes: if it is a result, it is that of the last function called
+        from here, and in the context already."""
+        return self.world.need & ~self.ret_need & ~self.wrote if self.taken else 0
 
     def must_define(self, regs, wrapped):
         """Volatile registers written on every way to a return."""
@@ -382,12 +451,12 @@ class Regs:
                     if flow == "ret":
                         s |= leave
                     elif flow == "tail":
-                        cs, cw, _ = self.callee(it[3][0], regs, wrapped)
+                        cs, cw, _ = self.callee(it[3][0], regs, wrapped, k)
                         s |= leave | cs
                         w |= cw
                     elif flow == "call":
                         as_[k], aw[k] = s, w
-                        cs, cw, _ = self.callee(it[3], regs, wrapped)
+                        cs, cw, _ = self.callee(it[3], regs, wrapped, k)
                         # what the callee writes is not from before it; the
                         # rest may be, if it leaves it alone
                         s &= ~self.defines(it[3], regs, wrapped)
@@ -398,7 +467,7 @@ class Regs:
                         as_[k], aw[k] = s, w
                     if not (self.pure[k] and not dfn[k] & (s | w)):
                         s = s & ~dfn[k] | use[k]
-                        w &= ~dfn[k]
+                        w &= ~both(dfn[k])
                 else:
                     as_[k], aw[k] = s, w
                     s |= use[k]
@@ -408,15 +477,94 @@ class Regs:
         self.s_in = bs[0] & ~(self.managed & (NV | PNV))
         self.w_in = bw[0] & ~self.managed
         self.lost = 0
+        last = self.last_calls() if self.through() else ()
         for k, it in enumerate(items):
             if it[0] == "code" and it[2] in ("call", "tail"):
                 t = it[3] if it[2] == "call" else it[3][0]
-                late = as_[k] & (VOL | PNV) & ~RET if it[2] == "call" else self.ret_need
+                late = (as_[k] | self.handed(aw[k], regs.get(t))) & (VOL | PNV) if it[2] == "call" else self.result() & (VOL | PNV)
+                if k in last:
+                    late |= self.through()
                 if late:
                     if t in regs:
                         need(t, late)
-                    elif it[2] == "call":
-                        self.lost |= late & VOL
+                    else:
+                        self.lost |= late & VOL & ~RET if it[2] == "call" else 0
+
+    def last_calls(self):
+        """The calls after which a return is reached without another one."""
+        items, succ = self.body.items, self.body.succ
+        near = [False] * (len(items) + 1)
+        changed = True
+        while changed:
+            changed = False
+            for k in range(len(items) - 1, -1, -1):
+                flow = items[k][2] if items[k][0] == "code" else None
+                v = flow == "ret" or flow not in ("call", "tail") and any(near[x] for x in succ[k]) or \
+                    flow == "tail" and items[k][3][1] and near[k + 1]
+                if v != near[k]:
+                    near[k] = v
+                    changed = True
+        return {k for k, it in enumerate(items) if it[0] == "code" and it[2] == "call" and near[k + 1]}
+
+    @staticmethod
+    def handed(w, t):
+        """Of what is perhaps read after a call to t, what t may have returned.
+        r4 is the low half of a 64-bit result: some call of t makes use of it."""
+        return w & (RET if t is None or t.p_ret & R4 else RET & ~R4)
+
+    def convention(self):
+        """How the q_ form takes and gives registers."""
+        p = self.p_in & (self.s_in | self.w_in)
+        ints = [b for b in range(3, 11) if p >> b & 1][:INTS]
+        if p & R1 and len(ints) < INTS:
+            ints.append(1)
+        floats = [b for i in range(1, 9) for b in (32 + i, 64 + i) if p >> b & 1][:FLOATS]
+        self.params = tuple(ints + floats)
+        r = self.p_ret & ~self.managed
+        self.ret = r & (R3 | R4) if r & R3 else r & (F1 | P1) if r & F1 else 0
+        self.fast = bool(self.params or self.ret)
+
+    def pbits(self):
+        m = 0
+        for b in self.params:
+            m |= 1 << b
+        return m
+
+    def signature(self, addr):
+        args = ", ".join(f"{'double' if 32 <= b < 96 else 'uint32_t'} {var(b)}" for b in self.params)
+        return f"{RET_TYPES[self.ret]} q_{addr:08X}({'RT_CTX_ ' + args if args else 'RT_CTX'})"
+
+    def call(self, addr, args):
+        """args: the C text of each parameter."""
+        return f"q_{addr:08X}({'RT_C_ ' + ', '.join(args) if args else 'RT_C'});"
+
+    def door(self, addr):
+        """x_XXXXXXXX: from the context to the parameters and back."""
+        call = self.call(addr, [ctx(b) for b in self.params])
+        return [f"void x_{addr:08X}(RT_CTX) {{", "\t" + self.take(call, self.ret, ctx), "}", ""]
+
+    def take(self, call, want, name):
+        """A call, and its result where it is wanted."""
+        want &= self.ret
+        if not want:
+            return call
+        if self.ret == R3 | R4:
+            return "{ uint64_t t = " + call + "".join(
+                f" {name(b)} = (uint32_t){'t' if b == 3 else '(t >> 32)'};" for b in _list(want)) + " }"
+        if self.ret == F1 | P1:
+            return "{ rt_pair t = " + call + "".join(
+                f" {name(b)} = t.{'a' if b == 33 else 'b'};" for b in _list(want)) + " }"
+        return f"{name(3 if self.ret == R3 else 33)} = {call}"
+
+    def give(self, name):
+        """The return statement of the q_ form."""
+        if not self.ret:
+            return "return;"
+        if self.ret == R3 | R4:
+            return f"return (uint64_t){name(4)} << 32 | {name(3)};"
+        if self.ret == F1 | P1:
+            return f"return (rt_pair){{{name(33)}, {name(65)}}};"
+        return f"return {name(3 if self.ret == R3 else 33)};"
 
     # ----------------------------------------------------------------- output
     def finish(self, regs, wrapped):
@@ -427,6 +575,11 @@ class Regs:
             return []
         # registers whose variable may be newer than the context
         dirty = [0] * (n + 1)
+        given = self.pbits() if self.fast else 0
+        dirty[0] = given
+        ret = self.ret if self.fast else 0
+        passed = 0
+        old = [0] * (n + 1)                # variables a call has spoiled since
         seen = [False] * (n + 1)
         seen[0] = True
         todo = [0]
@@ -437,33 +590,52 @@ class Regs:
             if k >= n:
                 continue
             d = dirty[k]
+            o = old[k]
             it = items[k]
             live = self.after_s[k] | self.after_w[k]
             if it[0] == "code":
                 flow = it[2]
                 if flow == "call":
-                    cs, cw, clob = self.callee(it[3], regs, wrapped)
-                    if it[3] in regs:
-                        clob |= regs[it[3]].clob_p()
-                    back = (self.after_s[k] | self.after_w[k] & RET) & VOL | live & clob
-                    out = d & (cs | cw | back & ~self.defines(it[3], regs, wrapped))
+                    cs, cw, clob = self.callee(it[3], regs, wrapped, k)
+                    t = regs.get(it[3])
+                    if t:
+                        clob |= t.clob_p()
+                    back = (self.after_s[k] | self.handed(self.after_w[k], t)) & VOL | live & clob
+                    by_hand = result = kept = 0
+                    if t and it[3] not in wrapped:
+                        kept = RET & ~t.gives      # not touched, or nothing one could want
+                        back &= ~kept
+                    if t and t.fast:
+                        by_hand = t.pbits()
+                        result = back & t.ret
+                        passed |= by_hand & R1
+                    back &= ~result
+                    out = d & ((cs | cw) & ~by_hand | back & ~by_hand & ~self.defines(it[3], regs, wrapped))
                     lent |= clob
                     plan[k] = plan.get(k, (0, 0))[0] | out, back
-                    d &= ~(out | VOL | back)
+                    d = d & ~(out | VOL & ~kept | back) | result
+                    o = (o | VOL & ~kept) & ~(back | result)
                 elif flow == "poll":
                     plan[k] = plan.get(k, (0, 0))[0] | d & R1, 0
                     d &= ~R1
                 elif flow in ("ret", "tail"):
-                    out = self.at_return()
+                    out = self.at_return() & ~ret
                     if flow == "tail":
-                        cs, cw, _ = self.callee(it[3][0], regs, wrapped)
-                        out |= cs | cw
+                        cs, cw, _ = self.callee(it[3][0], regs, wrapped, k)
+                        t = regs.get(it[3][0])
+                        if t and t.fast:
+                            passed |= t.pbits() & R1
+                            out |= (cs | cw) & ~t.pbits()
+                        else:
+                            out |= cs | cw | ret & ~self.defines(it[3][0], regs, wrapped)
                     plan[k] = plan.get(k, (0, 0))[0] | d & out, 0
                 d |= self.dfn[k] & live
+                o &= ~self.dfn[k]
             for s in succ[k]:
                 new = dirty[s] | d
-                if new != dirty[s] or not seen[s]:
+                if new != dirty[s] or o & ~old[s] or not seen[s]:
                     dirty[s] = new
+                    old[s] |= o
                     seen[s] = True
                     todo.append(s)
         flushed = 0
@@ -472,7 +644,7 @@ class Regs:
                 flushed |= out
         # registers of ours that a callee is shown: put the caller's back
         lend = (flushed | lent) & self.managed & (NV | PNV)
-        r1_out = self.balanced and self.r1def and flushed & R1
+        r1_out = self.balanced and self.r1def and (flushed | passed) & R1
         used = 0
         entry = self.after_in()
         for k, it in enumerate(items):
@@ -502,6 +674,39 @@ class Regs:
                 text = rewrite(text)
             pre = post = ""
             out, back = plan.get(k, (0, 0))
+            to = regs.get(arg if flow == "call" else arg[0]) if flow in ("call", "tail") else None
+            if to and to.fast:
+                gone = old[k] & to.pbits()
+                self.odd += gone.bit_count()
+                call = to.call(arg if flow == "call" else arg[0],
+                               [ctx(b) if gone >> b & 1 else var(b) for b in to.params])
+                used |= to.pbits() & ~gone
+            if flow == "call" and to and to.fast:
+                want = (self.after_s[k] | self.handed(self.after_w[k], to)) & to.ret
+                used |= want
+                call = to.take(call, want, var)
+                text, count = NAMED.subn(lambda m: call, text)
+                assert count == 1, text
+            elif flow == "tail" and to and to.fast:
+                if ret and ret == to.ret:
+                    call = "return " + call
+                    text = text.replace(" return;", "")
+                else:
+                    # to the context what this one does not return itself
+                    name = lambda b: var(b) if ret >> b & 1 else ctx(b)
+                    call = to.take(call, (self.at_return() | ret) & to.ret, name)
+                    used |= ret & to.ret
+                    if ret:
+                        call += " " + self.give(lambda b: var(b) if to.ret >> b & 1 else ctx(b))
+                        text = text.replace(" return;", "")
+                text, count = NAMED.subn(lambda m: call, text)
+                assert count == 1, text
+            elif flow == "tail" and ret:
+                give = self.give(ctx)
+                text = text.replace("return;", give) if "return;" in text else f"{text} {give}"
+            elif flow == "ret" and ret:
+                used |= ret
+                text = text.replace("return;", self.give(var))
             if flow in ("ret", "tail"):
                 if self.balanced:
                     out &= ~R1
@@ -519,7 +724,8 @@ class Regs:
             items[k] = ("code", pre + text + post, flow, arg)
         decls = []
         for kind, name in ((0, "uint32_t"), (32, "double"), (64, "double"), (96, "uint32_t")):
-            v = [f"{var(b)} = {ctx(b) if entry >> b & 1 else '0'}" for b in _list(used & _bits((kind, kind + 31)))]
+            v = [f"{var(b)} = {ctx(b) if entry >> b & 1 else '0'}"
+                 for b in _list(used & ~given & _bits((kind, kind + 31)))]
             v += [f"h{var(b)} = {ctx(b)}" for b in _list(lend & _bits((kind, kind + 31)))]
             if v:
                 decls.append(f"\t{name} {', '.join(v)};")
@@ -555,9 +761,186 @@ def rewrite(text):
     return "".join(out)
 
 
-def solve(bodies, plain=(), wrapped=()):
-    """bodies: address -> crflow.Body, after crflow.solve()."""
+def blocks(r):
+    """A function as basic blocks of what matters to parameters and results:
+    ([(registers read, written, flow, function, no floats passed)], next)."""
+    items, succ = r.body.items, r.body.succ
+    n = len(items)
+    first = {0}
+    for k in range(n):
+        if succ[k] != (k + 1,):
+            first.update(succ[k])
+            first.add(k + 1)
+    first = sorted(k for k in first if k < n)
+    index = {k: i for i, k in enumerate(first)}
+    out = []
+    for i, k in enumerate(first):
+        end = first[i + 1] if i + 1 < len(first) else n
+        seq = []
+        for j in range(k, end):
+            it = items[j]
+            flow = it[2] if it[0] == "code" and it[2] in ("call", "tail", "ret") else None
+            use, d = r.use[j] & (PARAMS | R1), r.dfn[j] & (PARAMS | R1)
+            if use or d or flow:
+                to = it[3] if flow == "call" else it[3][0] if flow == "tail" else None
+                seq.append((use, d, flow, to, j in r.bare))
+        out.append((seq, [index[s] for s in succ[end - 1] if s < n]))
+    seen, todo = set(), [0]
+    while todo:
+        i = todo.pop()
+        if i not in seen and i < len(out):
+            seen.add(i)
+            todo += out[i][1]
+    return [b if i in seen else ([], []) for i, b in enumerate(out)]
+
+
+def by_hand(regs, callers, wrapped, world):
+    """Finds the arguments that are really read, p_in, and the results that
+    are really used, p_ret. Values that only pass through do not count: with
+    them, any f1 left over from some computation would be a result that half
+    of the game hands on."""
+    flows = {a: blocks(r) for a, r in regs.items()}
+    known = {a for a in regs if a not in wrapped}
+
+    def rounds(step):
+        todo = set(regs)
+        while todo:
+            again = set()
+            for a in sorted(todo):
+                if step(a, again):
+                    again |= callers.get(a, set())
+            todo = again
+
+    # may a function leave something new in r3, r4, f1 for its caller?
+    for a in known:
+        regs[a].gives = RET if regs[a].plain else 0
+    def supply(a, again):
+        bb = flows[a]
+        state = [None] * len(bb)
+        state[0] = out = 0
+        todo = [0]
+        while todo:
+            i = todo.pop()
+            d = state[i]
+            for _, w, flow, to, _ in bb[i][0]:
+                d |= w
+                if flow in ("call", "tail"):
+                    d = regs[to].gives if to in known else RET
+                if flow in ("ret", "tail"):
+                    out |= d
+            for s in bb[i][1]:
+                if state[s] is None or d & ~state[s]:
+                    state[s] = d | (state[s] or 0)
+                    todo.append(s)
+        r = regs[a]
+        old = r.gives
+        if not r.plain:
+            r.gives = out & RET
+        return old != r.gives
+    rounds(supply)
+
+    def backward(a, reads, wanted, result):
+        """What is read before the function, going back from its returns."""
+        bb = flows[a]
+        start = [0] * len(bb)
+        changed = True
+        while changed:
+            changed = False
+            for i in range(len(bb) - 1, -1, -1):
+                p = 0
+                for s in bb[i][1]:
+                    p |= start[s]
+                for use, d, flow, to, bare in reversed(bb[i][0]):
+                    if flow == "ret":
+                        p |= result
+                    elif flow == "tail":
+                        p |= reads(to, bare)
+                        wanted(to, result)
+                    elif flow == "call":
+                        wanted(to, p)
+                        p = p & R1 | reads(to, bare)
+                    p = p & ~both(d) | use
+                if p != start[i]:
+                    start[i] = p
+                    changed = True
+        return start[0]
+
+    def demand(a, again):
+        def wanted(to, p):
+            p &= RET
+            if to in known:
+                p &= regs[to].gives & ~regs[to].p_ret
+                if p:
+                    regs[to].p_ret |= p
+                    again.add(to)
+
+        def reads(to, bare):
+            return regs[to].p_in & (~FARGS if bare else -1) if to in known else 0
+        r = regs[a]
+        old, r.p_in = r.p_in, backward(a, reads, wanted, r.p_ret) & worth[a]
+        return old != r.p_in
+    # with a variable list of arguments, f1-f8 are there now and then
+    worth = {a: ~FARGS if r.body.livein & crflow.VARARGS else -1 for a, r in regs.items()}
+    rounds(demand)
+
+    # A parameter is worth it where most callers have just made its value.
+    votes = {}
+    for a, r in regs.items():
+        bb = flows[a]
+        state = [None] * len(bb)
+        state[0] = 0
+        todo = [0]
+        while todo:
+            i = todo.pop()
+            gone = state[i]
+            for _, d, flow, to, _ in bb[i][0]:
+                gone &= ~d
+                if flow == "call":
+                    gone = PARAMS & ~(regs[to].p_ret if to in known else RET)
+            for s in bb[i][1]:
+                if state[s] is None or gone & ~state[s]:
+                    state[s] = gone | (state[s] or 0)
+                    todo.append(s)
+        for i, (seq, _) in enumerate(bb):
+            gone = state[i]
+            for _, d, flow, to, _ in seq:
+                gone &= ~d
+                if to in known:
+                    n = votes.setdefault(to, {})
+                    n[None] = n.get(None, 0) + 1
+                    for b in _list(gone & regs[to].p_in):
+                        n[b] = n.get(b, 0) + 1
+                if flow == "call":
+                    gone = PARAMS & ~(regs[to].p_ret if to in known else RET)
+    for to, n in votes.items():
+        for b, k in n.items():
+            if b is not None and 2 * k > n[None]:
+                worth[to] &= ~(1 << b)
+    for r in regs.values():
+        r.p_in = r.p_ret = 0
+    rounds(demand)
+
+    # The functions that nobody names. r4 of their result (the low half of 64
+    # bits) and the second half of f1 count where the caller itself reads them.
+    def from_unknown(to, p):
+        if to is None:
+            world.need |= p & (R4 | P1)
+    halves = PARAMS & ~ARGS
+    for a, r in regs.items():
+        if None in r.body.calls:
+            backward(a, lambda to, bare: 0, from_unknown, 0)
+        if r.taken and r.p_in & halves != halves:       # all eight: saves the context, never called so
+            world.args |= r.p_in & PARAMS
+
+
+def solve(bodies, plain=(), wrapped=(), taken=None):
+    """bodies: address -> crflow.Body, after crflow.solve(). taken: the
+    functions something may call without naming them; None: any of them."""
     regs = {a: Regs(b, a in plain or b.in_memory) for a, b in bodies.items()}
+    world = World()
+    for a, r in regs.items():
+        r.world = world
+        r.taken = taken is None or a in taken
     callers = {}
     for a, b in bodies.items():
         for t in b.calls + b.tails:
@@ -585,6 +968,8 @@ def solve(bodies, plain=(), wrapped=()):
                 regs[a].mdef = m
                 again |= callers.get(a, set())
         todo = again
+
+    by_hand(regs, callers, wrapped, world)
     todo = set(regs)
     while todo:
         again = set()
@@ -600,4 +985,7 @@ def solve(bodies, plain=(), wrapped=()):
             if (r.s_in, r.w_in) != old:
                 again |= callers.get(a, set())
         todo = again
+    for a, r in regs.items():
+        if a in callers and not r.plain and a not in wrapped:
+            r.convention()
     return regs

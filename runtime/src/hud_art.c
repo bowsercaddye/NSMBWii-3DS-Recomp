@@ -1,12 +1,11 @@
-/* The pictures of the lower screen.
+/* The pictures of the lower screen, laid out as in New Super Mario Bros. 2.
  *
- * Everything drawn comes from the player's own disc: the backgrounds of the
- * courses (hud_scene.c), the icons and frames of the game's own windows, and
- * its fonts. Only the arrangement is the port's.
+ * The icons, the letters and the scenery (hud_scene.c) come from the player's
+ * own disc; the paper, the frames and the bars are drawn here.
  *
- * The scenery alone is kept (s_back): a course of the same place as the page
- * before is there at once. Over a copy of it goes the rest, drawn again only
- * where it changed, so most pictures of the game cost nothing here. */
+ * What stands still on a page is kept (s_back). Over a copy of it goes the
+ * rest, drawn again only where it changed, so most pictures of the game cost
+ * nothing here. */
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -18,17 +17,20 @@
 #define BIG_H 32
 #define SMALL_W 18
 #define SMALL_H 19
+#define NUM_W 24                          /* the figures of the big font, at 3/8 */
+#define NUM_H 24
 #define BIG_FROM ' '                      /* up to '_' */
 #define BIG_N 64
 #define SMALL_N 95
 
-enum { I_COIN = POWERS, I_STAR, I_NO_STAR, I_FLAG, I_GHOST, I_TOWER, I_CASTLE, I_SHIP, I_CANNON,
-       I_WHO, I_SLOT = I_WHO + 4, I_BUTTON, ICONS };
+enum { I_COIN = POWERS, I_STAR, I_GOAL, I_FLAG, I_GHOST, I_TOWER, I_CASTLE, I_SHIP, I_CANNON,
+       I_WHO, I_BUTTON = I_WHO + 4, ICONS };
 
 static int s_ready;                       /* 1 once hud_art_load has worked */
 static uint16_t *s_back, *s_screen;
 static uint8_t *s_big, *s_small;          /* alpha, then brightness: 4 bits each */
 static uint8_t s_big_w[BIG_N], s_small_w[SMALL_N];
+static uint8_t s_num[10 * NUM_W * NUM_H];
 static Tex s_icon[ICONS];
 
 /* A letter made smaller: every pixel is the mean of the ones it covers. */
@@ -71,6 +73,9 @@ static int load_big(DiscFile f)
             return free(raw), 0;
         untile8(raw, 64, 64, raw + 4096);
         shrink(raw + 4096 + 64 + 1, 60, 63, 64, s_big + i * BIG_W * BIG_H, BIG_W, BIG_H, 1, 2);
+        int d = i + BIG_FROM - '0';
+        if (d >= 0 && d < 10)
+            shrink(raw + 4096 + 64 + 1, 60, 63, 64, s_num + d * NUM_W * NUM_H, NUM_W, NUM_H, 3, 8);
     }
     free(raw);
     return 1;
@@ -151,11 +156,10 @@ int hud_art_load(void)
         {POWER_SUPER, 64, 64, "stockItem.arc", "im_kinoko_02.tpl"}, {POWER_FIRE, 64, 64, "stockItem.arc", "im_fireFlower_02.tpl"},
         {POWER_MINI, 64, 64, "stockItem.arc", "im_mameKinoko_02.tpl"}, {POWER_PROPELLER, 64, 64, "stockItem.arc", "im_propeller_02.tpl"},
         {POWER_PENGUIN, 64, 64, "stockItem.arc", "im_penguin_02.tpl"}, {POWER_ICE, 64, 64, "stockItem.arc", "im_iceFlower_02.tpl"},
-        {I_COIN, 30, 30, "gameScene.arc", "im_coin_01.tpl"}, {I_STAR, 30, 30, "gameScene.arc", "im_collectionCoin_01.tpl"},
-        {I_NO_STAR, 30, 30, "gameScene.arc", "im_collectionOff_00.tpl"}, {I_FLAG, 25, 18, "corseSelectUIGuide.arc", "im_middleFlagSkull_05.tpl"},
+        {I_COIN, 30, 30, "gameScene.arc", "im_coin_01.tpl"}, {I_STAR, 36, 36, "gameScene.arc", "im_collectionCoin_01.tpl"},
+        {I_GOAL, 26, 26, "miniGameWire.arc", "im_koopaMark_00.tpl"}, {I_FLAG, 25, 18, "corseSelectUIGuide.arc", "im_middleFlagSkull_05.tpl"},
         {I_WHO, 34, 34, "gameScene.arc", "im_marioIcon_01.tpl"}, {I_WHO + 1, 30, 36, "gameScene.arc", "im_luijiIcon_01.tpl"},
         {I_WHO + 2, 34, 34, "gameScene.arc", "im_kinopioIcon_Blue_01.tpl"}, {I_WHO + 3, 34, 34, "gameScene.arc", "im_kinopioIcon_Yellow_01.tpl"},
-        {I_SLOT, HUD_ITEM_W, HUD_ITEM_W, "MultiCourseSelectContents.arc", "im_graButton_110_120_00.tpl"},
         {I_BUTTON, 84, 28, "fileSelectPlayer.arc", "im_graButton_350_120_00.tpl"},
     };
     s_back = malloc(HUD_W * HUD_H * 2);
@@ -220,23 +224,85 @@ static void box(int x, int y, int w, int h, int r, uint16_t color, uint32_t a)
         }
 }
 
-static int letters(int x, int y, const char *s, uint16_t color, const uint8_t *font, const uint8_t *wide, int n, int gw, int gh)
+/* 24 bits of colour on a screen of 16: the rest is spread over the neighbours */
+static uint16_t fine(int x, int y, uint32_t c)
 {
-    uint32_t cr = color >> 11, cg = color >> 5 & 63, cb = color & 31;
+    static const uint8_t k[16] = {0, 4, 1, 5, 6, 2, 7, 3, 1, 5, 0, 4, 7, 3, 6, 2};
+    uint32_t d = k[(y & 3) * 4 + (x & 3)], r = (c >> 16) + d, g = (c >> 8 & 255) + d, b = (c & 255) + d;
+    r = r > 255 ? 31 : r >> 3;
+    g = g > 255 ? 31 : g >> 3;
+    b = b > 255 ? 31 : b >> 3;
+    return (uint16_t)(r << 11 | g << 6 | (g >> 4) << 5 | b);
+}
+
+static uint32_t between(uint32_t c, uint32_t d, int i, int n)      /* 0xRRGGBB */
+{
+    uint32_t r = 0;
+    for (int k = 0; k < 24; k += 8)
+        r |= (uint32_t)((int)(c >> k & 255) + ((int)(d >> k & 255) - (int)(c >> k & 255)) * i / n) << k;
+    return r;
+}
+
+/* round corners, and from one colour above to another below */
+static void plate(int x, int y, int w, int h, int r, uint32_t top, uint32_t low)
+{
+    for (int j = 0; j < h; j++) {
+        uint32_t c = between(top, low, j, h);
+        for (int i = 0; i < w; i++) {
+            int cx = i < r ? r - i : i >= w - r ? i - (w - r) + 1 : 0, cy = j < r ? r - j : j >= h - r ? j - (h - r) + 1 : 0;
+            dot(x + i, y + j, fine(x + i, y + j, c), cx && cy ? inside(2 * cx - 1, 2 * cy - 1, 2 * r) : 32);
+        }
+    }
+}
+
+/* `low`: the colour at the foot of the letters */
+static int letters2(int x, int y, const char *s, uint16_t color, uint16_t low, const uint8_t *font, const uint8_t *wide, int n, int gw, int gh)
+{
     for (; *s; s++) {
         int g = *s - ' ';
         if (g < 0 || g >= n)
             continue;
         if (font)
-            for (int v = 0; v < gh; v++)
+            for (int v = 0; v < gh; v++) {
+                uint16_t c = low == color ? color : mix(color, low, (uint32_t)(v * 32 / gh));
+                uint32_t cr = c >> 11, cg = c >> 5 & 63, cb = c & 31;
                 for (int u = 0; u < gw; u++) {
                     uint32_t p = font[(g * gh + v) * gw + u], i = p & 15;
                     if (p >> 4)
                         dot(x + u, y + v, (uint16_t)(cr * i / 15 << 11 | cg * i / 15 << 5 | cb * i / 15), ((p >> 4) * 32 + 7) / 15);
                 }
+            }
         x += wide[g];
     }
     return x;
+}
+
+static int letters(int x, int y, const char *s, uint16_t color, const uint8_t *font, const uint8_t *wide, int n, int gw, int gh)
+{
+    return letters2(x, y, s, color, color, font, wide, n, gw, gh);
+}
+
+/* the small letters without their edge */
+static void plain(int x, int y, const char *s, uint16_t color)
+{
+    for (; *s; s++) {
+        const uint8_t *g = s_small + (*s - ' ') * SMALL_W * SMALL_H;
+        for (int i = 0; i < SMALL_W * SMALL_H; i++)
+            dot(x + i % SMALL_W, y + i / SMALL_W, color, ((uint32_t)(g[i] >> 4) * (g[i] & 15) * 32 + 112) / 225);
+        x += s_small_w[*s - ' '];
+    }
+}
+
+/* n figures, `step` apart */
+static void figures(int x, int y, int value, int n, int step)
+{
+    for (int i = n - 1; i >= 0; i--, value /= 10) {
+        const uint8_t *g = s_num + value % 10 * NUM_W * NUM_H;
+        int at = x + i * step + (step - s_big_w[value % 10 + '0' - BIG_FROM] * 3 / 4) / 2;
+        for (int k = 0; k < NUM_W * NUM_H; k++)
+            if (g[k] >> 4)
+                dot(at + k % NUM_W, y + k / NUM_W, mix(BLACK, WHITE, ((g[k] & 15) * 32u + 7) / 15), ((g[k] >> 4) * 32u + 7) / 15);
+    }
 }
 
 static int big(int x, int y, const char *s, uint16_t color) { return letters(x, y, s, color, s_big, s_big_w, BIG_N, BIG_W, BIG_H); }
@@ -274,27 +340,122 @@ static void times(int x, int y)
 
 /* -------------------------------------------------------------- pages */
 
-#define TRACK_L 32                        /* the line that stands for the course */
-#define TRACK_R 288
-#define TRACK_Y 60
-#define TRACK_AT(k) (TRACK_L + (TRACK_R - TRACK_L) * (k) / 1000)
-#define ROW_Y 203                         /* lives, star coins under the box, coins up to the other margin */
 #define MARGIN 8
+#define HEAD_H 39                         /* the strip with the name and the lives */
+#define TRACK_L 42                        /* the line that stands for the course: from here */
+#define TRACK_R 276                       /* to here, in the middle of its bar */
+#define TRACK_Y 69
+#define TRACK_AT(k) (TRACK_L + (TRACK_R - 24 - TRACK_L) * (k) / 1000)
+#define STAR_X(i) (45 + 52 * (i))         /* the star coins */
+#define STAR_Y 118
+#define SCORE_X 20
+#define SCORE_Y 166
+#define SCORE_W 157
+#define SCORE_H 33
+#define FOOT_Y 209
+#define BEST_X 100
+#define BEST_W 124
+#define VIEW_X 19                         /* on the map: the world's scenery */
+#define VIEW_Y 54
+#define VIEW_W 152
+#define VIEW_H 80
+#define ITEM_AT(v) ((v)->page == HUD_MAP ? 70 : HUD_ITEM_Y)
 
 static uint16_t s_accent;                 /* the colour of the page drawn last: the menu takes it too */
 
 static void centre(int y, const char *t, uint16_t color) { small((HUD_W - small_wide(t)) / 2, y, t, color); }
 
+/* The scenery out of focus and a little darker below, so that what is in front
+ * of it stands out. Twice the mean of five pixels, in both directions; what a
+ * colour of 16 bits cannot hold is spread over the neighbours. */
+static void soften(uint16_t *p)
+{
+    static uint16_t line[HUD_W + 4];
+    for (int pass = 0; pass < 4; pass++) {
+        int along = pass & 1, n = along ? HUD_H : HUD_W, lines = along ? HUD_W : HUD_H, step = along ? 1 : HUD_H, next = along ? HUD_H : 1;
+        for (int l = 0; l < lines; l++) {
+            uint16_t *q = p + l * next;
+            for (int i = 0; i < n + 4; i++)
+                line[i] = q[(i < 2 ? 0 : i > n + 1 ? n - 1 : i - 2) * step];
+            uint32_t rb = 0, g = 0;
+            for (int i = 0; i < 4; i++)
+                rb += (line[i] & 0xF800u) << 5 | (line[i] & 31), g += line[i] >> 5 & 63;
+            for (int i = 0; i < n; i++) {
+                rb += (line[i + 4] & 0xF800u) << 5 | (line[i + 4] & 31);
+                g += line[i + 4] >> 5 & 63;
+                uint32_t up = (uint32_t)(i * 2 + l) % 5;
+                q[i * step] = (uint16_t)(((rb >> 16) + up) / 5 << 11 | (g + up) / 5 << 5 | ((rb & 0xFFFF) + up) / 5);
+                rb -= (line[i] & 0xF800u) << 5 | (line[i] & 31);
+                g -= line[i] >> 5 & 63;
+            }
+        }
+    }
+    shade(p, 0, 150, HUD_W, HUD_H - 150, BLACK, BLACK, 0, 11);
+}
+
+/* white paper with stripes, a strip across the top and a bar along the foot */
+static void paper(void)
+{
+    for (int x = 0; x < HUD_W; x++)
+        for (int y = 0; y < HUD_H; y++) {
+            int s = (2 * x + y) % 16, v = s < 7 ? 255 : s == 7 || s == 15 ? 249 : 243, e = x < HUD_W - 1 - x ? x : HUD_W - 1 - x;
+            if (y >= HEAD_H)              /* the shadow of the strip, and of the edges */
+                v -= (y < HEAD_H + 7 ? 5 * (HEAD_H + 7 - y) : 0) + (e < 7 ? 2 * (7 - e) : 0);
+            else if (y >= HEAD_H - 2)
+                v = 228;
+            s_to[x * HUD_H + HUD_H - 1 - y] = fine(x, y, (uint32_t)v * 0x010101u);
+        }
+    plate(0, FOOT_Y - 1, HUD_W, 60, 22, 0xDCDCE0, 0xDCDCE0);
+    plate(0, FOOT_Y, HUD_W, 60, 22, 0xC2C2C8, 0x9A9AA2);
+}
+
+/* a hole in a raised frame */
+static void frame_of(int x, int y, int w, int h, int r, int e, uint32_t floor)
+{
+    plate(x - 1, y, w + 2, h + 2, r + 1, 0xE4E4E8, 0xCFCFD5);
+    plate(x, y, w, h, r, 0xC6C6CC, 0xAEAEB6);
+    plate(x + 1, y + 1, w - 2, h - 2, r - 1, 0xEFEFF2, 0xC4C4CB);
+    plate(x + e, y + e, w - 2 * e, h - 2 * e, r - e + 2, 0xACACB4, 0xDDDDE2);
+    plate(x + e + 1, y + e + 2, w - 2 * e - 2, h - 2 * e - 3, r - e + 1, floor, floor);
+}
+
+static void circle(int x, int y, int r, uint32_t top, uint32_t low) { plate(x - r, y - r, 2 * r, 2 * r, r, top, low); }
+
+/* the scenery of the world, small: read from the disc when it is another one */
+static void view(int scene)
+{
+    static uint16_t kept[VIEW_W * VIEW_H];
+    static int of = -1;
+    if (of != scene) {
+        of = scene;
+        scene_draw(s_screen, scene);      /* it is drawn over next */
+        enum { SKIP = HUD_H - HUD_W * VIEW_H / VIEW_W - 14 };
+        for (int x = 0; x < VIEW_W; x++)
+            for (int y = 0; y < VIEW_H; y++) {
+                uint32_t r = 0, g = 0, b = 0;
+                for (int k = 0; k < 4; k++) {
+                    int u = (2 * x + (k & 1)) * HUD_W / (2 * VIEW_W), v = SKIP + (2 * y + (k >> 1)) * HUD_W / (2 * VIEW_W);
+                    uint16_t p = s_screen[u * HUD_H + HUD_H - 1 - v];
+                    r += p >> 11, g += p >> 5 & 63, b += p & 31;
+                }
+                kept[x * VIEW_H + y] = (uint16_t)(r / 4 << 11 | g / 4 << 5 | b / 4);
+            }
+    }
+    for (int x = 0; x < VIEW_W; x++)
+        for (int y = 0; y < VIEW_H; y++) {
+            enum { R = 9 };
+            int cx = x < R ? R - x : x >= VIEW_W - R ? x - (VIEW_W - R) + 1 : 0, cy = y < R ? R - y : y >= VIEW_H - R ? y - (VIEW_H - R) + 1 : 0;
+            dot(VIEW_X + x, VIEW_Y + y, kept[x * VIEW_H + y], cx && cy ? inside(2 * cx - 1, 2 * cy - 1, 2 * R) : 32);
+        }
+}
+
 static void page(const HudView *v)
 {
-    static int scene = -1;
-    if (scene != v->scene) {
-        scene = v->scene;
-        s_accent = scene_accent(scene);
-        scene_draw(s_back, scene);
-    }
-    memcpy(s_screen, s_back, HUD_W * HUD_H * 2);
+    s_accent = scene_accent(v->scene);
+    s_to = s_back;
     if (v->page == HUD_TITLE) {
+        scene_draw(s_back, v->scene);
+        soften(s_back);
         Spot at = {0, 0, 0, 0, 34, 10, 252, 104, 0, 0, 32};
         tex_paint(s_to, "openingTitle.arc", "wiiMario_Title_logo_local_00.tpl", 0, &at, 1);
         centre(118, "for Nintendo 3DS", WHITE);
@@ -305,14 +466,55 @@ static void page(const HudView *v)
             centre(212, v->note, WHITE);
         return;
     }
+    paper();
     char t[24];
     int sign = v->page == HUD_COURSE ? kind_of(v->level) : 0;
     snprintf(t, sizeof t, v->page != HUD_COURSE ? "WORLD %d" : sign ? "WORLD %d-" : "WORLD %d-%d", v->world + 1, v->level + 1);
-    int x = big(MARGIN, 3, t, WHITE);
+    int x = letters2(12, 5, t, RGB(255, 246, 64), RGB(255, 176, 0), s_big, s_big_w, BIG_N, BIG_W, BIG_H);
     if (sign)
-        icon(x + 2, 3, 32, 32, sign, 0, 32);
+        icon(x + 2, 4, 32, 32, sign, 0, 32);
     int who = I_WHO + (v->who & 3);
-    icon(MARGIN + (34 - s_icon[who].w) / 2, ROW_Y + (34 - s_icon[who].h) / 2, s_icon[who].w, s_icon[who].h, who, 0, 32);
+    icon(236 - s_icon[who].w / 2, 19 - s_icon[who].h / 2, s_icon[who].w, s_icon[who].h, who, 0, 32);
+    times(262, 23);
+    if (v->page == HUD_MAP) {
+        frame_of(VIEW_X - 6, VIEW_Y - 6, VIEW_W + 12, VIEW_H + 12, 15, 5, 0xFFFFFF);
+        view(v->scene);
+        s_to = s_back;
+    } else {
+        /* the way through the course */
+        plate(13, TRACK_Y - 18, 294, 37, 18, 0xC0C0C6, 0xF2F2F5);
+        plate(14, TRACK_Y - 17, 292, 35, 17, 0xDCDCE0, 0xE6E6EA);
+        plate(17, TRACK_Y - 14, 286, 29, 14, 0xA9A9B1, 0xF4F4F7);
+        plate(18, TRACK_Y - 12, 284, 27, 13, 0xC9C9D0, 0xF1F1F5);
+        for (int i = TRACK_L; i < TRACK_R - 16; i += 18) {
+            circle(i, TRACK_Y, 3, 0xA8A8B0, 0xB4B4BC);
+            plate(i + 6, TRACK_Y - 1, 7, 2, 0, 0xBCBCC4, 0xBCBCC4);
+        }
+        if (v->track < 0 && sign == I_GHOST) {          /* it is for the player to find out */
+            circle(160, TRACK_Y, 18, 0xE0E0E5, 0xEAEAEE);
+            icon(144, TRACK_Y - 16, 32, 32, I_GHOST, 0, 32);
+        }
+        icon(TRACK_R - 1, TRACK_Y - 13, 26, 26, I_GOAL, RGB(232, 24, 16), 32);
+        plate(STAR_X(0), STAR_Y - 15, STAR_X(2) - STAR_X(0), 31, 0, 0xEDEBD6, 0xDAD7B8);
+        for (int i = 0; i < 3; i++) {
+            circle(STAR_X(i), STAR_Y, 22, 0xEFE9BC, 0xB9AF74);
+            circle(STAR_X(i), STAR_Y, 21, 0xE6DFA8, 0xC9BF85);
+            circle(STAR_X(i), STAR_Y, 17, 0xB5AF90, 0xF4F1E0);
+            circle(STAR_X(i), STAR_Y + 1, 16, 0xF6F5EE, 0xFFFFFF);
+        }
+    }
+    plate(SCORE_X + 22, SCORE_Y - 21, SCORE_W - 44, 30, 9, 0xBEBEC5, 0xBEBEC5);
+    plate(SCORE_X + 24, SCORE_Y - 19, SCORE_W - 48, 28, 8, 0xEEEEF1, 0xD0D0D6);
+    plain(SCORE_X + (SCORE_W - small_wide("Score")) / 2, SCORE_Y - 19, "Score", RGB(112, 112, 120));
+    plate(SCORE_X, SCORE_Y, SCORE_W, SCORE_H, 16, 0xC4C4CA, 0xACACB4);
+    plate(SCORE_X + 3, SCORE_Y + 3, SCORE_W - 6, SCORE_H - 6, 13, 0xF2F2F5, 0xFFFFFF);
+    frame_of(HUD_ITEM_X, ITEM_AT(v), HUD_ITEM_W, HUD_ITEM_H, 20, 9, 0xF3F1F6);
+    icon(12, FOOT_Y + 3, 26, 26, I_COIN, 0, 32);
+    if (v->page == HUD_COURSE) {
+        plate(BEST_X, FOOT_Y + 5, BEST_W, 22, 11, 0x6C6C74, 0x86868E);
+        plain(BEST_X + 10, FOOT_Y + 6, "Best", RGB(236, 236, 240));
+        icon(BEST_X + 49, FOOT_Y + 8, 16, 16, I_COIN, 0, 32);
+    }
 }
 
 static HudView was;                       /* what is drawn */
@@ -326,12 +528,14 @@ int hud_art_draw(const HudView *v, int again, HudRect *r, int max)
 {
     static int moving, icon_of;           /* the item coming in (1 ..) or going (-1 ..) */
     int n = 0;
-    if (!s_ready || max < 8)
+    if (!s_ready || max < 16)
         return 0;
     s_to = s_screen;
     int all = again || hud_art_other(v) || v->who != was.who || (v->track < 0) != (was.track < 0);
     if (all) {
         page(v);
+        memcpy(s_screen, s_back, HUD_W * HUD_H * 2);
+        s_to = s_screen;
         moving = 0;
         icon_of = v->item;
         r[n++] = (HudRect){0, 0, HUD_W, HUD_H};
@@ -344,68 +548,62 @@ int hud_art_draw(const HudView *v, int again, HudRect *r, int max)
             r[n++] = (HudRect){x0, y0, w0, h0};
     char t[16];
     if (v->page != HUD_TITLE) {
-        PART(v->fps10 != was.fps10, 244, 8, 72, 20)
+        PART(v->fps10 != was.fps10, 236, FOOT_Y + 6, 80, 20)
             if (v->fps10 > 0) {
                 snprintf(t, sizeof t, "%d.%d fps", v->fps10 / 10, v->fps10 % 10);
-                small(HUD_W - MARGIN - small_wide(t), 8, t, WHITE);
+                small(HUD_W - MARGIN - small_wide(t), FOOT_Y + 6, t, WHITE);
             }
         }
-        PART(v->lives != was.lives, 42, ROW_Y, 62, 34)
-            snprintf(t, sizeof t, "%d", v->lives);
-            times(50, ROW_Y + 20);
-            big(58, ROW_Y + 1, t, WHITE);
+        PART(v->lives != was.lives, 270, 5, 50, 32)
+            snprintf(t, sizeof t, "%02d", v->lives);
+            big(271, 5, t, WHITE);
         }
-        PART(v->coins != was.coins, 218, ROW_Y, 102, 34)
-            snprintf(t, sizeof t, "%d", v->coins);
-            int x = HUD_W - MARGIN - big_wide(t);
-            icon(x - 48, ROW_Y + 2, 30, 30, I_COIN, 0, 32);
-            times(x - 8, ROW_Y + 20);
-            big(x, ROW_Y + 1, t, WHITE);
+        PART(v->score != was.score, SCORE_X + 4, SCORE_Y + 4, SCORE_W - 8, NUM_H)
+            figures(SCORE_X + 13, SCORE_Y + 5, v->score, 9, 15);
+        }
+        int coins = v->page == HUD_MAP ? v->coins : v->got, had = was.page == HUD_MAP ? was.coins : was.got;
+        PART(coins != had, 38, FOOT_Y + 3, 60, NUM_H)
+            figures(38, FOOT_Y + 4, coins, 4, 14);
         }
         if (v->page == HUD_COURSE) {
-            PART(memcmp(v->star, was.star, sizeof v->star), 113, ROW_Y + 2, 94, 30)
-                for (int i = 0; i < 3; i++)
-                    icon(113 + 32 * i, ROW_Y + 2, 30, 30, v->star[i] ? I_STAR : I_NO_STAR, 0, 32);
+            PART(v->best != was.best, BEST_X + 66, FOOT_Y + 3, 52, NUM_H)
+                figures(BEST_X + 66, FOOT_Y + 4, v->best, 3, 14);
+            }
+            for (int i = 0; i < 3; i++) {
+                PART(v->star[i] != was.star[i], STAR_X(i) - 18, STAR_Y - 18, 36, 36)
+                    if (v->star[i])
+                        icon(STAR_X(i) - 18, STAR_Y - 18, 36, 36, I_STAR, 0, 32);
+                }
             }
         }
         if (v->track >= 0) {
-            PART(TRACK_AT(v->track) != TRACK_AT(was.track) || v->mid != was.mid, TRACK_L - 18, TRACK_Y - 32, TRACK_R - TRACK_L + 36, 50)
-                int at = TRACK_AT(v->track), who = I_WHO + (v->who & 3), w = s_icon[who].w * 28 / 34, h = s_icon[who].h * 28 / 34;
-                box(TRACK_L - 8, TRACK_Y - 5, TRACK_R - TRACK_L + 16, 10, 5, BLACK, 32);
-                box(TRACK_L - 6, TRACK_Y - 3, TRACK_R - TRACK_L + 12, 6, 3, WHITE, 32);
-                box(TRACK_R - 2, TRACK_Y - 27, 5, 26, 2, BLACK, 32);       /* the pole at its end */
-                box(TRACK_R - 1, TRACK_Y - 26, 3, 24, 1, RGB(96, 208, 56), 32);
-                icon(TRACK_R - 24, TRACK_Y - 27, 25, 18, I_FLAG, 0, 32);
-                box(TRACK_L - 6, TRACK_Y - 3, at - TRACK_L + 6, 6, 3, YELLOW, 32);
+            PART(TRACK_AT(v->track) != TRACK_AT(was.track) || v->mid != was.mid, TRACK_L - 18, TRACK_Y - 17, TRACK_R - 24 - TRACK_L + 36, 34)
+                int who = I_WHO + (v->who & 3), w = s_icon[who].w * 30 / 34, h = s_icon[who].h * 30 / 34;
                 if (v->mid >= 0) {
                     int m = TRACK_AT(v->mid);
-                    box(m - 2, TRACK_Y - 20, 5, 22, 2, BLACK, 32);
-                    box(m - 1, TRACK_Y - 19, 3, 20, 1, WHITE, 32);
-                    icon(m + 1, TRACK_Y - 20, 20, 14, I_FLAG, 0, 32);
+                    box(m - 1, TRACK_Y - 11, 3, 22, 1, RGB(72, 72, 80), 32);
+                    icon(m + 1, TRACK_Y - 12, 20, 14, I_FLAG, 0, 32);
                 }
-                icon(at - w / 2, TRACK_Y + 14 - h, w, h, who, 0, 32);
+                /* looking ahead, but for the letter on Luigi's cap */
+                tex_draw(s_to, &s_icon[who], 0, 0, s_icon[who].w, s_icon[who].h, TRACK_AT(v->track) - w / 2, TRACK_Y - h / 2, w, h, who != I_WHO + 1, 0, 32);
             }
         }
         if (!all && v->item != was.item) {
             moving = v->item ? 1 : -1;
             icon_of = v->item ? v->item : was.item;
         }
-        PART(moving, HUD_ITEM_X, HUD_ITEM_Y, HUD_ITEM_W, HUD_ITEM_W)
-            box(HUD_ITEM_X + 4, HUD_ITEM_Y + 4, HUD_ITEM_W - 8, HUD_ITEM_W - 8, 8, mix(s_accent, BLACK, 14), 25);
-            icon(HUD_ITEM_X, HUD_ITEM_Y, HUD_ITEM_W, HUD_ITEM_W, I_SLOT, mix(s_accent, WHITE, 18), 32);
-            static const uint8_t in[] = {30, 60, 78, 74, 66, 64}, out[] = {70, 60, 40, 20, 0};
-            int s = 64;
+        PART(moving, HUD_ITEM_X + 10, ITEM_AT(v) + 11, HUD_ITEM_W - 20, HUD_ITEM_H - 22)
+            static const uint8_t in[] = {40, 66, 86, 82, 74, 70}, out[] = {78, 64, 44, 22, 0};
+            int s = v->item ? 70 : 0;
             if (moving > 0) {
                 s = in[moving - 1];
                 moving = moving < (int)sizeof in ? moving + 1 : 0;
             } else if (moving < 0) {
                 s = out[-moving - 1];
                 moving = -moving < (int)sizeof out ? moving - 1 : 0;
-            } else if (!v->item) {
-                s = 0;
             }
             if (s)
-                icon(HUD_ITEM_X + (HUD_ITEM_W - s) / 2, HUD_ITEM_Y + (HUD_ITEM_W - s) / 2, s, s, icon_of, 0, 32);
+                icon(HUD_ITEM_X + (HUD_ITEM_W - s) / 2, ITEM_AT(v) + (HUD_ITEM_H - s) / 2, s, s, icon_of, 0, 32);
         }
     }
     was = *v;
