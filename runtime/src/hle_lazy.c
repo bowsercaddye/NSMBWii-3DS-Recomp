@@ -17,7 +17,9 @@
  *
  * The light maps are pictures of the lights drawn into small textures at the
  * start of every picture, a tenth of the renderer's time. The lights hardly
- * ever move: every third picture does. "light_always" turns this off.
+ * ever change: when all they are made from is as it was the last time, they are
+ * left as they are, and else every third picture does. "light_always" turns
+ * this off.
  */
 #include <stdlib.h>
 #include "runtime.h"
@@ -147,11 +149,49 @@ void lazy_CalcMaterial(PPCContext *c, void (*orig)(PPCContext *))
         orig(c);
 }
 
+/* What the light maps are made from, in one number. The manager: +6 how many,
+ * +8 the maps; a map: +48 its lights (+20 how many, +24 the lights, +12 +12
+ * colours), +53 which colour, +68 +72 +76 a strength, a switch and a shape for
+ * each light; a light: +48 brightness, +56 colour, +104 switches, +120 colour
+ * in the scene, +148 direction. */
+static uint32_t mix(uint32_t h, uint32_t v)
+{
+    h = (h ^ v) * 2654435761u;
+    return h ^ h >> 15;
+}
+
+static uint32_t light_state(uint32_t mgr)
+{
+    uint32_t h = mix(ld8(mgr + 4), ld16(mgr + 6)), set = 0, n = 0;
+    for (uint32_t i = 0, count = ld16(mgr + 6); i < count; i++) {
+        uint32_t map = ld32(ld32(mgr + 8) + i * 4), s = ld32(map + 48);
+        if (s != set) {
+            set = s;
+            n = ld16(s + 20);
+            for (uint32_t k = 0; k < n; k++) {
+                uint32_t li = ld32(ld32(s + 24) + k * 4);
+                if (!li)
+                    break;
+                static const uint8_t at[] = {48, 56, 104, 120, 148, 152, 156};
+                h = mix(h, ld16(li + 4));
+                for (uint32_t j = 0; j < sizeof at; j++)
+                    h = mix(h, ld32(li + at[j]));
+            }
+        }
+        for (uint32_t k = 32; k < 116; k += 4)
+            h = mix(h, ld32(map + k));
+        h = mix(h, ld32(ld32(ld32(s + 12) + 12) + ld8(map + 53) * 12));
+        for (uint32_t k = 0; k < n; k++)
+            h = mix(mix(h, ld32(ld32(map + 68) + k * 4)), ld8(ld32(map + 72) + k) << 8 | ld8(ld32(map + 76) + k));
+    }
+    return h;
+}
+
 /* EGG::LightTextureManager::drawAndCaptureTexture */
 static int skip_light_maps(PPCContext *c)
 {
     static int always = -1;
-    static uint32_t self, last, age;
+    static uint32_t self, last, age, made, made_at;
     if (always < 0)
         always = rt_debug_flag("light_always");
     if (always)
@@ -163,7 +203,14 @@ static int skip_light_maps(PPCContext *c)
         age++;                       /* pictures drawn: some are left out on an Old 3DS */
     }
     last = g_paint_no;
-    return age > 8 && age % 3;
+    if (age > 8 && age % 3)
+        return 1;
+    uint32_t now = light_state(self);
+    if (age > 8 && now == made && g_paint_no - made_at < 128)
+        return 1;
+    made = now;
+    made_at = g_paint_no;
+    return 0;
 }
 
 void lazy_LightMaps(PPCContext *c, void (*orig)(PPCContext *))

@@ -8,6 +8,7 @@
  * New 3DS has the collisions in native code; here the time was in this part.)
  *
  * The results are the game's own to the last bit: tools/compare_runs.py. */
+#include <string.h>
 #include "runtime.h"
 #include "guest_ram.h"
 #include "ppc_context.h"
@@ -150,6 +151,112 @@ static Tile tile_at(uint32_t bg, uint32_t x, uint32_t y, uint32_t layer)
 
 void tile_Type(PPCContext *c) { c->r[3] = tile_at(c->r[3], c->r[4], c->r[5], c->r[6]).type; }
 void tile_Kind(PPCContext *c) { c->r[3] = tile_at(c->r[3], c->r[4], c->r[5], c->r[6]).kind; }
+
+/* ------------------------------------------------------ the ground, drawn */
+
+/* A layer of the course is a square for each tile the camera sees, 300 to 500
+ * of them, and the game gives each a primitive of its own: a tenth of the time
+ * a picture takes on the game's side, and most of the primitives the graphics
+ * thread has to look at. Nothing changes between them, so here a layer is one
+ * primitive with all of its squares.
+ *
+ * r3 layer (+48 width in tiles, +52 which layer), r4 which half of the tiles
+ * comes now, r6 matrix, r7 r8 columns and rows, r9 the tiles, r10 first
+ * column, first row on the stack, f1 f2 where */
+#define TILE_TEX      (R13 - 22640)       /* +84: tiles with a picture of their own are drawn apart */
+#define MOST_TILES    85                  /* handed over at a time */
+
+void f_80081AB0(PPCContext *c);           /* what the switches make of a tile */
+void f_8010AA40(PPCContext *c);           /* begins r3 squares */
+void f_80087340(PPCContext *c);           /* how far away the first two layers are */
+void f_80087360(PPCContext *c);
+void hle_PSMTXTrans(PPCContext *c);
+void hle_PSMTXConcat(PPCContext *c);
+void hle_GXLoadPosMtxImm(PPCContext *c);
+void hle_GXLoadNrmMtxImm(PPCContext *c);
+void gx_fifo_write_block(const uint8_t *b, uint32_t n);
+void tile_quad(uint8_t *b, uint32_t tile, uint32_t col, uint32_t row);    /* hle_math.c */
+
+void tile_DrawLayer(PPCContext *c)
+{
+    static uint16_t tiles[4096][2];       /* which, and where: column | row << 8 */
+    static uint8_t quads[MOST_TILES * 48];
+    uint32_t sp = c->r[1], layer = c->r[3], half = c->r[4], mtx = c->r[6], cols = c->r[7], rows = c->r[8];
+    uint32_t map = c->r[9], col0 = c->r[10], row0 = ld32(sp + 8), which = ld16(layer + 52);
+    double x = c->f[1].d, y = c->f[2].d;
+
+    if (which == 0)
+        f_80087340(c);
+    else if (which == 1)
+        f_80087360(c);
+    else if (which == 2)
+        c->f[1].d = ldf32(R2 - 29088);
+    c->r[1] = sp - 240;
+    c->f[3].d = c->f[1].d;
+    c->f[1].d = -x;
+    c->f[2].d = y;
+    c->r[3] = c->r[1] + 8;
+    hle_PSMTXTrans(c);
+    c->r[3] = mtx;
+    c->r[4] = c->r[1] + 8;
+    c->r[5] = c->r[1] + 56;
+    hle_PSMTXConcat(c);
+    c->r[3] = c->r[1] + 56;
+    c->r[4] = 27;
+    hle_GXLoadPosMtxImm(c);
+    c->r[3] = c->r[1] + 56;
+    c->r[4] = 27;
+    hle_GXLoadNrmMtxImm(c);
+
+    uint32_t bg = ld32(BG), apart = ld8(ld32(TILE_TEX) + 84);
+    uint32_t kind = (uint32_t)(int32_t)(int16_t)ld16(bg + HALF + 2504), width = ld16(layer + 48), first = 0, turn = width;
+    if (kind >= 1 && kind <= 3) {         /* as wide as the picture, from a column of its own */
+        float seen = edge(bg, HALF - 408, 1) - edge(bg, HALF - 412, 0);
+        turn = (uint32_t)((int32_t)seen / 16);
+        first = kind == 1 ? 78 : kind == 2 ? 270 : 458;
+    }
+    uint16_t made[256];
+    memset(made, 0xFF, sizeof made);
+    uint32_t n = 0, tile = 0;
+    for (uint32_t r = 0; r < rows; r++) {
+        uint32_t line = map + (width * (row0 + r) << 1) + first;
+        uint32_t at = turn ? (turn + col0) % turn : col0;
+        for (uint32_t i = 0; i < cols; i++) {
+            if (kind <= 3)
+                tile = ld16(line + (at << 1));
+            if (++at == turn || !(turn + col0 + i + 1))
+                at = 0;
+            uint32_t t = tile & 0x3FF;
+            if (!t || (half ? apart && t >= 0x2C0 && t <= 0x2FF : t < 0x2C0 || t > 0x2FF))
+                continue;
+            if (t < 0x100) {
+                if (tile >= 0x100 || made[t] == 0xFFFF) {
+                    c->r[3] = tile;
+                    f_80081AB0(c);
+                    t = c->r[3] & 0x3FF;
+                    if (tile < 0x100)
+                        made[tile] = (uint16_t)t;
+                } else {
+                    t = made[t];
+                }
+            }
+            if (n < 4096) {
+                tiles[n][0] = (uint16_t)t;
+                tiles[n++][1] = (uint16_t)(i | r << 8);
+            }
+        }
+    }
+    if (n) {
+        c->r[3] = n;
+        f_8010AA40(c);
+        for (uint32_t i = 0, k; i < n; i += k) {
+            for (k = 0; k < MOST_TILES && i + k < n; k++)
+                tile_quad(quads + k * 48, tiles[i + k][0], tiles[i + k][1] & 0xFF, tiles[i + k][1] >> 8);
+            gx_fifo_write_block(quads, k * 48);
+        }
+    }
+    c->r[1] = sp;
+}
 
 /* ----------------------------------------------------------------- strcmp */
 

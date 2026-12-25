@@ -505,20 +505,26 @@ void gx_fifo_write16(uint16_t v)
     wg_refill();
 }
 
-/* a whole matrix or quad at once, for hle_math.c */
+/* a whole matrix, or a layer of the ground, at once (hle_math.c, tiles.c) */
 void gx_fifo_write_block(const uint8_t *b, uint32_t n)
 {
     s_bp_next = 0;
-    if (s_wg_room >= n) {                /* wg_refill() kept it clear of every end */
-        memcpy(s_ring + s_ring_wl % RING_SIZE, b, n);
-        s_ring_wl += n;
-        s_fifo_wptr += n;
-        s_stat_gx_bytes += n;
-        s_wg_room -= n;
-        return;
+    while (n) {
+        uint32_t k = n < s_wg_room ? n : s_wg_room;     /* wg_refill() kept it clear of every end */
+        if (k) {
+            memcpy(s_ring + s_ring_wl % RING_SIZE, b, k);
+            s_ring_wl += k;
+            s_fifo_wptr += k;
+            s_stat_gx_bytes += k;
+            s_wg_room -= k;
+        } else {                         /* over the end byte by byte, and on */
+            k = n < 16 ? n : 16;
+            fifo_put(b, k);
+            wg_refill();
+        }
+        b += k;
+        n -= k;
     }
-    fifo_put(b, n);
-    wg_refill();
 }
 
 static void fifo_word(uint32_t v);

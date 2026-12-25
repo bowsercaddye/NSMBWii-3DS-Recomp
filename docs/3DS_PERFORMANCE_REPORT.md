@@ -369,10 +369,45 @@ measured only in Azahar:
   load one of the four pointers to registers need it. In Azahar, at 100%, what the game's core
   does for a picture went from 12.6 to 10.7 ms on the map of world 1, and from 8.3 to 7.2 in 1-1.
 
-The first two come from [SonWauWau's port to the New 3DS](https://github.com/SonWauWau/nsmbw-new-3ds).
-What was looked at there and is not worth it here: other compiler flags (`-fno-tree-pre`,
-`-fno-gcse`, no unwind tables: less than 0.1% of the code), collisions, coins and the blur of
-the distance in C (0.1 - 2% of a step).
+### What a course draws, once
+
+After those, a profile of 1-2 had 60% of the game's core in the picture, and a third of that in
+the ground. The ideas are from
+[SonWauWau's port to the New 3DS](https://github.com/SonWauWau/nsmbw-new-3ds) where it says so:
+
+- **The ground in one piece** (`tile_DrawLayer` in `tiles.c`). The game gives each of 300 - 500 tiles
+  a primitive of its own; now a layer is one.
+- **Coins kept** (`coins.c`, SonWauWau's idea). Two coins were drawn as models for every picture,
+  with six animated blocks after them, each a copy out of the screen buffer. The renderer keeps
+  one picture for each of 32 angles, and a block is drawn when it changes. Copies in a picture
+  of 1-1: from 9 - 11 to 2 - 3.
+- **Copies nobody looks at** are made once in eight times, and one of an empty screen not twice.
+  This is what became of SonWauWau's "no blur".
+- **Light maps** are drawn when something they are made from has changed: 20 copies less in every
+  third picture.
+- **Collisions** (`collide.c`, SonWauWau's idea): pairs that are nowhere near each other are left
+  out before the game's own check, which decides about the rest. The game's memory is the same to
+  the last bit after 5600 frames in five courses (`tools/compare_runs.py`).
+- Three functions of GX that put state away and back, in C.
+
+Start of 1-2 with sound, Azahar with the processor at 35%, before and after, in milliseconds:
+
+| | fps | Step | Picture | Graphics | of it copies |
+|---|---|---|---|---|---|
+| before | 17.2 | 10.2 | 26.2 | 54.2 | 5.5 |
+| after | 28.7 | 10.0 | 19.4 | 29.1 | 1.7 |
+
+The map of world 1, which has no ground, coins or blocks: 12.3 to 13.1 fps. None of it
+has been measured on a console yet.
+
+A block written to the graphics FIFO must not go through `fifo_put()` as a whole: that is byte by
+byte. The ground in one piece was slower than the game's own way until `gx_fifo_write_block()`
+wrote what fits and went on.
+
+What was looked at in SonWauWau's port and brings nothing here: other compiler flags
+(`-fno-tree-pre`, `-fno-gcse`, no unwind tables: less than 0.1% of the code); shorter shaders and a
+lower resolution (the GPU waits for the processor, not the other way round); five screen buffers
+(the renderer never waits for the display).
 
 ## 10. How to measure
 

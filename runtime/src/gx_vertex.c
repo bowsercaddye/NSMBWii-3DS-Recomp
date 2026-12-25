@@ -1519,6 +1519,19 @@ void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
         return;
     if (!s_exp.no_submit && gfx_draw_direct(draw_setup(vat), data, count, prim, ntri))
         return;
+    /* What follows in an open batch goes from the game's arrays straight into
+     * the GPU's; the first of it takes the long way, 188 bytes a vertex. So
+     * something long opens its batch with its first few vertices. Not with an
+     * indirect texture, where four vertices alone mean something else. */
+    static int opened;
+    if (!opened && count > 24 && prim <= 3 && !(g_gx.bp[0] >> 16 & 7)) {
+        uint32_t vs = gx_vertex_size(vat), n = prim == 2 ? 3 : 4, step = prim == 3 ? 2 : n;
+        opened = 1;
+        gx_draw_primitive(op, data, n);
+        gx_draw_primitive(op, data + step * vs, count - step);
+        opened = 0;
+        return;
+    }
     /* In parts, so that the buffers taken for the first primitives always do:
      * on an Old 3DS the heap soon has no larger piece left, and the ground of
      * the world map was dropped for it. 240 is whole quads and triangles; a

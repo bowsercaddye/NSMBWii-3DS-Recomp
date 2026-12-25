@@ -228,8 +228,8 @@ GPU), audio, disc, saves, Wii Remote. Technical details are in
   `tools/bin/` with [its licenses](tools/bin/makerom-LICENSES.txt).
 - [SonWauWau's port to the New 3DS](https://github.com/SonWauWau/nsmbw-new-3ds), for ideas
   that make the recompiled code faster: parameters and results in real registers, one
-  register for the guest's state, and native code for what a course asks all the time. They
-  are written anew here, no code was taken over.
+  register for the guest's state, native code for what a course asks all the time and for
+  collisions, and coins drawn once. They are written anew here, no code was taken over.
 
 -claude codex has nothing on cc
 

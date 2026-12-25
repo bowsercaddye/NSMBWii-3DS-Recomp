@@ -175,6 +175,9 @@ PSMTXMultVec         hle_PSMTXMultVec
 0x800B3100           hle_RectOverlap
 0x80080880           hle_BgCtrInSpan
 0x8010A6C0           hle_TileQuad
+0x801C3FE0           hle_GXGetVtxDescv
+0x801C4700           hle_GXGetVtxAttrFmtv
+0x80164F50           hle_NoIndirect
 
 # --- The sound library's clock, for when nobody hears it (runtime/src/dsp.c)
 0x80271E30           wrap:snd_Clock          # SeqPlayer::UpdateTick(ms)
@@ -205,6 +208,8 @@ PSMTXMultVec         hle_PSMTXMultVec
 0x80164D50           wrap:lazy_CalcMaterial  # ScnRoot::CalcMaterial
 0x80168180           wrap:lazy_MdlNode       # m3d::mdl_c::getMatrixForNode
 0x802CD4B0           wrap:lazy_LightMaps     # EGG::LightTextureManager
+0x8008AC60           wrap:lazy_CoinImage     # the coins' pictures (coins.c)
+0x800878E0           wrap:lazy_Blocks        # the animated blocks of a tileset
 0x8000D000           wrap:water_Draw         # the surface of water, lava, sand... (water.c)
 0x800ECAE0           wrap:water_Waves        # its waves
 0x801D4710           wrap:hook_heap_free     # MEMFreeToExpHeap
@@ -224,7 +229,11 @@ PSMTXMultVec         hle_PSMTXMultVec
 0x80079060           tile_Zoom               # how much of the course it shows
 0x80078EF0           tile_ZoomStart
 0x80078D00           tile_ZoomBase
+0x80082BE0           tile_DrawLayer          # the ground, a layer at a time
 0x802E1AB4           hle_strcmp
+
+# --- Who touches whom (runtime/src/collide.c)
+0x8008C9E0           hle_Collisions
 
 # --- The item kept in reserve on the lower screen (runtime/src/hud.c)
 0x936BE560           wrap:hud_PickUp         # daEnItem_c: the player takes it

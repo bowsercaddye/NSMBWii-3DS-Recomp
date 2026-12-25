@@ -20,6 +20,7 @@ import sys
 import numpy as np
 
 FIRST, LAST = 0x8000, 0x84D0             # 64 KiB pages, as in platform_pc.c
+FIFO = 0x806E, 0x8077                    # the ring with the graphics commands: may differ in how, not in what
 OUT = os.path.join("build", "compare")
 
 
@@ -54,12 +55,15 @@ def main():
         p.wait()
     x, y = (np.fromfile(os.path.join(OUT, t, "hash"), dtype="<u4").reshape(-1, LAST - FIRST) for t in ("old", "new"))
     n = min(len(x), len(y))
+    ring = slice(FIFO[0] - FIRST, FIFO[1] - FIRST)
+    x[:, ring] = y[:, ring] = 0
     differ = (x[:n] != y[:n]).sum(1)
     print(f"{len(x)} and {len(y)} frames; pages that differ: median {int(np.median(differ))}, most {differ.max()} "
           f"(frame {differ.argmax()}), at the end {differ[-1]}")
     for f in filter(None, a.dump.split(",")):
         u, v = (np.fromfile(os.path.join(OUT, t, f"hash.{f}"), dtype=">u4") for t in ("old", "new"))
         at = np.nonzero(u != v)[0]
+        at = at[(at * 4 >> 16 < FIFO[0] - FIRST) | (at * 4 >> 16 >= FIFO[1] - FIRST)]
         print(f"frame {f}: {len(at)} words differ")
         for i in at[:40]:
             print(f"  {0x80000000 + 4 * int(i):08X}  {u[i]:08X}  {v[i]:08X}")

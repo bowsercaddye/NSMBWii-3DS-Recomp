@@ -151,7 +151,9 @@ One program. At start it looks at how much memory it got (`platform_3ds.c`, `g_o
 | `runtime/src/hle_input.c` | Wii Remote (KPAD/WPAD) from host input; skipping the intro |
 | `runtime/src/hle_main.c` | the main loop: steps of the game and pictures |
 | `runtime/src/hle_math.c`, `hle_lazy.c` | matrix functions in C; model work put off until a picture needs it |
-| `runtime/src/tiles.c` | what is at a point of the course, asked thousands of times a step, and `strcmp`: in C |
+| `runtime/src/tiles.c` | what is at a point of the course, asked thousands of times a step, `strcmp`, and drawing a layer of the ground in one piece: in C |
+| `runtime/src/collide.c` | who touches whom: the pairs that are nowhere near each other are left out before the game's own check |
+| `runtime/src/coins.c` | the coins' and animated blocks' pictures, kept and used again |
 | `runtime/src/water.c` | the surface of water, lava and poison: only what is seen is drawn, its waves in C |
 | `runtime/src/menu.c`, `hud.c`, `hud_art.c` | the lower screen: the menu, the page while playing, the item in reserve |
 | `runtime/src/credits.c` | the roll of the credits, at the pace of the game's steps |
@@ -215,6 +217,7 @@ have to exist, empty. Those marked *N* hold a number.
 | `no_need_mask`, `no_narrow_load`, `no_rev_read`, `no_gpu_color_texgen` | the same for smaller ones |
 | `cpu_tl` | all vertices transformed by the CPU |
 | `calc_always`, `light_always` | models and light maps worked out at every step, drawn or not |
+| `coins_always` | the coins' and animated blocks' pictures drawn anew for every picture |
 | `water_all` | draw the whole surface of the water, not only what is on the screen |
 | `no_bg_read` | Old 3DS: the game waits for short disc reads again |
 | `one_step`, `max_steps` *N* | one step of the game per picture / at most N (New 3DS) |

@@ -129,10 +129,19 @@ typedef struct {
     uint32_t read_frame;   /* last frame the CPU fetched it (see cpu_view) */
     int used;
     int next;              /* hash chain, -1 end */
+    uint16_t idle;         /* copies made since one was looked at */
+    uint8_t patched;       /* the copy went into other textures */
+    uint8_t plain;         /* a copy of nothing but the clear colour, this: */
+    uint32_t plain_ar, plain_gb, plain_fmt;
 } GpuTex;
 
 #define GPU_TEX_SLOTS 384
 static GpuTex s_gtex[GPU_TEX_SLOTS];
+/* where the decoded ones have their texels in the game's memory: looked
+ * through for every copy the game makes (patch_textures), 12 times in the
+ * picture of a course, and the slots themselves are 40 KB */
+static struct { uint32_t addr, len; } s_gmem[GPU_TEX_SLOTS];
+static void tex_block(uint32_t fmt, int *bw, int *bh, int *bytes);
 static uint32_t s_tex_short;             /* bytes that did not fit since the last frame */
 static uint32_t s_drawn_frame;           /* s_frame of the last picture drawn */
 
@@ -217,10 +226,28 @@ static int pow2(int v)
     return p;
 }
 
+/* A coin's pictures, one for each angle (coins.c), and which of them is shown
+ * where the game has its only one */
+#define COIN_KEY(dest, angle) ((dest) | 1u << 29 | (angle))
+static struct { uint32_t addr, key; } s_coin[2];
+volatile uint32_t g_coin_have[2], g_tilesets;
+
+static void coin_gone(uint32_t key)
+{
+    for (int i = 0; i < 2; i++)
+        if (key >> 5 == COIN_KEY(s_coin[i].addr, 0) >> 5) {
+            g_coin_have[i] &= ~(1u << (key & 31));
+            if (s_coin[i].key == key)
+                s_coin[i].key = 0;
+        }
+}
+
 static void gtex_free(GpuTex *g)
 {
     if (!g->used)
         return;
+    if (g->efb_copy && g->key >> 29)
+        coin_gone(g->key);
     ghash_remove(g);
     if (s_ngretired < (int)(sizeof s_gretired / sizeof s_gretired[0])) {
         Retired *r = &s_gretired[s_ngretired++];
@@ -228,6 +255,7 @@ static void gtex_free(GpuTex *g)
         r->frame = s_frame;
     }
     s_gtex_bytes -= g->tex.size;
+    s_gmem[g - s_gtex].len = 0;
     memset(g, 0, sizeof *g);
 }
 
@@ -417,7 +445,18 @@ static void upload_rgba(C3D_Tex *tex, const uint32_t *src, int w, int h, int fx,
     g_gfx_loads++;
 }
 
-static GpuTex *find_efb_copy(uint32_t addr, int w, int h) { return ghash_find(addr, 1, w, h); }
+/* where the EFB shows its clear colour: nothing was drawn since it was cleared
+ * (x1 0: nowhere) */
+static struct { int x0, y0, x1, y1; uint32_t ar, gb, z; } s_clean;
+static uint32_t s_copies[5];      /* made; left out: plain, not looked at; coins shown, put in a block */
+
+static GpuTex *find_efb_copy(uint32_t addr, int w, int h)
+{
+    for (int i = 0; i < 2; i++)
+        if (addr == s_coin[i].addr && s_coin[i].key)
+            addr = s_coin[i].key;
+    return ghash_find(addr, 1, w, h);
+}
 
 static GpuTex *gpu_texture(int unit)
 {
@@ -427,6 +466,7 @@ static GpuTex *gpu_texture(int unit)
     GpuTex *g = find_efb_copy(addr, w, h);
     if (g) {
         g->last_use = s_frame;
+        g->idle = 0;
         return g;
     }
     const GXTexture *t = gx_get_texture_key(unit);
@@ -469,6 +509,12 @@ static GpuTex *gpu_texture(int unit)
     g->fx = (uint8_t)(fw / aw);
     g->fy = (uint8_t)(fh / ah);
     g->last_use = s_frame;
+    int bw, bh, bytes;
+    tex_block(g->fmt, &bw, &bh, &bytes);
+    s_gmem[g - s_gtex].addr = addr;
+    s_gmem[g - s_gtex].len = (uint32_t)((w + bw - 1) / bw * bytes * ((h + bh - 1) / bh));
+    if (w >= 1024)
+        g_tilesets++;
     ghash_insert(g);
     s_gtex_bytes += g->tex.size;
     upload_rgba(&g->tex, t->rgba, t->width, t->height, fw / aw, fh / ah);
@@ -512,6 +558,7 @@ static void make_room(void)
         s_gtex_bytes -= n;
         ghash_remove(old);
         C3D_TexDelete(&old->tex);
+        s_gmem[old - s_gtex].len = 0;
         memset(old, 0, sizeof *old);
     }
     s_tex_short = 0;
@@ -1551,6 +1598,7 @@ static void setup_indirect(IndUnit *iu, int stage, int map)
     GpuTex *g = find_efb_copy(addr, w, h);
     if (g) {
         /* rendered by the GPU: read last frame's pixels */
+        g->idle = 0;
         if (g->read_frame != s_frame + 1) {
             g->read_frame = s_frame + 1;
             cpu_view(g->tex.data, g->tex.size);
@@ -2043,6 +2091,7 @@ static void batch_flush(void)
     else
         BufInfo_Add(bi, s_batch.vbase, sizeof(CVert), 5, 0x43210);
     C3D_DrawElements(GPU_TRIANGLES, (int)s_batch.nidx, C3D_UNSIGNED_SHORT, s_batch.ibase);
+    s_clean.x1 = 0;
     s_tl_count[6]++;
 }
 
@@ -3495,6 +3544,7 @@ static int draw_list(uint32_t addr, const uint8_t *src, uint32_t size, uint32_t 
         C3D_BindProgram(&s_prog_tl);
     s_cur_prog = 2;
     C3D_SetAttrInfo(&m->attr);
+    s_clean.x1 = 0;
     uint64_t rows[2];
     if (!own) {
         uint8_t mtx[4];
@@ -3657,7 +3707,7 @@ static void efb_tc(int ex, int ey, float *s, float *t)
     *t = (EFB_H - ey) * RT_SCALE / RT_SIZE;
 }
 
-static void patch_textures(GpuTex *src, uint32_t dest, uint32_t copy_fmt);
+static int patch_textures(GpuTex *src, uint32_t dest, uint32_t copy_fmt);
 
 static int s_rtt_missed;      /* a render-to-texture was wanted while skipping */
 /* How long frames take, split by whether they were drawn. Skipping only
@@ -3669,13 +3719,68 @@ static uint32_t s_n_drawn, s_n_skip;
 
 
 
+/* no copy: a coin's kept picture (w by h) in its place, or in a block's */
+static void coin_put(uint32_t dest, uint32_t cmd, int w, int h, uint32_t copy_fmt)
+{
+    int k = (int)(cmd >> 8 & 1), own = dest == s_coin[k].addr;
+    GpuTex *g = ghash_find(own ? COIN_KEY(dest, cmd & 31) : s_coin[k].key, 1, w, h);
+    if (!g)
+        return;                       /* it went just now: the one before stays */
+    g->last_use = s_frame;
+    s_copies[own ? 3 : 4]++;
+    if (own)
+        s_coin[k].key = g->key;
+    else if (s_in_frame)
+        if (patch_textures(g, dest, copy_fmt))
+            draw_on(&s_efb_rt->frameBuf);
+}
+
+static int in_clean(int x0, int y0, int w, int h)
+{
+    return x0 >= s_clean.x0 && y0 >= s_clean.y0 && x0 + w <= s_clean.x1 && y0 + h <= s_clean.y1;
+}
+
+/* Copies nobody will miss: of an empty screen, once more, and those that were
+ * made for a long time with nobody looking at them */
+static int copy_left_out(GpuTex *g, int plain, uint32_t copy_fmt)
+{
+    if (g->patched)
+        return 0;
+    if (plain && g->plain && g->plain_ar == s_clean.ar && g->plain_gb == s_clean.gb && g->plain_fmt == copy_fmt) {
+        s_copies[1]++;
+        return 1;
+    }
+    if (g->idle < 0xFFF0)
+        g->idle++;
+    if (g->idle > 60 && g->idle % 8) {
+        s_copies[2]++;
+        return 1;
+    }
+    return 0;
+}
+
 static void copy_to_texture(int x0, int y0, int w, int h, int half, uint32_t copy_fmt)
 {
-    uint32_t dest = (g_gx.bp[BP_COPY_DEST] & 0xFFFFFF) << 5;
-    int tw = half ? w / 2 : w, th = half ? h / 2 : h;
+    uint32_t dest = (g_gx.bp[BP_COPY_DEST] & 0xFFFFFF) << 5, coin = g_gx.bp[BP_COIN], key = dest;
+    int tw = half ? w / 2 : w, th = half ? h / 2 : h, k = (int)(coin >> 8 & 1);
     if (tw < 1 || th < 1)
         return;
-    GpuTex *g = find_efb_copy(dest, tw, th);
+    if (coin & COIN_USE) {
+        coin_put(dest, coin, tw, th, copy_fmt);
+        return;
+    }
+    if (coin & COIN_NEW) {
+        if (s_coin[k].addr != dest) {
+            s_coin[k].addr = dest;
+            s_coin[k].key = 0;
+            g_coin_have[k] = 0;
+        }
+        key = COIN_KEY(dest, coin & 31);
+    }
+    GpuTex *g = ghash_find(key, 1, tw, th);
+    /* nothing but the clear colour? The format of the EFB matters as well. */
+    int plain = in_clean(x0, y0, w, h);
+    uint32_t plain_fmt = copy_fmt | BITS(g_gx.bp[BP_PE_CONTROL], 0, 3) << 8;
     if (!s_in_frame) {
         /* This frame is being skipped, so nothing can be drawn into the
          * copy. One that already exists simply goes a frame stale, which
@@ -3708,17 +3813,25 @@ static void copy_to_texture(int x0, int y0, int w, int h, int half, uint32_t cop
         g->rt = 1;
         g->used = 1;
         g->efb_copy = 1;
-        g->key = dest;
+        g->key = key;
         g->w = (uint16_t)tw;
         g->h = (uint16_t)th;
         g->fx = g->fy = (uint8_t)sk;
         ghash_insert(g);
         s_gtex_bytes += g->tex.size;
+    } else if (copy_left_out(g, plain, plain_fmt)) {
+        g->last_use = s_frame;
+        return;
     }
     g->last_use = s_frame;
     CVert *q = alloc_verts(6);
     if (!q || !g->rt)
         return;
+    s_copies[0]++;
+    g->plain = (uint8_t)plain;
+    g->plain_ar = s_clean.ar;
+    g->plain_gb = s_clean.gb;
+    g->plain_fmt = plain_fmt;
     /* destination: texel row 0 (t = 0) receives the top EFB row */
     float sx0, st0, sx1, st1;
     efb_tc(x0, y0, &sx0, &st0);
@@ -3731,8 +3844,12 @@ static void copy_to_texture(int x0, int y0, int w, int h, int half, uint32_t cop
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
     C3D_TexBind(0, &s_efb_tex);
     draw_verts(q, 6);
+    if (coin & COIN_NEW) {
+        s_coin[k].key = key;
+        g_coin_have[k] |= 1u << (key & 31);
+    }
+    g->patched = (uint8_t)patch_textures(g, dest, copy_fmt);
     draw_on(&s_efb_rt->frameBuf);
-    patch_textures(g, dest, copy_fmt);
 }
 
 /* block size of a GX texture format: width, height, bytes */
@@ -3752,23 +3869,24 @@ static void tex_block(uint32_t fmt, int *bw, int *bh, int *bytes)
  * to RAM here, so draw the copy into every decoded texture that holds the
  * destination, at the texel position the address and stride give. Decoded
  * textures can be half size and are stored bottom-up (see unit_flip). */
-static void patch_textures(GpuTex *src, uint32_t dest, uint32_t copy_fmt)
+static int patch_textures(GpuTex *src, uint32_t dest, uint32_t copy_fmt)
 {
+    int n = 0;
     int cbw, cbh, cbytes;
     tex_block(copy_fmt == 7 || copy_fmt == 8 || copy_fmt == 9 || copy_fmt == 10 ? 1 :
               copy_fmt == 11 || copy_fmt == 12 ? 3 : copy_fmt, &cbw, &cbh, &cbytes);
     uint32_t row = (g_gx.bp[BP_COPY_STRIDE] & 0x3FF) * 32;
     if (!row)
-        return;
+        return 0;
     for (int i = 0; i < GPU_TEX_SLOTS; i++) {
         GpuTex *g = &s_gtex[i];
-        if (!g->used || g->efb_copy || !g->gw || g->addr > dest)
+        if (dest - s_gmem[i].addr >= s_gmem[i].len)
             continue;
         int bw, bh, bytes;
         tex_block(g->fmt, &bw, &bh, &bytes);
         uint32_t trow = (uint32_t)((g->gw + bw - 1) / bw) * bytes;
         uint32_t off = dest - g->addr;
-        if (off >= trow * ((g->gh + bh - 1) / bh) || trow != row || bw != cbw || bh != cbh || bytes != cbytes)
+        if (trow != row || bw != cbw || bh != cbh || bytes != cbytes)
             continue;
         int x = (int)(off % row / bytes) * bw, y = (int)(off / row) * bh;
         if (x >= g->gw || y >= g->gh)
@@ -3777,7 +3895,8 @@ static void patch_textures(GpuTex *src, uint32_t dest, uint32_t copy_fmt)
             continue;
         CVert *q = alloc_verts(6);
         if (!q)
-            return;
+            break;
+        n++;
         float sx = (float)g->w / (g->fx ? g->fx : 1) / g->gw / g->tex.width;
         float sy = (float)g->h / (g->fy ? g->fy : 1) / g->gh / g->tex.height;
         float x0 = 2.0f * x * sx - 1.0f, x1 = 2.0f * (x + src->w) * sx - 1.0f;
@@ -3791,12 +3910,15 @@ static void patch_textures(GpuTex *src, uint32_t dest, uint32_t copy_fmt)
         C3D_TexBind(0, &src->tex);
         draw_verts(q, 6);
     }
-    draw_on(&s_efb_rt->frameBuf);
+    return n;
 }
 
 static void clear_rect(int x0, int y0, int w, int h)
 {
-    uint32_t ar = g_gx.bp[BP_CLEAR_AR], gb = g_gx.bp[BP_CLEAR_GB];
+    uint32_t ar = g_gx.bp[BP_CLEAR_AR], gb = g_gx.bp[BP_CLEAR_GB], z = g_gx.bp[BP_CLEAR_Z];
+    int all = (BITS(g_gx.bp[BP_CMODE0], 3, 2) == 3) && BITS(g_gx.bp[BP_ZMODE], 4, 1);
+    if (all && in_clean(x0, y0, w, h) && s_clean.ar == ar && s_clean.gb == gb && s_clean.z == z)
+        return;
     float d = (g_gx.bp[BP_CLEAR_Z] & 0xFFFFFF) / 16777216.0f;
     float col[4] = {(ar & 255) / 255.0f, (gb >> 8) / 255.0f, (gb & 255) / 255.0f, ((ar >> 8) & 255) / 255.0f};
     CVert *q = alloc_verts(6);
@@ -3813,6 +3935,13 @@ static void clear_rect(int x0, int y0, int w, int h)
     if (BITS(g_gx.bp[BP_ZMODE], 4, 1)) mask |= GPU_WRITE_DEPTH;
     C3D_DepthTest(true, GPU_ALWAYS, (GPU_WRITEMASK)mask);
     draw_verts(q, 6);
+    s_clean.x0 = x0;
+    s_clean.y0 = y0;
+    s_clean.x1 = all ? x0 + w : 0;
+    s_clean.y1 = y0 + h;
+    s_clean.ar = ar;
+    s_clean.gb = gb;
+    s_clean.z = z;
 }
 
 static void efb_copy(uint32_t trigger);
@@ -4166,6 +4295,10 @@ frame_done:
         rt_log("[gpu] commands of a picture: at most %lu of %lu KiB; cache written back in %.2f ms; "
                "%.2f readings of what was drawn per picture", (unsigned long)(s_cmd_max * 4 >> 10), (unsigned long)(CMD_WORDS * 4 >> 10),
                (double)s_flush_us / nf / 1000.0, (double)s_cpu_views / nf);
+        rt_log("[copy] per picture: %.1f made; left out %.1f of nothing, %.1f nobody looks at; coins kept: %.1f shown, "
+               "%.1f put in a block", (double)s_copies[0] / nf, (double)s_copies[1] / nf, (double)s_copies[2] / nf,
+               (double)s_copies[3] / nf, (double)s_copies[4] / nf);
+        memset(s_copies, 0, sizeof s_copies);
         s_cmd_max = s_cpu_views = 0;
         s_flush_us = 0;
         rt_log("[mem] GPU %.1f ms drawing per frame, heap %lu/%lu KiB used, linear free %lu KiB, VRAM free %lu KiB, "

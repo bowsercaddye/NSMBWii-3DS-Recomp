@@ -92,6 +92,7 @@ static inline float gx_xf_float(uint32_t raw) { union { uint32_t u; float f; } c
 #define BP_EFB_TL         0x49
 #define BP_EFB_SIZE       0x4A
 #define BP_COPY_DEST      0x4B
+#define BP_COIN           0x4C     /* nothing on the Wii: coins.c to gfx_c3d.c */
 #define BP_COPY_STRIDE    0x4D
 #define BP_COPY_YSCALE    0x4E
 #define BP_CLEAR_AR       0x4F
@@ -112,6 +113,13 @@ static inline float gx_xf_float(uint32_t raw) { union { uint32_t u; float f; } c
 #define BP_TX_TLUT(n)   ((n) < 4 ? 0x98 + (n) : 0xB8 + (n) - 4)
 
 #define BITS(v, lo, n) (((v) >> (lo)) & ((1u << (n)) - 1))
+
+/* BP_COIN: the next copy is of a coin (bit 8: which) at one of 32 angles (bits
+ * 0-4), to be kept; or it is no copy, but that kept picture put in its place */
+#define COIN_NEW        0x8000u
+#define COIN_USE        0x4000u
+extern volatile uint32_t g_coin_have[2];  /* angles there are pictures of */
+extern volatile uint32_t g_tilesets;      /* tilesets made from the game's memory so far */
 
 /* --- Transformed vertex handed to the render backends */
 typedef struct {
