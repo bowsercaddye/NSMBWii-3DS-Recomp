@@ -135,6 +135,8 @@ void hw_update(void)
                 extern void rt_guest_threads_dump(void);
                 rt_log("no GX commands for 300 frames");
                 rt_guest_threads_dump();
+                extern void plat_dump_stack(void);
+                plat_dump_stack();           /* a thread that spins polls from here */
             }
         }
         if (s_retrace_count % 120 == 0 && s_gx_threaded > 0) {
@@ -232,8 +234,10 @@ static void gx_thread(void *arg)
     for (;;) {
         uint32_t r = s_ring_r, w = s_ring_w;
         if (r == w) {
-            /* spin briefly, then sleep until the producer publishes */
-            int spins = 0;
+            /* spin briefly, then sleep until the producer publishes. On an
+             * Old 3DS the system's services share this core: while it spun,
+             * the reads of the disc waited */
+            int spins = g_old3ds ? 1980 : 0;
             while (s_ring_w == r && spins++ < 2000)
                 plat_sleep_us(0);
             if (s_ring_w == r) {
@@ -252,8 +256,10 @@ static void gx_thread(void *arg)
         if (n > 65536)
             n = 65536;
         uint64_t t0 = plat_time_us();
+        PROF_BEGIN(gx);
         gx_feed(s_ring + off, n);
         s_gx_busy_us += plat_time_us() - t0;
+        PROF_END(gx, PROF_GX);
         full_fence();
         s_ring_r = r + n;
     }
@@ -308,6 +314,23 @@ void gx_sync(void)
         while (s_ring_r != s_ring_wl);
         PROF_END(gs, PROF_GXSYNC);
     }
+}
+
+/* The renderer has handed a picture over: nothing of it is read from the
+ * game's memory any more. What it does next, clearing for the one after,
+ * begins with a wait for the GPU to draw this one: 20 ms on an Old 3DS, which
+ * the main loop used to wait as well. */
+static volatile uint32_t s_presents;
+void gx_presented(void) { full_fence(); s_presents++; }
+uint32_t gx_presents(void) { return s_presents; }
+
+/* has it still something to do? For a caller with better things to do than wait */
+int gx_busy(void)
+{
+    if (s_gx_threaded <= 0)
+        return 0;
+    gx_publish();
+    return s_ring_r != s_ring_wl;
 }
 
 /* How far the GX thread is behind, in pictures. The main loop keeps it to one:
@@ -371,7 +394,7 @@ static void early_done(void)
 {
     static int on = -1;
     if (on < 0)
-        on = !g_old3ds && !rt_debug_flag("no_early_done");
+        on = !rt_debug_flag("no_early_done");
     if (!on || s_gx_threaded <= 0)
         return;
     __atomic_add_fetch(&s_early_pending, 1, __ATOMIC_SEQ_CST);
@@ -484,20 +507,26 @@ void gx_fifo_write16(uint16_t v)
     wg_refill();
 }
 
-/* a whole matrix or quad at once, for hle_math.c */
+/* a whole matrix, or a layer of the ground, at once (hle_math.c, tiles.c) */
 void gx_fifo_write_block(const uint8_t *b, uint32_t n)
 {
     s_bp_next = 0;
-    if (s_wg_room >= n) {                /* wg_refill() kept it clear of every end */
-        memcpy(s_ring + s_ring_wl % RING_SIZE, b, n);
-        s_ring_wl += n;
-        s_fifo_wptr += n;
-        s_stat_gx_bytes += n;
-        s_wg_room -= n;
-        return;
+    while (n) {
+        uint32_t k = n < s_wg_room ? n : s_wg_room;     /* wg_refill() kept it clear of every end */
+        if (k) {
+            memcpy(s_ring + s_ring_wl % RING_SIZE, b, k);
+            s_ring_wl += k;
+            s_fifo_wptr += k;
+            s_stat_gx_bytes += k;
+            s_wg_room -= k;
+        } else {                         /* over the end byte by byte, and on */
+            k = n < 16 ? n : 16;
+            fifo_put(b, k);
+            wg_refill();
+        }
+        b += k;
+        n -= k;
     }
-    fifo_put(b, n);
-    wg_refill();
 }
 
 static void fifo_word(uint32_t v);
@@ -525,6 +554,16 @@ static void unknown(const char *what, uint32_t a, uint32_t v)
     if (s_unknown_logged++ < 200)
         rt_log("mmio %s %08lX = %08lX", what, (unsigned long)a, (unsigned long)v);
 }
+
+/* Registers without a meaning here just keep what was written. They are not in
+ * guest memory: on a 3DS nothing is mapped at their addresses, and Azahar
+ * ignores what a console stops at. */
+static uint8_t s_regs[0x8000 + 4];
+#define REG(a) (&s_regs[(a) & 0x7FFF])
+static uint32_t keep_ld16(uint32_t a) { return (uint32_t)REG(a)[0] << 8 | REG(a)[1]; }
+static uint32_t keep_ld32(uint32_t a) { return keep_ld16(a) << 16 | keep_ld16(a + 2); }
+static void keep_st16(uint32_t a, uint32_t v) { REG(a)[0] = (uint8_t)(v >> 8); REG(a)[1] = (uint8_t)v; }
+static void keep_st32(uint32_t a, uint32_t v) { keep_st16(a, v >> 16); keep_st16(a + 2, v); }
 
 static uint32_t reg_read32(uint32_t a)
 {
@@ -558,7 +597,7 @@ static uint32_t reg_read32(uint32_t a)
         case 0x08: return ai_sample_count();
         }
     }
-    return ld32(a);                           /* scratch-backed register file */
+    return keep_ld32(a);
 }
 
 static uint32_t reg_read16(uint32_t a)
@@ -588,7 +627,7 @@ static uint32_t reg_read16(uint32_t a)
     }
     if (is_pi(a) || is_exi(a))
         return reg_read32(a & ~3u) >> ((a & 2) ? 0 : 16) & 0xFFFF;
-    return ld16(a);
+    return keep_ld16(a);
 }
 
 static void reg_write32(uint32_t a, uint32_t v)
@@ -597,7 +636,7 @@ static void reg_write32(uint32_t a, uint32_t v)
         dsp_write32(a & 0xFF, v);
         return;
     }
-    st32(a, v);
+    keep_st32(a, v);
     if (is_pi(a)) {
         switch (reg_off(a) & 0xFFF) {
         case 0x004: s_pi_mask = v; rt_raise(); return;
@@ -618,8 +657,8 @@ static void reg_write32(uint32_t a, uint32_t v)
         return;
     }
     if (is_exi(a) && (reg_off(a) & 0xF) == 0xC) {
-        st32(a, v & ~1u);                     /* transfer completes instantly */
-        st32((a & ~0xFu), ld32(a & ~0xFu) | 0x8);   /* CSR: TCINT */
+        keep_st32(a, v & ~1u);                /* transfer completes instantly */
+        keep_st32((a & ~0xFu), keep_ld32(a & ~0xFu) | 0x8);   /* CSR: TCINT */
         return;
     }
     if (is_ai(a)) {
@@ -669,7 +708,7 @@ static void reg_write16(uint32_t a, uint16_t v)
         s_cp_base = (uint32_t)s_cp_regs[0x22 >> 1] << 16 | s_cp_regs[0x20 >> 1];
         s_wg_room = 0;
         s_cp_end = (uint32_t)s_cp_regs[0x26 >> 1] << 16 | s_cp_regs[0x24 >> 1];
-        st16(a, v);
+        keep_st16(a, v);
         return;
     }
     if (is_pe(a) && (reg_off(a) & 0xFF) == 0x0A) {
@@ -688,23 +727,23 @@ static void reg_write16(uint32_t a, uint16_t v)
         reg_write32(a & ~3u, w);
         return;
     }
-    st16(a, v);
+    keep_st16(a, v);
 }
 
 /* ---------------------------------------------------------------- mmio_* */
 
-uint32_t mmio_ld8(uint32_t a)  { return ld8(a); }
+uint32_t mmio_ld8(uint32_t a)  { return *REG(a); }
 uint32_t mmio_ld16(uint32_t a) { return reg_read16(a); }
 uint32_t mmio_ld32(uint32_t a) { return reg_read32(a); }
 uint64_t mmio_ld64(uint32_t a) { return (uint64_t)reg_read32(a) << 32 | reg_read32(a + 4); }
-double mmio_ldf32(uint32_t a)  { unknown("ldf32", a, 0); return ldf32(a); }
+double mmio_ldf32(uint32_t a)  { unknown("ldf32", a, 0); return 0; }
 
 void mmio_st8(uint32_t a, uint8_t v)
 {
     if (is_wgpipe(a))
         gx_fifo_write8(v);
     else
-        st8(a, v);
+        *REG(a) = v;
 }
 
 void mmio_st16(uint32_t a, uint16_t v)

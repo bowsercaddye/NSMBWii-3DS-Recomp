@@ -38,8 +38,10 @@ pcdata/
 *.lib
 *.exp
 
-# downloaded tools (makerom: get it from github.com/3DSGuy/Project_CTR)
-tools/bin/
+# tools: only makerom is in the repository, with its licenses
+tools/bin/*
+!tools/bin/makerom.exe
+!tools/bin/makerom-LICENSES.txt
 
 # Python
 __pycache__/

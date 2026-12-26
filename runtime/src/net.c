@@ -12,6 +12,12 @@
  *  - the clock: the game takes its random seed from it (net_random_seed).
  *  - the music: enemies dance to its beat and the sound runs on real time, so
  *    the host's beat travels with its buttons (net_BgmInfo).
+ *  - pictures: what is drawn gets into the game (a player in his bubble comes
+ *    back to where the last picture had him), so both draw after the same steps,
+ *    as often as the slower one can (hle_main.c).
+ *  - a new scene: it opens when both consoles have drawn it (frame_skip.c).
+ *  - the lower screen: the host's menu and both players' touches on the item in
+ *    reserve travel with the buttons. The menu does not stop the game.
  *  - the save: the host's, copied to the other console before the start. That
  *    one keeps it apart from its own, in net_save/.
  *
@@ -19,6 +25,7 @@
  * are compared, and the log says at which step the two games parted.
  *
  *   net_mode   1 host, 2 join: without asking, for tests
+ *   net_trace  the fingerprints of each step to net_trace.txt
  *   net_test   one console: both players from the pad script, and the
  *              fingerprints to net_trace.txt. Two runs must give the same file
  */
@@ -26,11 +33,13 @@
 #include <stdlib.h>
 #include "net.h"
 #include "net_link.h"
+#include "menu.h"
+#include "hud.h"
 #include "platform.h"
 #include "guest_ram.h"
 #include "ppc_funcs.h"
 
-#define DELAY 5                      /* steps, 83 ms */
+#define DELAY NET_DELAY
 #define HIST 64
 #define SENT 12                      /* steps in a packet: at least 2 * DELAY + 1 */
 #define LOST_US 25000000             /* a slow card can take a while over a course */
@@ -49,7 +58,8 @@
 
 int g_net;
 
-typedef struct { uint16_t pad, tempo; uint8_t beat[3], playing; } Turn;
+enum { READY = 1, DROP = 2, UI = 4 };
+typedef struct { uint16_t pad, tempo; uint8_t beat[3], playing, flags, rate, none[2]; uint32_t order; } Turn;
 typedef struct {
     uint32_t magic, last;            /* turns [last - SENT + 1, last] */
     uint32_t print_step, print;
@@ -63,16 +73,27 @@ static uint32_t s_print[HIST], s_their_print, s_their_print_step;
 static uint32_t s_seed = 0x2F6E2B1u, s_seed_calls;
 static int s_lost, s_parted;
 static uint32_t s_pads[2];
+static uint8_t s_flags[2], s_rate;
+int pace_wish(void);                 /* hle_main.c */
 static Turn s_music_now;             /* what is playing here */
 static Turn s_host;                  /* the host's, for this step: beat and sounds */
 static uint64_t s_wait_us;
 static uint32_t s_waits;
 
 uint32_t net_local_pad(void);        /* hle_input.c */
+uint32_t act_player(uint32_t i);     /* actors.c */
 
 void net_set_seed(uint32_t seed) { s_seed = seed; }
 
 uint32_t net_pad(int chan) { return chan < 2 ? s_pads[chan] : 0; }
+
+int net_live(void) { return g_net && !s_lost; }
+int net_me(void) { return g_net == NET_JOIN && !s_lost; }
+int net_both_ready(void) { return s_flags[0] & s_flags[1] & READY; }
+uint32_t net_order(void) { return s_host.order; }
+int net_drops(void) { return (s_flags[0] & DROP ? 1 : 0) | (s_flags[1] & DROP ? 2 : 0); }
+int net_rate(void) { return s_rate < 10 || s_rate > 60 ? 30 : s_rate; }
+int net_ui(void) { return (s_flags[0] & UI) != 0; }
 
 /* -------------------------------------------------------------- the steps */
 
@@ -198,6 +219,10 @@ uint32_t net_step_begin(PPCContext *c)
     memcpy(t.beat, s_music_now.beat, 3);
     if (g_net != NET_TEST)
         t.playing = sounds_playing(c);
+    uint32_t order = menu_order();       /* taken in any case: one from before is not for later */
+    t.order = g_net == NET_JOIN && !s_lost ? 0 : order;
+    t.flags = (uint8_t)((scene_ready() ? READY : 0) | (hud_let_go() ? DROP : 0) | (g_opt_ui ? UI : 0));
+    t.rate = (uint8_t)pace_wish();
     s_mine[(s_step + DELAY) % HIST] = t;
 
     if (g_net == NET_TEST) {
@@ -206,6 +231,8 @@ uint32_t net_step_begin(PPCContext *c)
         memset(&s_host, 0, sizeof s_host);
         s_host.tempo = 120;
         s_host.beat[1] = s_step % 32 == 0;
+        s_host.order = s_mine[s_step % HIST].order;
+        s_flags[0] = s_flags[1] = s_step % 40 == 0 ? READY : 0;      /* a renderer that is always as fast */
         return 0;
     }
     if (!s_lost) {
@@ -231,8 +258,8 @@ uint32_t net_step_begin(PPCContext *c)
         s_wait_us += took;
         s_waits += took > 2000;
         if (s_step % 600 == 599) {
-            rt_log("[net] step %lu: waited %.1f ms a step for the other console, %lu times over 2 ms%s",
-                   (unsigned long)s_step, s_wait_us / 600000.0, (unsigned long)s_waits, s_parted ? ", PARTED" : "");
+            rt_log("[net] step %lu: waited %.1f ms a step for the other console, %lu times over 2 ms; %d pictures a second here, %d for both%s",
+                   (unsigned long)s_step, s_wait_us / 600000.0, (unsigned long)s_waits, pace_wish(), net_rate(), s_parted ? ", PARTED" : "");
             s_wait_us = 0;
             s_waits = 0;
         }
@@ -243,6 +270,9 @@ uint32_t net_step_begin(PPCContext *c)
     s_pads[0] = host->pad;
     s_pads[1] = s_lost ? 0 : g_net == NET_HOST ? theirs->pad : mine->pad;
     s_host = *host;
+    s_rate = mine->rate < theirs->rate || s_lost ? mine->rate : theirs->rate;
+    s_flags[0] = host->flags;
+    s_flags[1] = s_lost ? 0 : g_net == NET_HOST ? theirs->flags : mine->flags;
     return (uint32_t)took;
 }
 
@@ -280,18 +310,13 @@ void net_step_end(PPCContext *c)
     }
     uint32_t rnd = ld32(c->r[13] + (uint32_t)SD_RND_GAME), rnd2 = ld32(c->r[13] + (uint32_t)SD_RND_LIB);
     uint32_t h = mix(mix(2166136261u, rnd), rnd2), pos[4] = {0}, count = 0, names = 0;
-    PPCContext saved = *c;
     for (uint32_t i = 0; i < 2; i++) {
-        c->r[3] = i;
-        c->lr = 0x800E4F68u;
-        f_8005F900(c);                       /* daPyMng_c::getPlayer */
-        uint32_t p = c->r[3];
+        uint32_t p = act_player(i);
         if (p) {
             pos[i * 2] = ld32(p + 0xAC);
             pos[i * 2 + 1] = ld32(p + 0xB0);
         }
     }
-    *c = saved;
     for (uint32_t n = ld32(EXECUTE_LIST); n && count < 2000; n = ld32(n + 4), count++) {
         uint32_t obj = ld32(n + 8);
         if (obj)
@@ -323,7 +348,10 @@ void net_step_end(PPCContext *c)
     }
     from = g_trace_pos;
 #endif
-    if (g_net == NET_TEST) {
+    static int trace = -1;
+    if (trace < 0)
+        trace = g_net == NET_TEST || rt_debug_flag("net_trace");
+    if (trace) {
         static FILE *f;
         char path[128];
         if (!f) {

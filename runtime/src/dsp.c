@@ -15,6 +15,7 @@
 #include "runtime.h"
 #include "guest_ram.h"
 #include "platform.h"
+#include "voices.h"
 
 #define CSR_RES       0x0001
 #define CSR_PIINT     0x0002
@@ -26,6 +27,12 @@
 #define CSR_DSPINT    0x0080
 #define CSR_DSPINTMSK 0x0100
 #define CSR_INT_BITS  (CSR_AIDINT | CSR_ARINT | CSR_DSPINT)
+
+#ifdef __3DS__
+#define ON_CONSOLE 1
+#else
+#define ON_CONSOLE 0
+#endif
 
 int dsp_audio_off(void);                  /* defined above dsp_update; ax_hle.c asks too */
 
@@ -141,6 +148,8 @@ static void received_mail(uint32_t m)
             s_ax_state = AX_WAIT_SIZE;
             break;
         }
+        if (!ON_CONSOLE)
+            rt_raise();                        /* the next block may be due: dsp_update */
         break;
     }
 }
@@ -230,6 +239,18 @@ int dsp_interrupt_pending(void)
 
 /* ------------------------------------------------------------- AI DMA */
 
+/* Sound off: how many of its 3 ms turns the sound library does in one. Its
+ * clock is an argument of the three routines wrapped here -- the tempo of a
+ * sequence, the envelope and the vibrato of a note -- and process_voice in
+ * ax_hle.c moves the samples on by as much. */
+uint32_t g_aud_ticks = 1;
+extern uint32_t g_snd_turns;              /* hle_os.c, for the log */
+void snd_Clock(PPCContext *c, void (*orig)(PPCContext *))
+{
+    c->r[4] *= g_aud_ticks;
+    orig(c);
+}
+
 /* With a file named "no_audio" in sdmc:/3ds/nsmbw/, or with nothing to play
  * it on (no dspfirm.cdc), sound is off: the channel swap, peak meter and host
  * submit below are skipped, so nothing is audible. Everything the guest can
@@ -242,8 +263,23 @@ int dsp_audio_off(void)
 {
     static int v = -1;
     if (v < 0)
-        /* Old 3DS: the sound heap is too small to load anything */
-        v = g_old3ds || rt_debug_flag("no_audio") || !plat_audio_init();
+        /* Old 3DS: off unless there is a file "enable_audio". With the sound
+         * chip doing the work (dsp_direct) it costs little in Azahar, but the
+         * first version took a console from 10 frames a second to 5. */
+        v = (g_old3ds && !rt_debug_flag("enable_audio")) || rt_debug_flag("no_audio") || !plat_audio_init();
+    return v;
+}
+
+/* The sound chip plays the voices itself (voices.c). On an Old 3DS, which has
+ * no core to spare for mixing; a file "soft_mix" goes back to that. */
+int dsp_direct(void)
+{
+    static int v = -1;
+#ifdef RT_FAKE_NDSP
+    v = 1;                                 /* a test on the PC */
+#endif
+    if (v < 0)
+        v = g_old3ds && !dsp_audio_off() && !rt_debug_flag("soft_mix");
     return v;
 }
 
@@ -254,7 +290,7 @@ int dsp_audio_off(void)
  * request bit and return. `at` is where each keeps those bits. */
 static void aux_effect(PPCContext *c, void (*orig)(PPCContext *), uint32_t at)
 {
-    if (!dsp_audio_off()) {
+    if (!dsp_audio_off() && !g_old3ds && !dsp_direct()) {     /* too much for an Old 3DS */
         orig(c);
         return;
     }
@@ -274,11 +310,46 @@ void snd_ReverbStd(PPCContext *c, void (*orig)(PPCContext *))
 }
 void snd_Delay(PPCContext *c, void (*orig)(PPCContext *))     { (void)orig; aux_effect(c, hle_DelayProcess, 52); }
 
+/* The chip keeps real time, whatever has become of the game's own clock
+ * (frame_clock in hle_os.c), so the sound library has to as well: a turn every
+ * 30 ms, or as soon as the game lets it, for all the time since the last. A
+ * turn costs about the same however long the time it stands for; at 15 ms a
+ * recording is no closer to the software mixer's than at 30. */
+#define DIRECT_US 30000u
+static void direct_turn(void)
+{
+    static uint64_t due, done;
+    uint64_t now = plat_time_us();
+    if (now < due || (s_csr & CSR_AIDINT) || s_ax_state != AX_WAIT_SIZE)
+        return;
+    uint32_t len = (uint32_t)(s_dma_ctrl & 0x7FFF) * 32, period = len / 4 * 1000 / 32;
+    if (!period)
+        period = 3000;
+    uint32_t n = (uint32_t)((now - done) / period);
+    if (!done || n > 64) {                 /* it has been away: not all of that at once */
+        n = 1;
+        done = now;
+    } else {
+        done += (uint64_t)n * period;
+    }
+    due = now + DIRECT_US;
+    g_aud_ticks = n ? n : 1;
+    s_dma_cur = ((uint32_t)s_dma_hi << 16 | s_dma_lo) & 0x03FFFFE0u;
+    s_dma_left = len;
+    g_snd_turns++;
+    s_csr |= CSR_AIDINT;
+    rt_raise();
+}
+
 void dsp_update(void)
 {
     list_finished();
     if (!(s_dma_ctrl & 0x8000))
         return;
+    if (dsp_direct()) {
+        direct_turn();
+        return;
+    }
     uint64_t now = rt_time_us();
     if (now < s_next_aid_us)
         return;
@@ -297,10 +368,11 @@ void dsp_update(void)
             s_free_us = 0;
             return;
         }
-        /* the game gets a turn between any two, however late the sound is */
+        /* the game gets a turn between any two, however late the sound is; a
+         * PC has the time, and may not look here again for a whole frame */
         if (!s_free_us)
             s_free_us = now;
-        if (now - s_free_us < 500)
+        if (ON_CONSOLE && now - s_free_us < 500)
             return;
         s_free_us = 0;
         int queued = plat_audio_queued();
@@ -375,16 +447,15 @@ void dsp_update(void)
         /* That derived cap keeps the console's audio-to-video ratio, which
          * is right when anyone can hear the result. In this build the output
          * is muted, so the only reason to run the sound library at all is
-         * that the game waits on it -- a loading screen will not advance
-         * until a sound reports finished. One frame's worth per video frame
-         * is enough for that, and at the derived cap the sound library was
-         * still the largest single cost in the guest profile: 15.6% of
-         * samples against 2.0% at one. Fidelity nobody can hear is not
-         * worth five times the work. */
+         * that the game waits on it. One turn per video frame is enough for
+         * that, and at the derived cap the sound library was still the
+         * largest single cost in the guest profile: 15.6% of samples against
+         * 2.0% at one. That turn has to stand for all the time since the
+         * last, though (g_aud_ticks): counted as 3 ms it made every sound
+         * last five times as long, and the game does wait for some of them:
+         * after "Select Players", for one. */
         if (dsp_audio_off())
             cap = 1;
-        else
-            cap = 1000;                  /* heard: paced by the queue, above */
         static int over = -1;
         if (over < 0)
             over = rt_debug_num("aud_per_frame", 0);
@@ -392,7 +463,8 @@ void dsp_update(void)
             cap = (uint32_t)over;
         if (cap < 1)
             cap = 1;
-        {
+        /* heard, the queue above sets the pace, also while nothing is drawn */
+        if (dsp_audio_off() || over > 0) {
             static uint32_t frame, used;
             static uint64_t last_real;
             uint64_t real = plat_time_us();
@@ -400,10 +472,22 @@ void dsp_update(void)
                 frame = g_progress;
                 used = 0;
             }
-            if (used >= cap && real - last_real < 1000000)
+            int brief = dsp_audio_off() && over <= 0;
+            if (used >= cap && real - last_real < (brief ? 50000u : 1000000u))
                 return;              /* this frame has had its share */
             used++;
             last_real = real;
+            if (brief) {
+                static uint64_t s_heard_us;
+                uint32_t n = (uint32_t)((now - s_heard_us) / period);
+                if (now < s_heard_us || n > 16) {
+                    n = 16;
+                    s_heard_us = now;
+                } else {
+                    s_heard_us += n * period;
+                }
+                g_aud_ticks = n ? n : 1;
+            }
         }
     }
     s_dma_cur = addr;
@@ -414,6 +498,7 @@ void dsp_update(void)
      * after the player-count screen, because the transition waits for a sound
      * to finish and the voice never completed. Muting belongs above, in the
      * submit, not here in the guest's timing. */
+    g_snd_turns++;
     s_csr |= CSR_AIDINT;
     rt_raise();
 }

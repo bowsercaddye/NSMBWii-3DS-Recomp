@@ -4,11 +4,13 @@
 #include "runtime.h"
 #include "platform.h"
 #include "net.h"
+#include "menu.h"
 
 void rt_main(void)
 {
     char path[512];
     rt_log("NSMBW recomp runtime");
+    menu_load();
 
     if (mem_init())
         rt_fatal("not enough memory");

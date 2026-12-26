@@ -3,10 +3,24 @@
 uint32_t rt_guest_sp(void);          /* the running guest thread's r1, for profiling */
 #include "ppc_context.h"
 
-#define REL_BASE 0x93400000u
-/* 128 KiB below the RELs, hidden from the game's MEM2 arena, for runtime use
- * (exception context, IOS request buffers). */
-#define RT_SCRATCH_BASE (REL_BASE - 0x20000u)
+/* Guest memory is one piece: MEM1, and MEM2 right behind it instead of at
+ * 0x90000000 (config/patches.txt says why). */
+#define MEM1_SIZE 0x01800000u
+#define MEM2_BASE 0x81800000u
+#define MEM2_END 0x84C00000u           /* 52 of its 64 MiB: a console keeps the rest for itself */
+/* behind it the RELs' data (recomp/analyze.py) and the locked cache */
+#define REL_DATA_BASE MEM2_END
+#define RT_LOCKED_CACHE 0x84CF0000u
+#define RT_WPAD_BLOCKS 0x84CF4000u     /* hle_KPADInit: 4 of 4 KiB */
+#define RT_HIGH_END 0x84CF8000u
+#define GUEST_END 0x84D00000u
+#define GUEST_RAM (GUEST_END - 0x80000000u)
+/* The DOL's PowerPC code: it runs recompiled, nobody reads it, and it is not loaded. */
+#define DOL_CODE 0x80010000u
+#define DOL_CODE_END 0x802D0000u
+/* the last 128 KiB of MEM2, hidden from the game's arena, for runtime use
+ * (exception context, IOS request buffers) */
+#define RT_SCRATCH_BASE (MEM2_END - 0x20000u)
 #define RT_EXC_CONTEXT  (RT_SCRATCH_BASE + 0x0000u)   /* OSContext, 0x2C8 bytes */
 
 #define MSR_EE 0x8000u
@@ -14,8 +28,15 @@ uint32_t rt_guest_sp(void);          /* the running guest thread's r1, for profi
 extern uint8_t *g_mem1, *g_mem2;
 
 #if defined(_MSC_VER)
+#include <intrin.h>
 #define RT_NORETURN __declspec(noreturn)
 #define RT_PRINTF(a, b)
+/* the few of GCC's atomics the runtime uses, on 32-bit values */
+#define __ATOMIC_SEQ_CST 0
+#define __sync_synchronize() _mm_mfence()
+#define __atomic_add_fetch(p, n, o) (_InterlockedExchangeAdd((volatile long *)(p), (n)) + (n))
+#define __atomic_sub_fetch(p, n, o) (_InterlockedExchangeAdd((volatile long *)(p), -(n)) - (n))
+#define __atomic_load_n(p, o) _InterlockedOr((volatile long *)(p), 0)
 #else
 #define RT_NORETURN __attribute__((noreturn))
 #define RT_PRINTF(a, b) __attribute__((format(printf, a, b)))
@@ -31,6 +52,12 @@ void guest_read(void *dst, uint32_t addr, uint32_t len);
 /* iso.c: unencrypted Wii disc image, game partition */
 int iso_open(const char *path);
 int iso_read(uint64_t part_offset, void *dst, uint32_t len);   /* partition-relative */
+uint32_t iso_read_ahead(uint64_t part_offset, void *dst, uint32_t len);  /* for ios_poll's thread: iso_read lets that finish */
+void iso_seen(uint64_t part_offset, uint32_t len);             /* the game asks for what that thread has read */
+void iso_count(int kept);
+void iso_log(void);
+void ios_poll(void);                                           /* answer a read that has come in */
+int ios_reading(void);                                         /* 1: one is under way */
 /* Which part of the opening the game last loaded files for. */
 enum { OPENING_BOOT, OPENING_TITLE, OPENING_MOVIE, OPENING_MAP };
 extern volatile int g_opening;
@@ -41,7 +68,12 @@ uint8_t port_splash(int x, int y);                              /* port_art.c */
 void port_patch_font(uint32_t off, uint8_t *p, uint32_t len);
 uint32_t iso_open_course(const char *path);                     /* its size, 0 without one */
 #define ISO_COURSE_OFFSET 0x3C0000000ull                        /* where iso_read serves it */
+int iso_read_aside(uint64_t part_offset, void *dst, uint32_t len); /* for the lower screen's thread: a file of its own */
 int iso_read_raw(uint64_t disc_offset, void *dst, uint32_t len);
+/* sound_3ds.c: samples read from the disc when first played */
+int samples_skip(uint64_t off, uint32_t guest, const uint8_t *data, uint32_t n);
+void samples_need(uint32_t guest, uint32_t n);
+void samples_log(void);
 uint64_t iso_partition_offset(void);
 
 /* loader.c */
@@ -78,7 +110,10 @@ void rt_time_adapt(void);
  * clock:
  *   core 0, the guest:    PROF_AUDIO, PROF_IDLE, PROF_RINGFULL, PROF_GXSYNC
  *   core 2, the renderer: PROF_TL, PROF_SUBMIT, PROF_TEX, PROF_GPUWAIT
- * PROF_TEX is a part of PROF_SUBMIT, not a bucket beside it.
+ * PROF_TEX is a part of PROF_SUBMIT, not a bucket beside it. The renderer's
+ * whole time is PROF_GX; of it, PROF_LIST is spent on the models' lists, with
+ * PROF_STATE (setting up for them) and PROF_CHECK (have they changed?) inside,
+ * and PROF_COPY on copies out of the frame buffer and handing over a picture.
  *
  * There is deliberately no bucket for the write-gather pipe. One was tried:
  * plat_time_us is an SVC and costs more than the few dozen instructions of
@@ -90,7 +125,8 @@ void rt_time_adapt(void);
  * used to print subtracted core 2's time from core 0's wall clock and
  * reported a "game+rest" of -31%. */
 enum { PROF_TL, PROF_SUBMIT, PROF_TEX, PROF_AUDIO, PROF_GPUWAIT, PROF_IDLE,
-       PROF_RINGFULL, PROF_GXSYNC, PROF_SLOTS };
+       PROF_RINGFULL, PROF_GXSYNC,
+       PROF_GX, PROF_LIST, PROF_STATE, PROF_CHECK, PROF_COPY, PROF_SLOTS };
 #ifdef __3DS__
 uint64_t plat_time_us(void);
 extern uint64_t g_prof_us[PROF_SLOTS];
@@ -105,6 +141,11 @@ extern uint64_t g_prof_us[PROF_SLOTS];
 #define RT_PROF_EVERY 64
 #endif
 extern uint32_t g_prof_tick;
+/* Sections entered hundreds of times a picture: timed in one picture of eight */
+extern int g_prof_pic;
+#define PROF_PBEGIN(name) uint64_t prof_t0_##name = g_prof_pic ? plat_time_us() : 0
+#define PROF_PEND(name, slot) \
+    (prof_t0_##name ? (void)(g_prof_us[slot] += (plat_time_us() - prof_t0_##name) * 8) : (void)0)
 #if RT_PROF_EVERY
 #define PROF_SBEGIN(name) uint64_t prof_t0_##name = (g_prof_tick & (RT_PROF_EVERY - 1)) ? 0 : plat_time_us()
 #define PROF_SEND(name, slot) \

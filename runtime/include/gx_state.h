@@ -22,12 +22,47 @@ typedef struct {
      * rgba. BP 0xE0-0xE7 hold either, selected by bit 23 of each write. */
     float tev_reg[4][4];
     float tev_konst[4][4];
+    uint32_t tev_raw[16];        /* the same as written: 0xE0-0xE7 as registers, then as konst */
 } GXState;
 
 extern GXState g_gx;
 /* bumped by writes that change draw state (BP, XF registers, CP matrix
  * indices) and by XF memory writes (matrices): equal counters, same state */
 extern uint32_t g_gx_state_gen, g_gx_xfmem_gen;
+/* Which registers have been written with another value: one bit each, set here
+ * and cleared by the backend when it has looked. BP registers by number, then
+ * the XF registers, the CP's matrix indices, and tev_raw. */
+#define GXR_XF    0x100
+#define GXR_MTX   (GXR_XF + 0x58)
+#define GXR_TEV   0x160
+#define GXR_COUNT 0x170
+extern uint32_t g_gx_dirty[(GXR_COUNT + 31) / 32];
+static inline uint32_t gx_reg(uint32_t r)
+{
+    return r < GXR_XF ? g_gx.bp[r] : r < GXR_MTX ? g_gx.xf_regs[r - GXR_XF] :
+           r >= GXR_TEV ? g_gx.tev_raw[r - GXR_TEV] : r == GXR_MTX ? g_gx.cp_matidx_a : g_gx.cp_matidx_b;
+}
+
+/* Numbers in display lists, which lie at any address. The compiler makes one
+ * load of the bytes, and where that crosses into the next page of memory,
+ * Azahar takes the rest from whatever comes after the first page on its side:
+ * a console does not. A primitive's count came out as 0 there, and the bridge
+ * of world 4's map was drawn from nonsense, as a dark rectangle over a quarter
+ * of the picture. */
+static inline uint32_t gx_be16(const uint8_t *p)
+{
+    uint32_t a = p[0];
+#ifdef __3DS__
+    __asm__("" : "+r"(a));       /* two loads */
+#endif
+    return a << 8 | p[1];
+}
+static inline uint32_t gx_be32(const uint8_t *p)
+{
+    if (((uintptr_t)p & 0xFFF) > 0xFFC)
+        return gx_be16(p) << 16 | gx_be16(p + 2);
+    return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3];
+}
 
 /* --- XF registers (index from 0x1000) */
 #define XF_NUM_COLORS    0x09
@@ -57,6 +92,7 @@ static inline float gx_xf_float(uint32_t raw) { union { uint32_t u; float f; } c
 #define BP_EFB_TL         0x49
 #define BP_EFB_SIZE       0x4A
 #define BP_COPY_DEST      0x4B
+#define BP_COIN           0x4C     /* nothing on the Wii: coins.c to gfx_c3d.c */
 #define BP_COPY_STRIDE    0x4D
 #define BP_COPY_YSCALE    0x4E
 #define BP_CLEAR_AR       0x4F
@@ -77,6 +113,13 @@ static inline float gx_xf_float(uint32_t raw) { union { uint32_t u; float f; } c
 #define BP_TX_TLUT(n)   ((n) < 4 ? 0x98 + (n) : 0xB8 + (n) - 4)
 
 #define BITS(v, lo, n) (((v) >> (lo)) & ((1u << (n)) - 1))
+
+/* BP_COIN: the next copy is of a coin (bit 8: which) at one of 32 angles (bits
+ * 0-4), to be kept; or it is no copy, but that kept picture put in its place */
+#define COIN_NEW        0x8000u
+#define COIN_USE        0x4000u
+extern volatile uint32_t g_coin_have[2];  /* angles there are pictures of */
+extern volatile uint32_t g_tilesets;      /* tilesets made from the game's memory so far */
 
 /* --- Transformed vertex handed to the render backends */
 typedef struct {
@@ -100,6 +143,8 @@ extern uint32_t g_vtx_stats[24];
 extern uint32_t g_last_index[16];      /* per-vertex work breakdown, see gx_vertex.c */
 extern uint32_t g_gfx_prims_last;
 extern int g_gfx_skip_frame;
+extern uint32_t g_gfx_loads;          /* frame_skip.c */
+extern int g_gfx_hold;
 extern uint32_t g_gfx_prims_seen;    /* primitives offered this frame */
 extern int g_gfx_keep;               /* primitives kept per 16; 16 = all */         /* this frame is simulated but not drawn */    /* primitives in the frame just presented */
 uint32_t gx_vertex_size(int vat);
@@ -128,6 +173,7 @@ const GXTexture *gx_get_texture(int unit);
 const GXTexture *gx_get_texture_key(int unit);   /* pixels may have been dropped */
 void gx_texture_drop(const GXTexture *t);
 void gx_texture_invalidate(void);
+uint32_t gx_texture_gen(void);                   /* counts those */
 void gx_texture_frame(void);
 
 /* --- render backend (gfx_soft.c / gfx_c3d.c) */
@@ -195,6 +241,10 @@ int gx_tl_color(int ch, TLSpec *sp);
 int gx_tl_can(const struct VtxPlan *pl, const TLSpec *sp);
 int gx_tl_rows(const struct VtxPlan *pl, const TLSpec *sp, const uint8_t *data, uint32_t count, uint64_t rows[2]);
 void gx_tl_write(const struct VtxPlan *pl, const TLSpec *sp, const uint8_t *data, uint32_t count, TLVert *out);
+/* texture coordinate i of one vertex, and what goes into it besides the vertex
+ * (0: matrices named by the vertices themselves) */
+const uint8_t *gx_vertex_texgen(const struct VtxPlan *pl, const uint8_t *data, int i, float out[3]);
+uint32_t gx_texgen_state(const struct VtxPlan *pl, int i);
 /* A display list that holds nothing but primitives of one vertex format and the
  * matrix loads of an animated model's bones (all of a model's do), looked at
  * without drawing it. */

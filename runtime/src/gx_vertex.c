@@ -226,7 +226,7 @@ static const uint8_t *attr_ptr(const VtxPlan *pl, uint32_t type, const uint8_t *
         index = **cur;
         *cur += 1;
     } else {
-        index = (*cur)[0] << 8 | (*cur)[1];
+        index = gx_be16(*cur);
         *cur += 2;
     }
     g_last_index[array & 15] = index;   /* diagnostic, see g_vtx_stats[23] */
@@ -771,6 +771,33 @@ void gx_texgen(const GXRawVertex *in, int i, float out[3])
     texgen_regular(in, i, s_xp.gen[i], out);
 }
 
+#ifdef __3DS__
+const uint8_t *gx_vertex_texgen(const VtxPlan *pl, const uint8_t *data, int i, float out[3])
+{
+    static GXRawVertex v;
+    data = load_vertex(pl, data, &v);
+    texgen_regular(&v, i, s_xp.gen[i], out);
+    return data;
+}
+
+uint32_t gx_texgen_state(const VtxPlan *pl, int i)
+{
+    if (i >= s_xp.ngen || BITS(s_xp.gen[i], 4, 3) || (pl->pnmtx_direct | pl->texmtx_direct))
+        return 0;
+    uint32_t h = s_xp.gen[i] ^ s_xp.dual << 31;
+    const uint32_t *m = &g_gx.xf_mem[(s_xp.texmtx[i] * 4) & 0xFFF];
+    for (int k = 0; k < 12; k++)
+        h = (h ^ m[k]) * 16777619u;
+    if (s_xp.dual) {
+        h = (h ^ s_xp.post[i]) * 16777619u;
+        m = &g_gx.xf_mem[0x500 + BITS(s_xp.post[i], 0, 6) * 4];
+        for (int k = 0; k < 12; k++)
+            h = (h ^ m[k]) * 16777619u;
+    }
+    return h | 1;
+}
+#endif
+
 static void prep_lights_cached(void);
 void gx_prep_lights(void) { prep_lights_cached(); }
 
@@ -1156,10 +1183,10 @@ int gx_tl_rows(const VtxPlan *pl, const TLSpec *sp, const uint8_t *data, uint32_
         const uint8_t *base_ = pl->abase[array]; \
         const uint32_t st_ = pl->astride[array]; \
         if ((type) == 3) { \
-            p = base_ + (uint32_t)(s_[0] << 8 | s_[1]) * st_; \
+            p = base_ + gx_be16(s_) * st_; \
             for (;; d += sizeof(TLVert)) { \
                 const uint8_t *q_ = p; \
-                if (n_ > 1) { s_ += vs; q_ = base_ + (uint32_t)(s_[0] << 8 | s_[1]) * st_; __builtin_prefetch(q_ + skip); } \
+                if (n_ > 1) { s_ += vs; q_ = base_ + gx_be16(s_) * st_; __builtin_prefetch(q_ + skip); } \
                 body; \
                 if (!--n_) break; \
                 p = q_; \
@@ -1356,12 +1383,12 @@ int gx_list_next(const GXList *li, const uint8_t **p, const uint8_t *end, GXList
     it->load = 0;
     if (IS_LOAD(*q)) {
         it->load = *q;
-        it->val = (uint32_t)q[1] << 24 | (uint32_t)q[2] << 16 | (uint32_t)q[3] << 8 | q[4];
+        it->val = gx_be32(q + 1);
         *p = q + 5;
         return 1;
     }
     it->prim = (*q >> 3) & 7;
-    it->count = (uint32_t)q[1] << 8 | q[2];
+    it->count = gx_be16(q + 1);
     it->data = q + 3;
     *p = q + 3 + it->count * li->pl->vsize;
     return 1;
@@ -1390,7 +1417,7 @@ int gx_list_scan(uint32_t addr, const uint8_t *src, uint32_t size, GXList *li, i
         }
         if (IS_LOAD(*p)) {
             /* a position, normal or texture matrix; nothing the setup reads */
-            if (end - p < 5 || ((uint32_t)(p[3] & 15) << 8 | p[4]) >= 0x500)
+            if (end - p < 5 || (gx_be16(p + 3) & 0xFFF) >= 0x500)
                 return 0;
             li->nloads++;
             fresh = 1;
@@ -1400,7 +1427,7 @@ int gx_list_scan(uint32_t addr, const uint8_t *src, uint32_t size, GXList *li, i
         if (*p < 0x80 || *p >= 0xC0 || (*p & 7) != li->vat || end - p < 3)
             return 0;
         int prim = (*p >> 3) & 7;
-        uint32_t n = (uint32_t)p[1] << 8 | p[2];
+        uint32_t n = gx_be16(p + 1);
         const uint8_t *data = p + 3;
         if ((uint32_t)(end - data) < n * pl->vsize)
             return 0;
@@ -1420,7 +1447,7 @@ int gx_list_scan(uint32_t addr, const uint8_t *src, uint32_t size, GXList *li, i
                 continue;
             const uint8_t *s = data + off;
             for (uint32_t k = 0; k < n; k++, s += pl->vsize) {
-                uint32_t x = at->type == 2 ? s[0] : (uint32_t)s[0] << 8 | s[1];
+                uint32_t x = at->type == 2 ? s[0] : gx_be16(s);
                 if (x < lo[i]) lo[i] = x;
                 if (x > hi[i]) hi[i] = x;
             }
@@ -1492,6 +1519,19 @@ void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
         return;
     if (!s_exp.no_submit && gfx_draw_direct(draw_setup(vat), data, count, prim, ntri))
         return;
+    /* What follows in an open batch goes from the game's arrays straight into
+     * the GPU's; the first of it takes the long way, 188 bytes a vertex. So
+     * something long opens its batch with its first few vertices. Not with an
+     * indirect texture, where four vertices alone mean something else. */
+    static int opened;
+    if (!opened && count > 24 && prim <= 3 && !(g_gx.bp[0] >> 16 & 7)) {
+        uint32_t vs = gx_vertex_size(vat), n = prim == 2 ? 3 : 4, step = prim == 3 ? 2 : n;
+        opened = 1;
+        gx_draw_primitive(op, data, n);
+        gx_draw_primitive(op, data + step * vs, count - step);
+        opened = 0;
+        return;
+    }
     /* In parts, so that the buffers taken for the first primitives always do:
      * on an Old 3DS the heap soon has no larger piece left, and the ground of
      * the world map was dropped for it. 240 is whole quads and triangles; a

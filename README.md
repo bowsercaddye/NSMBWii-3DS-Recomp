@@ -9,6 +9,7 @@ and compiled for the console's own processor, no emulator involved.*
 
 ![3DS](https://img.shields.io/badge/New%203DS%20%2F%20Old%203DS-in%20progress-orange)
 ![Windows](https://img.shields.io/badge/Windows-playable-brightgreen)
+![Version](https://img.shields.io/badge/version-1.1.0-blue)
 ![Status](https://img.shields.io/badge/status-experimental-yellow)
 
 </div>
@@ -19,20 +20,22 @@ and compiled for the console's own processor, no emulator involved.*
 > generated code, `rel_image.bin`, `.cia`/`.cxi` files) stays on your computer and
 > **must not be shared**.
 
+<div align="center">
+
+| | |
+|---|---|
+| <img src="docs/images/3ds_title.png" width="400" alt="Title screen on the 3DS"> | <img src="docs/images/3ds_map.png" width="400" alt="World 5 map on the 3DS"> |
+| <img src="docs/images/3ds_course.png" width="400" alt="Course 4-1 on the 3DS, with all the counters of the Wii on the upper screen"> | <img src="docs/images/3ds_nsmb2_ui.png" width="400" alt="Course 5-1 on the 3DS, with only coins and time on the upper screen"> |
+| <img src="docs/images/3ds_menu_ui.png" width="400" alt="The menu on the lower screen, with the choice of the counters"> | <img src="docs/images/3ds_birthday.png" width="400" alt="Princess Peach's birthday, in the opening, on the 3DS"> |
+
+*Both screens of the Old 3DS version, in the Azahar emulator. Second row: the counters of the
+upper screen as on the Wii (left) and as in New Super Mario Bros. 2 (right); the menu switches
+between them. The frame rate on the lower screen is the emulator's: a real console is much
+slower, see [below](#what-works).*
+
+</div>
+
 ---
-
-## Easy way: drag and drop
-
-Windows 10 or 11, nothing to install:
-
-1. Download `NSMBWii-3DS-Builder.exe` from the **Releases** page.
-2. Drop your own disc on it: an unencrypted ISO, or the folder you get in Dolphin with
-   *Properties > Filesystem > Data Partition > Extract Files...*. Only the American
-   release, SMNE01 revision 2, works.
-3. After a few minutes `nsmbw3ds_full.cia` is beside the program. Install it with FBI.
-
-The program contains no game data, and the CIA contains yours: do not share the CIA.
-`python tools/builder/make_builder.py <python embeddable zip>` makes the program.
 
 ## What works
 
@@ -42,70 +45,91 @@ The program contains no game data, and the CIA contains yours: do not share the 
 | World map and levels | ✅ 60 fps | ⚠️ slow | 🐢 very slow |
 | Graphics | ✅ | ✅ mostly | ✅ mostly, smaller textures |
 | 16:9 picture | ✅ | ✅ | ✅ |
-| Sound | ✅ | ⚠️ off by default, untested | ❌ |
+| Sound | ✅ | ⚠️ on, needs `dspfirm.cdc` | ⚠️ works, off by default: it costs speed |
+| Lower screen: way to the goal, star coins, score, coins, item in reserve, menu | — | ✅ | ✅ |
+| Upper screen: counters as on the Wii, or as in New Super Mario Bros. 2 | as on the Wii | ✅ | ✅ |
 | Save data | ✅ | ✅ | ✅ |
 
 The 3DS version is **one `.cia` for every model**: it sees at start which console it is on.
 
 **How fast is it on a 3DS?**
 
-Not fast enough yet. Frames per second:
+Measured on a **real Old 3DS, with sound**, version 1.1.0, with up to 3 steps of the game for
+each picture (menu, `FPS`):
 
-| | Title screen | World 1 map | Course 1-1 |
-|---|---|---|---|
-| Old 3DS, in the Azahar emulator | 18 | 10 - 11 | 23 - 29 |
-| New 3DS, in the Azahar emulator | 47 - 57 | 55 - 57 | 55 - 57 |
+| Scene | Pictures per second | Speed of the game |
+|---|---|---|
+| Map of world 1 | about 9, at times down to 2 | about 75%, then 14% |
+| Course 1-1 | about 11 | about 55% |
+| Bowser's castle | about 9 | about 30% |
+| Credits | about 5 | about 17% |
 
-**A real console is slower than the emulator**, which does not count the time spent waiting
-for memory. The version before this one gave 11 fps on the title screen in Azahar and
-**3.5 on a real Old 3DS**. This version has not been measured on a console yet, and no
-version has been measured on a real New 3DS.
+An Old 3DS starts with 1 step for each picture, which makes the game itself slower. So it is in
+slow motion, but it can be played: Bowser's castle has been finished on that console, through to
+the end of the credits. A world map takes about 10 seconds to load.
+
+No figures from a real New 3DS yet. The Azahar emulator shows much higher frame rates than a
+console, because it does not count the time spent waiting for memory. The lower screen shows
+the frame rate while you play.
 
 Where the time goes and what comes next is in the
 [performance report](docs/3DS_PERFORMANCE_REPORT.md).
 
+## Known issues
+
+- **The final movie is black** on the 3DS.
+- The map of world 1 can drop to about 2 pictures a second for a while on an Old 3DS.
+
 ## Get started
 
-You need:
-- your own *New Super Mario Bros. Wii* disc image, **USA rev 2 (SMNE01)**, unencrypted;
-- **Python 3.10+** and, depending on the target, **Visual Studio** (Windows) or
-  **devkitPro** (3DS).
+You build the game yourself, on a Windows PC, from your own disc. One script does the work.
 
-Then it is three steps:
+### For the 3DS
 
-```bash
-python tools/extract_disc.py nsmbwii.iso game     # 1. extract the disc
-python -m recomp game build/gen                   # 2. translate the game code
-python tools/build_pc.py                          # 3. build for Windows...
-make cia                                          #    ...or for the 3DS (devkitPro shell)
-```
+You need a 3DS or 2DS with custom firmware (Luma3DS) and FBI.
 
-👉 **Step by step, with every tool and where each file goes:
-[docs/BUILDING.md](docs/BUILDING.md)**
+1. **Install** [Python](https://www.python.org/) 3.10 or later (tick *"Add python.exe to PATH"*)
+   and [devkitPro](https://devkitpro.org/wiki/Getting_Started) with the group **3ds-dev**.
+2. **Download this project**: *Code > Download ZIP*, and unpack it.
+3. **Put your disc image** in the project folder, with the name `nsmbwii.iso`. It has to be the
+   American release, **USA rev 2 (SMNE01)**, and **unencrypted**.
+4. **Open a terminal** in the project folder and write:
 
-## Where the files go
+   ```powershell
+   .\build quick
+   ```
 
-**3DS**: install `nsmbw3ds.cia` with FBI, and put the game data on the SD card. It stays
-there: after an update only the `.cia` (~23 MB) has to be installed again.
+   The first time takes a while. At the end it says `DONE`.
+5. **Copy these files to the SD card**:
 
-```
-SD:/3ds/nsmbw/
-├── game.iso          your disc image (FAT32: must be under 4 GB)
-└── rel_image.bin     from build/gen/
-```
+   | File on the PC | Where on the SD card |
+   |---|---|
+   | `nsmbwii.iso` | `SD:/3ds/nsmbw/game.iso` (note the new name) |
+   | `build/gen/rel_image.bin` | `SD:/3ds/nsmbw/rel_image.bin` |
+   | `nsmbw3ds.cia` | anywhere |
 
-Saves go to `SD:/3ds/nsmbw/save/`, the log to `SD:/3ds/nsmbw/log.txt`. With
-`make cia-full` the game data is inside the `.cia` instead, and there is nothing to copy.
+   On a FAT32 card the disc image has to be smaller than 4 GB.
+6. **Install** `nsmbw3ds.cia` with FBI and start the game from the HOME Menu.
 
-**Windows**: next to the project, in `pcdata/`:
+For sound you also need `SD:/3ds/dspfirm.cdc`, made on your console with the homebrew **DSP1**.
+On an Old 3DS add an empty file `SD:/3ds/nsmbw/enable_audio`.
 
-```
-pcdata/
-├── game.iso          your disc image
-└── rel_image.bin     from build/gen/
-```
+**To update**, download the new version and do step 4 again. Then copy `rel_image.bin` and
+install the `.cia` again; `game.iso` and your saves stay where they are.
 
-Saves go to `%LOCALAPPDATA%\NSMBWii\`.
+### For Windows
+
+1. **Install** Python, as above, and [Visual Studio 2022](https://visualstudio.microsoft.com/downloads/)
+   with *"Desktop development with C++"*. devkitPro is not needed.
+2. Do steps 2 and 3 above.
+3. Write `.\build pc` in the terminal, then start `build\pc\nsmbw_pc.exe`.
+
+### More
+
+- Saves and the log are in `SD:/3ds/nsmbw/` on the 3DS. On Windows the saves are in
+  `%LOCALAPPDATA%\NSMBWii\`.
+- Every step by hand, the other kinds of build and what to do when something fails:
+  **[docs/BUILDING.md](docs/BUILDING.md)**. In Italian: [docs/GUIDA_CIA.md](docs/GUIDA_CIA.md).
 
 ## Controls
 
@@ -115,10 +139,13 @@ The Wii Remote is held sideways, as the game expects.
 |---|---|---|
 | D-pad | arrow keys | D-pad / Circle Pad |
 | 2 (jump) | `Z` | A / B |
-| 1 (run, fireball) | `X` | Y |
-| Shake (spin, pick up) | `C` | X / L / R |
+| 1 (run, fireball) | `X` | X / Y |
+| Shake (spin, pick up) | `C` | L / R |
+| A on the world map ("View Map") | `A` | X |
 | + (pause) | `Enter` | START |
-| − | `Backspace` | SELECT |
+| − | `Backspace` | SELECT (short press) |
+| Menu: frame rate limit, courses, bosses, lives, volume, mono or stereo, counters (`UI`) | | hold SELECT |
+| Let the item in reserve fall | | touch it on the lower screen |
 | A / B (menus) | `A` / `B` | — |
 | Quit | close the window | START + SELECT |
 
@@ -138,9 +165,17 @@ Good to know:
 - It is not Download Play: that cannot carry a game of this size, so both consoles
   need it installed, in the same version.
 - Both play from the first player's save. The second player's own save is not touched.
+- The menu (hold SELECT) does not stop the game for two. Courses, bosses, lives and the
+  counters are the first player's to choose; what it says about frame rate and sound is
+  each console's own.
+- The item in reserve is shared: whoever touches it, it comes down over that player.
+- A new scene opens when both consoles have loaded it.
+- Both show the same number of pictures a second: what the slower console can do.
+- The files `map_anim` and `aspect_4_3` have to be the same on both.
 - HOME and sleep are off while connected; START + SELECT quits. The other console then
   plays on alone.
-- Tested with two emulators in one room, not yet on two real consoles.
+- Tested with two emulators in one room (two New 3DS, and a New with an Old one), not yet
+  on two real consoles.
 
 ## Options on the 3DS
 
@@ -152,7 +187,8 @@ An empty file with one of these names in `SD:/3ds/nsmbw/`:
 | `aspect_4_3` | the old 4:3 layout |
 | `no_skip_intro` | watch the opening instead of skipping it |
 | `no_audio` | no sound. It is on by default on a New 3DS, with `SD:/3ds/dspfirm.cdc` |
-| `fps_limit` | holds a number, 15 to 60: most pictures a second (default 25) |
+| `enable_audio` | sound on an Old 3DS too, with `SD:/3ds/dspfirm.cdc` |
+| `fps_limit` | holds a number, 5 to 60: most pictures a second (default 60) |
 
 The full list is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#switches-on-the-3ds).
 
@@ -161,10 +197,10 @@ The full list is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#switches-on-the-3d
 <details>
 <summary><b>Is it playable on an Old 3DS or 2DS?</b></summary>
 
-It starts and draws the game, but it is far too slow to play, and it will stay well under
-full speed. The console gives a program 80 MB (with more, the HOME Menu crashes) and has a
-third of the clock of a New one, so there is no sound, and large textures are at half size
-and in 16-bit color.
+It runs, courses and bosses included, but at about 10 pictures a second, well under full speed. The console gives a program 80 MB (with more, the HOME Menu crashes) and has a
+third of the clock of a New one, so large textures are at half size and in 16-bit color, and
+the sound is off. An empty file `enable_audio` turns it on: the console's sound chip then
+plays the sounds by itself, without reverb. It still costs some of the frame rate.
 </details>
 
 <details>
@@ -219,6 +255,7 @@ GPU), audio, disc, saves, Wii Remote. Technical details are in
 | | |
 |---|---|
 | [docs/BUILDING.md](docs/BUILDING.md) | building for Windows and 3DS, step by step |
+| [docs/GUIDA_CIA.md](docs/GUIDA_CIA.md) | 🇮🇹 the 3DS `.cia` in short, for players, in Italian |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | how it works, project layout, every option and debug switch |
 | [docs/3DS_PERFORMANCE_REPORT.md](docs/3DS_PERFORMANCE_REPORT.md) | where the 3DS time goes, what was done, what does not work, what is next |
 | [tools/lifter/README.md](tools/lifter/README.md) | testing a change to the generated code |
@@ -230,7 +267,12 @@ GPU), audio, disc, saves, Wii Remote. Technical details are in
 - [Dolphin](https://dolphin-emu.org/), for `totaldb.dsy` (GPL) and its documentation
   of the Wii hardware.
 - [devkitPro](https://devkitpro.org/), libctru and citro3d for the 3DS toolchain;
-  [Project_CTR](https://github.com/3DSGuy/Project_CTR) for makerom.
+  [Project_CTR](https://github.com/3DSGuy/Project_CTR) for makerom, included in
+  `tools/bin/` with [its licenses](tools/bin/makerom-LICENSES.txt).
+- [SonWauWau's port to the New 3DS](https://github.com/SonWauWau/nsmbw-new-3ds), for ideas
+  that make the recompiled code faster: parameters and results in real registers, one
+  register for the guest's state, native code for what a course asks all the time and for
+  collisions, and coins drawn once. They are written anew here, no code was taken over.
 
 -claude codex has nothing on cc
 

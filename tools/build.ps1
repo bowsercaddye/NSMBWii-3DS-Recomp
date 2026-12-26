@@ -30,7 +30,7 @@ if ($What -ne 'pc') {
     if ($env:DEVKITPRO -match '^[A-Za-z]:') { $dkp = $env:DEVKITPRO }
     $bash = Join-Path $dkp 'msys2\usr\bin\bash.exe'
     if (!(Test-Path $bash)) { Stop-Build "devkitPro not found in ${dkp}: https://devkitpro.org/wiki/Getting_Started (group 3ds-dev)" }
-    if (!(Test-Path 'tools\bin\makerom.exe')) { Stop-Build 'tools\bin\makerom.exe is missing: https://github.com/3DSGuy/Project_CTR/releases' }
+    if (!(Test-Path 'tools\bin\makerom.exe')) { Stop-Build 'tools\bin\makerom.exe is missing (removed by the antivirus?): git checkout tools/bin/makerom.exe' }
 }
 $azahar = "$env:ProgramFiles\Azahar\azahar.exe"
 if ($What -eq 'install' -and !(Test-Path $azahar)) { Stop-Build "Azahar not found: $azahar" }
@@ -51,6 +51,14 @@ if (!(Test-Path $image) -or (Get-Item $image).LastWriteTimeUtc -lt $newest) {
     Write-Step 'Recompiling the game code (about 2 minutes)'
     & (Find-Python) -m recomp game build/gen
     if ($LASTEXITCODE) { Stop-Build 'recompiling the game code' }
+}
+
+# The banner on the HOME Menu: the logo and the sound of the Wii channel.
+$banner = 'build\banner.bnr'
+if ($What -ne 'pc' -and (Test-Path 'game\files\opening.bnr') -and
+    (!(Test-Path $banner) -or (Get-Item $banner).LastWriteTimeUtc -lt (Get-Item 'tools\make_banner.py').LastWriteTimeUtc)) {
+    & (Find-Python) tools\make_banner.py game/files/opening.bnr build/banner.bnr
+    if ($LASTEXITCODE) { Write-Host 'No banner from the disc: the one in assets is used.' }
 }
 
 # The game data that the PC build reads and the full CIA packs.

@@ -7,9 +7,12 @@ import struct
 from .binfmt import Dol, Rel, apply_relocs, lz11_decompress
 from .ppc import Insn
 
-# Where relocated RELs live in guest memory (top of MEM2). The runtime
-# reserves this range so the game's heaps never touch it.
+# Where relocated RELs live. Their code only needs addresses, to tell one function
+# from another: nothing is ever read there, and nothing is mapped. Their data goes
+# right behind the MEM2 the game can use (runtime.h).
 REL_BASE = 0x93400000
+REL_DATA_BASE = 0x84C00000
+REL_DATA_END = 0x84CF0000        # the locked cache follows, see config/patches.txt
 REL_ORDER = ["d_profileNP", "d_basesNP", "d_enemiesNP", "d_en_bossNP"]
 
 
@@ -30,15 +33,37 @@ class Program:
             rel = Rel.parse(name, raw)
             addr = (rel.place(addr) + 0xFFF) & ~0xFFF
             self.rels[rel.module_id] = rel
-        self.rel_end = addr
+        data = REL_DATA_BASE
+        for rel in self.rels.values():
+            for s in rel.sections:
+                if s and not s.exec:
+                    s.addr = data = (data + 31) & ~31
+                    data += s.size
+        if data > REL_DATA_END:
+            raise SystemExit("the data of the RELs does not fit")
+        self.rel_data_end = data
         self.branch_targets = {}
         apply_relocs(self.rels, self.branch_targets)
         for rel in self.rels.values():
             self.sections += [s for s in rel.sections if s]
         self.sections.sort(key=lambda s: s.addr)
+        self._starts = [s.addr for s in self.sections]
         self.code = [s for s in self.sections if s.exec]
         self.data = [s for s in self.sections if not s.exec and s.data]
-        self._starts = [s.addr for s in self.sections]
+
+    def patch(self, path):
+        """config/patches.txt: `<addr> <word expected> <word instead>`."""
+        for n, line in enumerate(open(path), 1):
+            line = line.split("#")[0].split()
+            if not line:
+                continue
+            a, old, new = (int(x, 16) for x in line)
+            if self.word(a) != old:
+                raise SystemExit(f"{path}:{n}: {self.word(a):08X} at {a:08X}: not the expected version of the game")
+            s = self.section_at(a)
+            b = bytearray(s.data)
+            struct.pack_into(">I", b, a - s.addr, new)
+            s.data = bytes(b)
 
     def section_at(self, a):
         i = bisect.bisect_right(self._starts, a) - 1
@@ -68,6 +93,16 @@ class Program:
         if sec.addr not in cache:
             cache[sec.addr] = self.insns(sec)
         return cache[sec.addr], (addr - sec.addr) // 4
+
+    def small_data(self):
+        """{2: value, 13: value}, from the lis/ori pairs of __init_registers."""
+        if not hasattr(self, "_small_data"):
+            self._small_data = {}
+            stream, idx = self.stream_at(self.entry & ~0xFFF)
+            for i, j in zip(stream[idx:idx + 1024], stream[idx + 1:]):
+                if i.opcd == 15 and i.rA == 0 and i.rD in (2, 13) and j.opcd == 24 and j.rS == j.rA == i.rD:
+                    self._small_data.setdefault(i.rD, (i.simm << 16 | j.uimm) & 0xFFFFFFFF)
+        return self._small_data
 
     def special_entries(self):
         out = {self.entry}
@@ -279,7 +314,27 @@ def discover(prog, extra_starts=()):
         starts |= new
     for fn in funcs:
         _labels(fn)
+    prog.taken = data_ptrs | prog.special_entries() | _named_by_code(prog, funcs)
     return funcs
+
+
+def _named_by_code(prog, funcs):
+    """Functions whose address some code may put together: any lis and any
+    addi or ori of one function that fit, whatever lies between them."""
+    starts = {f.start for f in funcs}
+    out = set()
+    for fn in funcs:
+        high, low = set(), set()
+        for i in fn.insns:
+            if i.opcd == 15 and i.rA == 0:
+                high.add(i.simm << 16 & 0xFFFFFFFF)
+            elif i.opcd == 14 and i.rA not in (0, 1, 2, 13):
+                low.add(i.simm)
+            elif i.opcd == 24:
+                low.add(i.uimm)
+        out |= {v for h in high if prog.section_at(h) or prog.section_at(h - 0x8000)
+                for v in ((h + l) & 0xFFFFFFFF for l in low) if v in starts}
+    return out
 
 
 def _partition(prog, code_insns, starts):

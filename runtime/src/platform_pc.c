@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "platform.h"
+#include "ppc_context.h"
 
 struct plat_sem { HANDLE h; };
 
@@ -63,7 +64,7 @@ int plat_thread_start(void (*fn)(void *), void *arg, uint32_t stack_size)
 }
 
 /* ---- watchdog: NSMBW_WATCHDOG=<seconds> prints symbolized host stacks of
- * guest threads periodically (function names f_XXXXXXXX = guest addresses) */
+ * guest threads periodically (function names x_, q_ or g_XXXXXXXX = guest addresses) */
 #include <dbghelp.h>
 #pragma comment(lib, "dbghelp.lib")
 #pragma comment(lib, "user32.lib")
@@ -123,7 +124,7 @@ static DWORD WINAPI watchdog(LPVOID p)
     }
 }
 
-/* stack of the calling thread, symbolized (f_XXXXXXXX = guest functions) */
+/* stack of the calling thread, symbolized (x_, q_ or g_XXXXXXXX = guest functions) */
 void plat_dump_stack(void)
 {
     static int sym_init;
@@ -269,8 +270,28 @@ int plat_service_thread_start(void (*fn)(void *), void *arg, uint32_t stack_size
     return plat_thread_start(fn, arg, stack_size);
 }
 
+/* NSMBW_FAKE_CLOCK=1: time passes each time one of the game's threads asks for it
+ * and not with the clock on the wall, so a run repeats itself exactly and two
+ * versions can be compared (NSMBW_HASH, tools/compare_runs.py). It passes when the
+ * game waits, and hardly while it works: a function that got faster changes
+ * nothing. Needs NSMBW_GX_THREAD=0. */
+#define FAKE_US 65536ull
+static volatile uint64_t s_fake = 5000000 * FAKE_US;
+static int s_fake_on = -1;
+static __declspec(thread) uint32_t s_fake_step;     /* 0: not one of the game's threads */
+
+int plat_fake_clock(int waiting)        /* called by the game's threads: true if it is on */
+{
+    s_fake_step = waiting ? FAKE_US / 32 : 1;
+    return s_fake_on > 0;
+}
+
 uint64_t plat_time_us(void)
 {
+    if (s_fake_on < 0)
+        s_fake_on = getenv("NSMBW_FAKE_CLOCK") != NULL;
+    if (s_fake_on)
+        return (s_fake += s_fake_step) / FAKE_US;
     static LARGE_INTEGER freq;
     LARGE_INTEGER now;
     if (!freq.QuadPart)
@@ -288,6 +309,10 @@ uint64_t plat_time_us(void)
  * for some processes; a high-resolution waitable timer sleeps ~1 ms reliably */
 void plat_sleep_us(uint32_t us)
 {
+    if (s_fake_on > 0 && s_fake_step) {
+        s_fake += us * FAKE_US;
+        return;
+    }
     static __declspec(thread) HANDLE timer;
     if (us < 500) {
         Sleep(0);
@@ -401,15 +426,50 @@ const char *plat_save_dir(void)
     return dir;
 }
 
+/* NSMBW_HASH=<file>: a number for each 64 KiB of guest memory, every frame;
+ * NSMBW_HASH_DUMP=<n,n..>: the whole memory at those frames, in <file>.<n> */
+#define HASH_FIRST 0x8000u              /* MEM1, MEM2 and the data of the RELs */
+#define HASH_LAST 0x84D0u
+
+static void hash_memory(int frame)
+{
+    static FILE *out;
+    const char *name = getenv("NSMBW_HASH"), *at = getenv("NSMBW_HASH_DUMP");
+    if (!name || !out && !(out = fopen(name, "wb")))
+        return;
+    for (uint32_t p = HASH_FIRST; p < HASH_LAST; p++) {
+        const uint64_t *q = (const uint64_t *)host_ptr(p << 16);
+        uint64_t x = 0;
+        for (int i = 0; i < 8192; i++)
+            x = (x ^ q[i]) * 0x100000001B3ull + (x >> 47);
+        uint32_t v = (uint32_t)(x ^ x >> 32);
+        fwrite(&v, 4, 1, out);
+    }
+    fflush(out);
+    for (; at && *at; at = strchr(at, ',') ? strchr(at, ',') + 1 : NULL)
+        if (atoi(at) == frame) {
+            char path[512];
+            snprintf(path, sizeof path, "%s.%d", name, frame);
+            FILE *f = fopen(path, "wb");
+            for (uint32_t p = HASH_FIRST; f && p < HASH_LAST; p++)
+                fwrite(host_ptr(p << 16), 1, 65536, f);
+            if (f)
+                fclose(f);
+        }
+}
+
 int plat_frame(void)
 {
     static int frames;
+    hash_memory(frames++);
     const char *max = getenv("NSMBW_MAX_FRAMES");
-    return !(max && ++frames >= atoi(max));
+    return !(max && frames >= atoi(max));
 }
 
 /* Keyboard: arrows, Z = jump, X = run, C = shake, Enter = +, Backspace = -.
  * NSMBW_INPUT="frame:mask,frame:mask,..." scripts input for headless runs. */
+void plat_memory(uint32_t *heap, uint32_t *linear, uint32_t *title) { *heap = *linear = *title = 0; }
+
 uint32_t plat_input(void)
 {
     static const struct { int vk; uint32_t pad; } map[] = {

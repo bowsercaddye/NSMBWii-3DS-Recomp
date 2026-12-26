@@ -19,8 +19,17 @@ int load_dol_from_iso(uint32_t *entry)
         static uint8_t buf[0x8000];
         for (uint32_t done = 0; done < len;) {
             uint32_t n = len - done < sizeof buf ? len - done : (uint32_t)sizeof buf;
+            /* not the code, except its first and last page: see DOL_CODE */
+            uint32_t a = addr + done;
+            if (a >= DOL_CODE && a < DOL_CODE_END) {
+                uint32_t left = DOL_CODE_END - a;
+                done += left < len - done ? left : len - done;
+                continue;
+            }
+            if (a < DOL_CODE && n > DOL_CODE - a)
+                n = DOL_CODE - a;
             iso_read(dol + off + done, buf, n);
-            guest_write(addr + done, buf, n);
+            guest_write(a, buf, n);
             done += n;
         }
     }
@@ -117,8 +126,8 @@ int load_rel_image(const char *path)
         return -1;
     }
     uint32_t base = be32(h), len = be32(h + 4);
-    if (base != REL_BASE) {
-        rt_log("%s: bad header (rebuild with the same recompiler version)", path);
+    if (base != REL_DATA_BASE || len > RT_LOCKED_CACHE - REL_DATA_BASE) {
+        rt_log("%s is of another version: copy the one built together with this program", path);
         fclose(f);
         return -1;
     }

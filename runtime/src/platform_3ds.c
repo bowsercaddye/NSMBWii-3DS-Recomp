@@ -8,6 +8,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "platform.h"
+#include "menu.h"
+#include "hud.h"
 #include "runtime.h"
 #include "guest_ram.h"
 #include "net.h"
@@ -32,7 +34,7 @@ void __wrap___system_allocateHeaps(void)
 {
     g_old3ds = OS_KernelConfig->app_memtype < 6;   /* 6, 7: 124 and 178 MiB, New 3DS only */
     __ctru_heap_size = (g_old3ds ? 9 : 28) * 512 * 1024;
-    __ctru_linear_heap_size = (g_old3ds ? 25 : 104) * 512 * 1024;
+    __ctru_linear_heap_size = (g_old3ds ? 33 : 104) * 512 * 1024;
     __real___system_allocateHeaps();
 }
 
@@ -115,6 +117,34 @@ static void catch_crashes(void)
         threadOnException(crash_handler, (u8 *)stack + CRASH_STACK, WRITE_DATA_TO_HANDLER_STACK);
     else
         rt_log("no handler stack: a crash on this thread will not write crash.txt");
+}
+
+/* The calling thread's stack: every word of it that points into the program.
+ * arm-none-eabi-addr2line -f -e nsmbw3ds.elf names them; some are left from
+ * earlier calls. */
+void plat_dump_stack(void)
+{
+    extern char __start__[], __exidx_start[];
+    uint32_t *sp = (uint32_t *)__builtin_frame_address(0);
+    char buf[128];
+    int n = 0, len = 0, lines = 0;
+    MemInfo mi;
+    PageInfo pi;
+    if (R_FAILED(svcQueryMemory(&mi, &pi, (u32)sp)))
+        return;
+    uint32_t *end = (uint32_t *)(mi.base_addr + mi.size);
+    for (; sp < end && lines < 16; sp++) {
+        if (*sp < (uint32_t)__start__ || *sp >= (uint32_t)__exidx_start)
+            continue;
+        len += snprintf(buf + len, sizeof buf - len, " %08lX", (unsigned long)*sp);
+        if (++n % 8 == 0) {
+            rt_log("  host stack:%s", buf);
+            len = 0;
+            lines++;
+        }
+    }
+    if (len)
+        rt_log("  host stack:%s", buf);
 }
 
 /* hangs: no presented frame for 30 s writes hang.txt once (graphics stage,
@@ -241,6 +271,11 @@ static void profiler(void *arg)
             prof_report();
         }
     }
+#elif defined RT_GXPROF
+    for (;;) {
+        svcSleepThread(1000000LL);
+        gxprof_sample();
+    }
 #endif
 }
 
@@ -274,9 +309,9 @@ static void stack_profiler(void *arg)
     for (;;) {
         svcSleepThread(1000000LL);
         uint32_t ra[48], n = 0, sp = rt_guest_sp();
-        for (int k = 0; k < 48 && sp >= 0x80000000u && sp < 0x94000000u && !(sp & 3); k++) {
+        for (int k = 0; k < 48 && sp >= 0x80000000u && sp < GUEST_END && !(sp & 3); k++) {
             uint32_t next = ld32(sp);
-            if (next <= sp || next >= 0x94000000u)
+            if (next <= sp || next >= GUEST_END)
                 break;
             uint32_t a = func_start(ld32(next + 4));
             uint32_t dup = 0;
@@ -363,6 +398,8 @@ static void watchdog(void *arg)
         GSPGPU_ReadHWRegs(0x400034, &gpu, 4);
         snprintf(buf, sizeof buf, "GPU busy flags %08lX", (unsigned long)gpu);
         report_line(buf);
+        gfxSetDoubleBuffering(GFX_BOTTOM, false);     /* to the picture the text is written on */
+        gfxScreenSwapBuffers(GFX_BOTTOM, false);
         printf("\x1b[25;1H\x1b[31mSTOPPED: no picture for 30 seconds\x1b[0m\n"
                "stage %lu, GPU %08lX, frames %lu\nSee sdmc:/3ds/nsmbw/hang.txt",
                (unsigned long)g_gfx_stage, (unsigned long)gpu, (unsigned long)g_progress);
@@ -508,6 +545,7 @@ static FILE *s_log;
  * lines a window of stats nobody can read as it flies past. Lines now go to a
  * small ring that the status panel prints at a fixed place, so the screen
  * stays legible and log.txt still receives everything. */
+extern int g_gfx_skip_frame;              /* gfx_c3d.c */
 #define LOGRING 7
 #define LOGCOLS 40
 static char s_ring[LOGRING][LOGCOLS];
@@ -554,8 +592,8 @@ static void panel_line(const char *fmt, ...)
  * measurable slice of the very frame time it reports. Cursor positioning
  * rather than a clear, so nothing flickers. */
 /* The bottom screen a player sees: the title, what the buttons do, and
- * nothing else. Drawn once and then left alone -- it never changes, and a
- * console printf twice a second is not free at four frames a second.
+ * the frame rate. Drawn once; after that only the frame rate changes, once a
+ * second, because a console printf is not free at four frames a second.
  *
  * The statistics screen this replaced reported heap, linear and VRAM free,
  * the flag list and a scrolling log. That is the right screen for finding a
@@ -576,20 +614,20 @@ static void panel_port(void)
     panel_line("    Circle Pad / Pad      Move");
     panel_line("");
     panel_line("    A  /  B               Jump");
-    panel_line("    Y                     Run");
-    panel_line("    X  /  L  /  R         Spin");
+    panel_line("    X  /  Y               Run");
+    panel_line("    L  /  R               Spin");
     panel_line("");
-    panel_line("    X                     View Map");
+    panel_line("    X  (on the map)       View Map");
     panel_line("    START                 Pause / Menu");
     panel_line("    SELECT                Select World");
-    panel_line("");
+    panel_line("    SELECT (hold)         Menu");
     panel_line("    START + SELECT        Quit");
     panel_line("");
     panel_line("  -----------------------------------");
     panel_line("");
     int dsp_audio_off(void);
-    if (g_old3ds)
-        panel_line("    Sound needs a New 3DS.");
+    if (g_old3ds && dsp_audio_off())
+        panel_line("    Sound off: add enable_audio");
     else if (!plat_audio_init())
         panel_line("  No sound: run the DSP1 app once");
     else
@@ -601,24 +639,220 @@ static void panel_port(void)
     }
 }
 
+/* pictures shown in a second, on the second row: one short line a second */
+static void panel_fps(void)
+{
+    static uint64_t since;
+    static uint32_t shown;
+    uint64_t now = plat_time_us();
+    shown += !g_gfx_skip_frame;
+    if (!since)
+        since = now;
+    if (now - since < 1000000)
+        return;
+    panel_at(2, 1);
+    panel_line("               %5.1f fps", (double)shown * 1e6 / (double)(now - since));
+    since = now;
+    shown = 0;
+}
+
+void plat_memory(uint32_t *heap, uint32_t *linear, uint32_t *title)
+{
+    struct mallinfo mi = mallinfo();
+    *heap = (uint32_t)mi.fordblks;
+    *linear = linearSpaceFree();
+    *title = (uint32_t)osGetMemRegionFree(MEMREGION_APPLICATION);
+}
+
+/* ---- the lower screen's pictures (hud_art.c)
+ *
+ * On a thread of their own: the scenery of a new place takes a good part of a
+ * second to read and put together. On a New 3DS it has the graphics thread's
+ * core when that one waits. On an Old one it cannot: a title gets a single
+ * thread on core 1, and that is the graphics thread (Azahar lets it have more,
+ * a console does not). So there it shares core 0 with the game. */
+static int s_hud_shares;
+static LightLock s_hud_lock;              /* held for good once the screens are closed */
+
+/* Onto the screen, which has the same order of pixels. `light`: 0 - 256. It has
+ * two pictures, one shown while the other is drawn: what was drawn on the one
+ * is still missing on the other, the next time. */
+static void show(const HudRect *r, int n, int light)
+{
+    static HudRect late[16];
+    static int late_n;
+    LightLock_Lock(&s_hud_lock);
+    uint16_t *fb = (uint16_t *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
+    const uint16_t *from = hud_art_pixels();
+    for (int i = r[0].w == HUD_W ? late_n : 0; i < late_n + n; i++) {
+        HudRect q = i < late_n ? late[i] : r[i - late_n];
+        for (int x = q.x; x < q.x + q.w; x++) {
+            size_t at = (size_t)(x * HUD_H + HUD_H - q.y - q.h), len = (size_t)q.h;
+            if (light >= 256) {
+                memcpy(fb + at, from + at, len * 2);
+            } else if (light <= 0) {
+                memset(fb + at, 0, len * 2);
+            } else {                      /* two at a time: whole columns begin at even ones */
+                const uint32_t *a = (const uint32_t *)(from + (at & ~1u));
+                uint32_t *b = (uint32_t *)(fb + (at & ~1u)), l = (uint32_t)light;
+                for (size_t k = (len + (at & 1) + 1) / 2; k--; a++, b++)
+                    *b = ((*a >> 11 & 0x001F001Fu) * l << 3 & 0xF800F800u) | ((*a >> 5 & 0x003F003Fu) * l >> 3 & 0x07E007E0u) |
+                         ((*a & 0x001F001Fu) * l >> 8 & 0x001F001Fu);
+            }
+        }
+    }
+    int x0 = HUD_W, x1 = 0;
+    for (int i = 0; i < late_n + n; i++) {
+        const HudRect *q = i < late_n ? &late[i] : &r[i - late_n];
+        x0 = q->x < x0 ? q->x : x0;
+        x1 = q->x + q->w > x1 ? q->x + q->w : x1;
+    }
+    svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)(fb + x0 * HUD_H), (u32)(x1 - x0) * HUD_H * 2);
+    memcpy(late, r, sizeof *r * (size_t)n);
+    late_n = n;
+    gfxScreenSwapBuffers(GFX_BOTTOM, false);
+    LightLock_Unlock(&s_hud_lock);
+}
+
+static void hud_thread(void *arg)
+{
+    static const HudRect all = {0, 0, HUD_W, HUD_H};
+    static MenuScreen m;
+    enum { FULL = 256, FADE_US = 350000, SOFT_US = 100000 };       /* from dark to light at least */
+    (void)arg;
+    s32 prio = 0x3F;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    uint64_t t0 = plat_time_us();
+    int ok = hud_art_load(), menu = 0, fresh = 1, shown = -1;
+    float lit = 0;
+    rt_log("lower screen: %s, ready in %lu ms", ok ? "pictures" : "text", (unsigned long)(plat_time_us() - t0) / 1000);
+    int dsp_audio_off(void);
+    const char *note = g_old3ds && dsp_audio_off() ? "Sound off: add enable_audio" : !plat_audio_init() ? "No sound: run the DSP1 app once"
+                     : dsp_audio_off() ? "Sound is off (no_audio)" : NULL;
+    if (ok)
+        gfxSetDoubleBuffering(GFX_BOTTOM, true);
+    hud_ready(ok);
+    /* a picture shown takes the place of the other at the next retrace: until
+     * then the other must not be drawn on */
+    int moving = 0;
+    for (t0 = plat_time_us(); ok; svcSleepThread(moving ? 28000000 : s_hud_shares ? 45000000 : 17500000)) {
+        HudView v;
+        HudRect r[16];
+        uint64_t now = plat_time_us();
+        float us = now - t0 > 100000 ? 100000.0f : (float)(now - t0);
+        t0 = now;
+        hud_view(&v);
+        v.note = note;
+        if (g_menu_open) {
+            if ((menu_draw(&m) || !menu) && hud_art_menu(&m, !menu))
+                show(&all, 1, FULL);
+            menu = 1;
+            continue;
+        }
+        /* Another place: this one goes dark first, if the game has not done
+         * that already. And the light follows the game's, which moves a few
+         * steps at a time, smoothly. */
+        int other = !fresh && hud_art_other(&v);
+        float to = other ? 0 : (float)(v.light * (FULL / 32)), by = (to - lit) * us / SOFT_US, most = FULL * us / FADE_US;
+        by = by > most ? most : by < -most ? -most : by;
+        lit = to - lit < 1.5f && lit - to < 1.5f ? to : lit + by;
+        int n = 0, light = (int)lit;
+        moving = lit != to;
+        /* What is seen to change must do so at an even pace, and a new place
+         * be there when the game is: both before the graphics thread, that is
+         * busy just then. The rest of the time this is only for its pauses,
+         * but the game's thread has hardly any: a small change goes before it. */
+        svcSetThreadPriority(CUR_THREAD_HANDLE, moving || other || !v.light || s_hud_shares ? s_base_prio : prio);
+        if (!other || !light) {
+            uint64_t t = plat_time_us();
+            n = hud_art_draw(&v, fresh || menu, r, 16);
+            fresh = 0;
+            if (other) {
+                rt_log("lower screen: scenery %d in %lu ms", v.scene, (unsigned long)(plat_time_us() - t) / 1000);
+                t0 = plat_time_us();
+            }
+        }
+        if (light != shown || menu)
+            show(&all, 1, light);
+        else if (n && light)
+            show(r, n, light);
+        shown = light;
+        menu = 0;
+    }
+}
+
+void plat_hud_start(void)
+{
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    s_hud_shares = !is_new3ds();
+    if (rt_debug_flag("debug_panel")) {
+        hud_ready(0);
+    } else if (prio >= 0x3F || !create_thread(hud_thread, NULL, 32 * 1024, prio + 1, s_hud_shares ? -2 : 2)) {
+        rt_log("lower screen: no thread (priority %ld), text only", (long)prio + 1);
+        hud_ready(0);
+    }
+}
+
+/* The menu, in place of the panel. Only the lines that changed are printed, in
+ * runs of one colour. */
+static void panel_menu(int fresh)
+{
+    static MenuScreen now, was;
+    static const char *const color[] = {
+        [MC_TEXT] = "\x1b[0m", [MC_TITLE] = "\x1b[0;33;1m", [MC_BUTTON] = "\x1b[0;37;44m",
+        [MC_ON] = "\x1b[0;30;42m", [MC_FOCUS] = "\x1b[0;30;43m", [MC_NOTE] = "\x1b[0;36m",
+    };
+    if (!menu_draw(&now) && !fresh)
+        return;
+    for (int r = 0; r < 30; r++) {
+        if (!fresh && !memcmp(now.ch[r], was.ch[r], 40) && !memcmp(now.color[r], was.color[r], 40))
+            continue;
+        panel_at(r + 1, 1);
+        /* the last cell of the last line would scroll the screen */
+        for (int c = 0, e, end = r == 29 ? 39 : 40; c < end; c = e) {
+            for (e = c; e < end && now.color[r][e] == now.color[r][c]; e++) {}
+            printf("%s%.*s", color[now.color[r][c]], e - c, &now.ch[r][c]);
+        }
+    }
+    printf("\x1b[0m");
+    fflush(stdout);
+    was = now;
+}
+
 void plat_status(uint32_t prims)
 {
+    static int menu;
+    HudView v;
+    if (hud_view(&v))                     /* pictures, or not known yet */
+        return;
+    if (g_menu_open) {
+        panel_menu(!menu);
+        menu = 1;
+        return;
+    }
+    int closed = menu;
+    menu = 0;
+    if (closed)
+        printf("\x1b[2J");
     static int debug = -1;
     if (debug < 0)
         debug = rt_debug_flag("debug_panel");
     if (!debug) {
         static int drawn;
-        if (!drawn) {
+        if (!drawn || closed) {
             drawn = 1;
             panel_port();
         }
+        panel_fps();
         return;
     }
     static uint64_t next_us, prev_us;
-    static uint32_t frames;
-    static float fps, frame_ms;
+    static uint32_t frames, pictures;
+    static float fps, pps, frame_ms;
     uint64_t now = plat_time_us();
     frames++;
+    pictures += !g_gfx_skip_frame;
     if (prev_us && now > prev_us) {
         float ms = (float)(now - prev_us) / 1000.0f;
         frame_ms = frame_ms ? frame_ms * 0.9f + ms * 0.1f : ms;   /* smoothed */
@@ -629,10 +863,10 @@ void plat_status(uint32_t prims)
     if (next_us) {
         uint64_t span = now - (next_us - 500000);
         if (span)
-            fps = (float)frames * 1e6f / (float)span;
+            fps = (float)frames * 1e6f / (float)span, pps = (float)pictures * 1e6f / (float)span;
     }
     next_us = now + 500000;
-    frames = 0;
+    frames = pictures = 0;
 
     struct mallinfo mi = mallinfo();
     panel_at(1, 1);
@@ -640,6 +874,7 @@ void plat_status(uint32_t prims)
     panel_line("3DS, built " __DATE__ " " __TIME__);
     panel_line("");
     panel_line("   %6.1f fps     %6.1f ms/frame", (double)fps, (double)frame_ms);
+    panel_line("   %6.1f pictures a second", (double)pps);
     panel_line("   %6lu primitives last frame", (unsigned long)prims);
     panel_line("");
     panel_line("   heap   %5lu / %5lu KiB",
@@ -692,12 +927,15 @@ const char *plat_save_dir(void)
  * the title has closed: on a console both can take the HOME Menu down. */
 extern void (*__system_retAddr)(void);
 void gx_sync(void);
+void gfx_idle(void);                     /* gfx_c3d.c */
 static void quit_app(void)
 {
     rt_log("quit requested");
     net_shutdown();
     gx_sync();
+    gfx_idle();
     gspWaitForVBlank();
+    LightLock_Lock(&s_hud_lock);
     gfxExit();
     void (*before)(void) = __system_retAddr;
     aptExit();
@@ -705,6 +943,10 @@ static void quit_app(void)
         __system_retAddr();            /* APT_CloseApplication */
     svcExitProcess();
 }
+
+static int s_minus;                       /* reads of the pad SELECT still counts for */
+static u32 s_keys_off;
+static int s_audio_ok = -1;               /* plat_audio_init() */
 
 int plat_frame(void)
 {
@@ -717,12 +959,42 @@ int plat_frame(void)
     hidScanInput();
     if ((hidKeysHeld() & (KEY_START | KEY_SELECT)) == (KEY_START | KEY_SELECT))
         quit_app();
+    static const struct { u32 key, menu; } map[] = {
+        {KEY_DUP | KEY_CPAD_UP, MENU_UP}, {KEY_DDOWN | KEY_CPAD_DOWN, MENU_DOWN},
+        {KEY_DLEFT | KEY_CPAD_LEFT, MENU_LEFT}, {KEY_DRIGHT | KEY_CPAD_RIGHT, MENU_RIGHT},
+        {KEY_A, MENU_OK}, {KEY_B, MENU_BACK}, {KEY_L, MENU_PREV}, {KEY_R, MENU_NEXT}, {KEY_SELECT, MENU_SELECT},
+    };
+    uint32_t down = 0, held = 0;
+    for (unsigned i = 0; i < sizeof map / sizeof map[0]; i++) {
+        down |= hidKeysDown() & map[i].key ? map[i].menu : 0;
+        held |= hidKeysHeld() & map[i].key ? map[i].menu : 0;
+    }
+    touchPosition t;
+    hidTouchRead(&t);
+    int touched = (hidKeysHeld() & KEY_TOUCH) != 0;
+    if (menu_input(down, held, touched ? t.px : -1, touched ? t.py : -1))
+        s_minus = 3;
+    /* the keys that closed the menu are not the game's until released */
+    if (g_menu_open)
+        s_keys_off = ~0u;
+    else
+        s_keys_off &= hidKeysHeld();
+    static int volume = 100;
+    if (volume != g_opt_volume && s_audio_ok > 0) {
+        volume = g_opt_volume;
+        ndspSetMasterVol((float)volume / 100.0f);
+    }
+    /* mono: the sound chip adds up the two sides, nothing of a song is lost */
+    if (s_audio_ok > 0 && (ndspGetOutputMode() == NDSP_OUTPUT_MONO) == g_opt_stereo) {
+        ndspSetOutputMode(g_opt_stereo ? NDSP_OUTPUT_STEREO : NDSP_OUTPUT_MONO);
+        rt_log("audio: %s", g_opt_stereo ? "stereo" : "mono");
+    }
     return 1;
 }
 
 uint32_t plat_input(void)
 {
-    u32 k = hidKeysHeld();
+    u32 k = g_menu_open ? 0 : hidKeysHeld() & ~s_keys_off;
     uint32_t b = 0;
     if (k & (KEY_DUP | KEY_CPAD_UP)) b |= PAD_UP;
     if (k & (KEY_DDOWN | KEY_CPAD_DOWN)) b |= PAD_DOWN;
@@ -730,10 +1002,13 @@ uint32_t plat_input(void)
     if (k & (KEY_DRIGHT | KEY_CPAD_RIGHT)) b |= PAD_RIGHT;
     if (k & (KEY_B | KEY_A)) b |= PAD_JUMP;
     if (k & KEY_Y) b |= PAD_RUN;
-    if (k & (KEY_X | KEY_L | KEY_R)) b |= PAD_SHAKE;
-    if (k & KEY_X) b |= PAD_A;          /* "View Map"; no use in a course alone */
+    if (k & KEY_X) b |= hud_on_map() ? PAD_A : PAD_RUN;   /* "View Map", as the map says */
+    if (k & (KEY_L | KEY_R)) b |= PAD_SHAKE;
     if (k & KEY_START) b |= PAD_PLUS;
-    if (k & KEY_SELECT) b |= PAD_MINUS;
+    if (s_minus && !g_menu_open) {       /* on release: held, it opens the menu */
+        s_minus--;
+        b |= PAD_MINUS;
+    }
     return b;
 }
 
@@ -747,7 +1022,7 @@ uint32_t plat_input(void)
 #define AUDIO_PRIME 4                 /* blocks queued before playing */
 static ndspWaveBuf s_wbuf[AUDIO_NBUF];
 static int16_t *s_pcm;
-static int s_fill_buf, s_fill_pos, s_audio_ok = -1, s_held;
+static int s_fill_buf, s_fill_pos, s_held;
 static uint32_t s_aud_blocks, s_aud_dry, s_aud_full;
 static int s_aud_peak;
 
@@ -761,7 +1036,7 @@ int plat_audio_init(void)
         rt_log("audio: ndspInit failed (%08lX): is sdmc:/3ds/dspfirm.cdc there?", (unsigned long)r);
         return 0;
     }
-    ndspSetOutputMode(NDSP_OUTPUT_STEREO);
+    ndspSetOutputMode(g_opt_stereo ? NDSP_OUTPUT_STEREO : NDSP_OUTPUT_MONO);
     ndspChnSetInterp(0, NDSP_INTERP_LINEAR);
     ndspChnSetRate(0, 32000.0f);
     ndspChnSetFormat(0, NDSP_FORMAT_STEREO_PCM16);
@@ -774,7 +1049,7 @@ int plat_audio_init(void)
         s_wbuf[i].nsamples = AUDIO_BLOCK;
         s_wbuf[i].status = NDSP_WBUF_DONE;
     }
-    rt_log("audio: on");
+    rt_log("audio: on, %s", g_opt_stereo ? "stereo" : "mono");
     return s_audio_ok = 1;
 }
 
@@ -872,6 +1147,7 @@ int main(void)
     osSetSpeedupEnable(true);
     catch_crashes();
     init_priorities();
+    LightLock_Init(&s_hud_lock);
     /* Created before the main thread drops into the guest tier, and at the
      * service priority: a watchdog the guest can starve never reports the
      * hang it exists to report. */

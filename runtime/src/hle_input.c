@@ -99,13 +99,13 @@ static uint32_t wpad_buttons(uint32_t in)
 
 static uint32_t intro_skip(uint32_t frame)
 {
-#ifndef __3DS__
-    (void)frame;                         /* a PC is quick enough to watch it */
-    return 0;
-#endif
     static int n = -1, done, through;
     if (n < 0) {
         through = rt_debug_num("skip_intro", 0);
+#ifndef __3DS__
+        if (!through)                    /* a PC is quick enough to watch it */
+            done = through = 1;
+#endif
         n = rt_debug_flag("no_skip_intro") ? 0 : through ? through : 0x7FFFFFFF;
     }
     if (!through) {
@@ -269,7 +269,15 @@ uint32_t net_local_pad(void)
 }
 
 /* KPADInit / KPADInitEx */
-void hle_KPADInit(PPCContext *c) { (void)c; }
+#define WPAD_BLOCKS 0x8039E330u          /* pointers to a control block for each remote */
+void hle_KPADInit(PPCContext *c)
+{
+    (void)c;
+    /* the parts of WPAD that are not replaced (the speaker's, the sound
+     * library calls them) look into these: empty ones say "not there" */
+    for (uint32_t i = 0; i < 4; i++)
+        st32(WPAD_BLOCKS + i * 4, RT_WPAD_BLOCKS + i * 0x1000u);
+}
 
 /* WPADGetStatus */
 void hle_WPADGetStatus(PPCContext *c) { c->r[3] = WPAD_STATE_SETUP; }

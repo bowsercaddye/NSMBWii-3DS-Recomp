@@ -46,6 +46,9 @@ enum {
 };
 uint32_t plat_input(void);
 
+/* bytes free: C heap, memory the GPU reads, and what the system has left */
+void plat_memory(uint32_t *heap, uint32_t *linear, uint32_t *title);
+
 /* Audio out: n stereo frames of big-endian s16 at 32 kHz */
 void plat_audio_submit(const uint8_t *be_samples, uint32_t n);
 int plat_audio_init(void);                /* 0: no sound output */

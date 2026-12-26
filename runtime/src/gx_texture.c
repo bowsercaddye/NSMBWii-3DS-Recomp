@@ -77,9 +77,10 @@ static void decode_cmpr_sub(const uint8_t *s, uint32_t *dst, int stride, int x0,
         pal[2] = rgba((r0 + r1) / 2, (g0 + g1) / 2, (b0 + b1) / 2, 255);
         pal[3] = rgba((r0 + r1) / 2, (g0 + g1) / 2, (b0 + b1) / 2, 0);
     }
-    for (int y = 0; y < 4; y++) {
+    int st = s_shift > 2 ? 1 : 1 << s_shift;     /* only those PUT keeps */
+    for (int y = 0; y < 4; y += st) {
         uint8_t bits = s[4 + y];
-        for (int x = 0; x < 4; x++) {
+        for (int x = 0; x < 4; x += st) {
             int px = x0 + x, py = y0 + y;
             if (px < w && py < h)
                 PUT(dst, stride, px, py, pal[(bits >> (6 - 2 * x)) & 3]);
@@ -91,6 +92,7 @@ static void decode(const uint8_t *src, uint32_t fmt, int w, int h, uint32_t tlut
 {
     int bw, bh, bytes;
     block_dims(fmt, &bw, &bh, &bytes);
+    int st = s_shift > 2 ? 1 : 1 << s_shift;     /* of a large one, only the pixels PUT keeps */
     for (int by = 0; by < h; by += bh) {
         for (int bx = 0; bx < w; bx += bw) {
             const uint8_t *b = src;
@@ -100,8 +102,8 @@ static void decode(const uint8_t *src, uint32_t fmt, int w, int h, uint32_t tlut
                     decode_cmpr_sub(b + k * 8, dst, w, bx + (k & 1) * 4, by + (k >> 1) * 4, w, h);
                 continue;
             }
-            for (int y = 0; y < bh; y++) {
-                for (int x = 0; x < bw; x++) {
+            for (int y = 0; y < bh; y += st) {
+                for (int x = 0; x < bw; x += st) {
                     int px = bx + x, py = by + y, i = y * bw + x;
                     uint32_t c;
                     switch (fmt) {
@@ -209,17 +211,12 @@ static size_t s_bytes;
  * and friends, the locked cache's DMA and disc reads all end up here. Written
  * by the guest thread, read by the graphics thread. */
 #define WR_SHIFT 13
-#define WR_M1 0x01800000u
-static uint32_t s_wr[(WR_M1 + 0x04000000u) >> WR_SHIFT];
+static uint32_t s_wr[GUEST_RAM >> WR_SHIFT];
 static volatile uint32_t s_wr_gen = 1;
 
 static int wr_range(uint32_t addr, uint32_t len, uint32_t *a, uint32_t *b)
 {
-    uint32_t p = addr & 0x3FFFFFFFu, end = WR_M1;
-    if (p >= 0x10000000u) {
-        p = p - 0x10000000u + WR_M1;
-        end = WR_M1 + 0x04000000u;
-    }
+    uint32_t p = addr & 0x3FFFFFFFu, end = GUEST_RAM;
     if (p >= end || !len)
         return 0;
     if (len > end - p)
@@ -264,7 +261,14 @@ static uint32_t s_nretired, s_retired_cap;
 /* Old 3DS: a course load leaves no 256 KiB in one piece on the heap for a few
  * seconds, and its blocks and ground stayed white. The pixels only live until
  * the backend has its copy, so one buffer kept aside decodes all of them. */
-static uint8_t s_reserve[256 * 256 * 4] __attribute__((aligned(16)));
+#ifdef _MSC_VER
+__declspec(align(16))
+#endif
+static uint8_t s_reserve[256 * 256 * 4]
+#ifndef _MSC_VER
+    __attribute__((aligned(16)))
+#endif
+    ;
 static int s_reserve_used;
 
 static void *pix_alloc(uint32_t n)
@@ -487,12 +491,14 @@ static const GXTexture *get_texture(int unit, int pixels)
     if (e->tex.rgba)
         gfx_texture_will_change();
     retire(e);
-    /* the 3DS shows 400x240: textures above 512 are kept at half size (memory,
-     * decode and upload time); GX coordinates are normalized, so this is free */
+    /* the 3DS shows 400x240: textures of more texels than 512x512 are kept at
+     * half size (memory, decode and upload time); GX coordinates are normalized,
+     * so this is free. The texels count, not the sides: the letters of the game
+     * are a sheet of 64x1024, and a quarter of each side of it cannot be read. */
     int shift = 0;
 #ifdef __3DS__
     const int limit = g_old3ds ? 256 : 512;    /* a quarter of the memory */
-    while ((w >> shift) > limit || (h >> shift) > limit)
+    while ((w >> shift) * (h >> shift) > limit * limit || (w >> shift) > 1024 || (h >> shift) > 1024)
         shift++;
 #endif
     int dw = (w + (1 << shift) - 1) >> shift, dh = (h + (1 << shift) - 1) >> shift;
@@ -539,6 +545,7 @@ static const GXTexture *get_texture(int unit, int pixels)
 }
 
 void gx_texture_invalidate(void) { s_generation++; }
+uint32_t gx_texture_gen(void) { return (uint32_t)s_generation; }
 
 void gx_texture_frame(void)
 {

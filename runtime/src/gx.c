@@ -24,13 +24,18 @@ static uint32_t s_bp_mask = 0xFFFFFF;
 static int s_debug = -1;
 static int s_depth;
 
-static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
-
 /* ------------------------------------------------------------- registers */
 
 extern int g_gx_vtx_dirty;   /* gx_vertex.c: per-draw setup must be recomputed */
 
 uint32_t g_gx_state_gen, g_gx_xfmem_gen;
+uint32_t g_gx_dirty[(GXR_COUNT + 31) / 32];
+
+static void reg_changed(uint32_t r)
+{
+    g_gx_dirty[r >> 5] |= 1u << (r & 31);
+    g_gx_state_gen++;
+}
 
 static int cp_same(uint8_t reg, uint32_t v)
 {
@@ -52,13 +57,11 @@ static void cp_write(uint8_t reg, uint32_t v)
         return;
     g_gx_vtx_dirty = 1;
     if (reg == 0x30) {
-        if (g_gx.cp_matidx_a != v)
-            g_gx_state_gen++;
+        reg_changed(GXR_MTX);
         g_gx.cp_matidx_a = v;
     }
     else if (reg == 0x40) {
-        if (g_gx.cp_matidx_b != v)
-            g_gx_state_gen++;
+        reg_changed(GXR_MTX + 1);
         g_gx.cp_matidx_b = v;
     }
     else if (reg == 0x50) g_gx.cp_vcd_lo = v;
@@ -87,7 +90,7 @@ static void xf_write(uint32_t addr, uint32_t v)
             return;
         g_gx.xf_regs[addr - 0x1000] = v;
         g_gx_vtx_dirty = 1;
-        g_gx_state_gen++;
+        reg_changed(GXR_XF + addr - 0x1000);
     }
 }
 
@@ -125,13 +128,19 @@ static void tlut_load(uint32_t v)
         size = sizeof g_gx.tmem_tlut - tmem;
     guest_read(g_gx.tmem_tlut + tmem, src | 0x80000000u, size);
     gx_texture_invalidate();
+    g_gx_state_gen++;
 }
 
 static void tev_reg_write(uint32_t reg, uint32_t v)
 {
     int idx = (reg - 0xE0) / 2, high = (reg - 0xE0) & 1, konst = (v >> 23) & 1;
     float *dst = konst ? g_gx.tev_konst[idx] : g_gx.tev_reg[idx];
+    uint32_t raw = (uint32_t)konst << 3 | (reg & 7);
     int c0, c1;
+    if (g_gx.tev_raw[raw] == v)
+        return;
+    g_gx.tev_raw[raw] = v;
+    reg_changed(GXR_TEV + raw);
     if (konst) {                     /* unsigned 8-bit */
         c0 = v & 255;
         c1 = (v >> 12) & 255;
@@ -156,8 +165,8 @@ static void bp_write(uint32_t reg, uint32_t v)
     s_bp_mask = 0xFFFFFF;
     /* tokens and EFB copy setup are not draw state; neither is a rewrite of
      * the value already there (the side effects below still run) */
-    if ((reg < 0x45 || reg > 0x53) && g_gx.bp[reg] != prev)
-        g_gx_state_gen++;
+    if ((reg < 0x45 || reg > 0x53) && (reg & 0xF8) != 0xE0 && g_gx.bp[reg] != prev)
+        reg_changed(reg);
     v = g_gx.bp[reg];
     switch (reg) {
     case 0x45: case 0x47: case 0x48:
@@ -302,12 +311,12 @@ static void finish_payload(Parser *p, const uint8_t *payload, uint32_t need)
     const uint8_t *c = p->cmd;
     uint8_t op = c[0];
     if (op >= 0x80) {
-        gx_draw_primitive(op, payload, (uint32_t)c[1] << 8 | c[2]);
+        gx_draw_primitive(op, payload, gx_be16(c + 1));
     } else {                                    /* XF load */
-        uint32_t addr = (uint32_t)c[3] << 8 | c[4];
+        uint32_t addr = gx_be16(c + 3);
         if (addr < 0x400) g_xf_stats[0]++;
         for (uint32_t i = 0; i < need / 4; i++)
-            xf_write(addr + i, be32(payload + i * 4));
+            xf_write(addr + i, gx_be32(payload + i * 4));
     }
     p->payload_need = 0;
 }
@@ -323,7 +332,7 @@ static void execute(Parser *p, const uint8_t *c)
             rt_log("GX: unknown opcode %02X (depth %d): stream out of sync", op, s_depth);
     }
     if (op >= 0x80) {
-        uint32_t count = (uint32_t)c[1] << 8 | c[2];
+        uint32_t count = gx_be16(c + 1);
         uint32_t n = count * gx_vertex_size(op & 7);
         if (op >= 0xC0 || !n) {
             p->skip = n;
@@ -333,11 +342,11 @@ static void execute(Parser *p, const uint8_t *c)
         return;
     }
     switch (op & 0xF8) {
-    case 0x08: cp_write(c[1], be32(c + 2)); break;
-    case 0x10: need_payload(p, c, (((uint32_t)c[1] << 8 | c[2]) + 1) * 4); break;
-    case 0x20: case 0x28: case 0x30: case 0x38: xf_indexed_load(op & 0xF8, be32(c + 1)); break;
-    case 0x40: call_display_list(be32(c + 1), be32(c + 5)); break;
-    case 0x60: bp_write(c[1], be32(c + 1) & 0xFFFFFF); break;
+    case 0x08: cp_write(c[1], gx_be32(c + 2)); break;
+    case 0x10: need_payload(p, c, (gx_be16(c + 1) + 1) * 4); break;
+    case 0x20: case 0x28: case 0x30: case 0x38: xf_indexed_load(op & 0xF8, gx_be32(c + 1)); break;
+    case 0x40: call_display_list(gx_be32(c + 1), gx_be32(c + 5)); break;
+    case 0x60: bp_write(c[1], gx_be32(c + 1) & 0xFFFFFF); break;
     }
 }
 
@@ -389,7 +398,7 @@ static void parse_bytes(Parser *p, const uint8_t *data, uint32_t n)
              * a frame: a value that is there already is stepped over. Not the
              * registers whose writes do something (the switch in bp_write). */
             while (n >= 5 && data[0] == 0x61 && s_bp_mask == 0xFFFFFF) {
-                uint32_t r = data[1], v = (uint32_t)data[2] << 16 | data[3] << 8 | data[4];
+                uint32_t r = data[1], v = gx_be32(data + 1) & 0xFFFFFF;
                 if (g_gx.bp[r] != v || r >= 0xE0 || (r >= 0x45 && r <= 0x65))
                     break;
                 data += 5;

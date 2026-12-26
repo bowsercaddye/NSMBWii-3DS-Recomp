@@ -2,7 +2,7 @@
 
     python tools/stacks.py build/run.log
 
-Host frames f_XXXXXXXX are guest functions; each is shown with the nearest
+Host frames x_, q_ or g_XXXXXXXX are guest functions; each is shown with the nearest
 known guest symbol from build/gen/symbols.txt.
 """
 import bisect
@@ -29,6 +29,6 @@ for line in open(sys.argv[1]):
     head, _, rest = line.partition(":")
     frames = []
     for tok in rest.split():
-        m = re.fullmatch(r"f_([0-9A-F]{8})", tok)
+        m = re.fullmatch(r"[xqg]_([0-9A-F]{8})", tok)
         frames.append(f"{m.group(1)}:{nm(int(m.group(1), 16))[:44]}" if m else tok)
     print(head.strip() + ": " + " <- ".join(frames[:10]))

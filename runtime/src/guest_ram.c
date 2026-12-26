@@ -12,10 +12,8 @@
 #endif
 
 #define PG 4096u
-#define M1 0x01800000u
-#define M2 0x03830000u                 /* up to the end of the REL image */
 #define SLACK 0x9000u                  /* as in memory.c: stray displacements */
-#define SPAN (M1 + M2 + 4 * SLACK)
+#define SPAN (GUEST_RAM + 2 * SLACK)
 #define NPG (SPAN / PG)
 
 enum { NONE, LIVE, IDLE };
@@ -23,11 +21,6 @@ static uint8_t s_state[NPG];
 static uint8_t *s_base;
 static uint32_t s_live, s_idle, s_peak, s_failed;
 static int s_all;                      /* everything committed for good */
-
-/* The host address range is contiguous per bank, so everything that turns a
- * guest pointer into a host pointer and walks it keeps working. */
-#define OFF1 SLACK
-#define OFF2 (M1 + 3 * SLACK)
 
 static int host_commit(uint32_t p, uint32_t n)
 {
@@ -110,11 +103,7 @@ static int commit_pages(uint32_t p, uint32_t end)
 static uint32_t span_off(uint32_t a)
 {
     uint32_t phys = a & 0x3FFFFFFFu;
-    if (phys < M1)
-        return OFF1 + phys;
-    if (phys >= 0x10000000u && phys < 0x10000000u + M2)
-        return OFF2 + (phys - 0x10000000u);
-    return 0;
+    return phys < GUEST_RAM ? SLACK + phys : 0;
 }
 
 int gram_commit(uint32_t guest, uint32_t len)
@@ -135,6 +124,19 @@ void gram_idle(uint32_t guest, uint32_t len)
     uint32_t p = (o + PG - 1) / PG, end = (o + len) / PG;
     for (; p < end; p++)
         if (s_state[p] == LIVE) { s_state[p] = IDLE; s_live--; s_idle++; }
+#ifdef RT_CHECK_MAP
+    reclaim();                         /* at once: whoever still uses them shows up in on_fault() */
+#endif
+}
+
+/* idle pages inside the range go back to the system now */
+void gram_drop(uint32_t guest, uint32_t len)
+{
+    uint32_t o = span_off(guest);
+    if (s_all || !o || len > SPAN - o)
+        return;
+    for (uint32_t p = (o + PG - 1) / PG, end = (o + len) / PG; p < end; p++)
+        if (s_state[p] == IDLE) { s_state[p] = NONE; s_idle--; host_release(p, 1); }
 }
 
 int gram_backed(uint32_t guest)
@@ -184,7 +186,7 @@ static LONG WINAPI on_fault(EXCEPTION_POINTERS *e)
     if (n++ < 60) {
         extern void plat_dump_stack(void);
         rt_log("[ram] MISSED %s at guest %08lX", e->ExceptionRecord->ExceptionInformation[0] ? "write" : "read",
-               (unsigned long)(o >= OFF2 ? 0x90000000u + (o - OFF2) : 0x80000000u + (o - OFF1)));
+               (unsigned long)(0x80000000u + (o - SLACK)));
         if (n < 12)
             plat_dump_stack();
     }
@@ -194,20 +196,20 @@ static LONG WINAPI on_fault(EXCEPTION_POINTERS *e)
 }
 #endif
 
-int gram_init(uint8_t **mem1, uint8_t **mem2)
+int gram_init(uint8_t **mem)
 {
 #ifdef __3DS__
-    /* the top of the 96 MiB the heap address range holds; libctru's own heap
-     * is at the bottom (__ctru_heap_size) */
-    s_base = (uint8_t *)(0x0E000000u - NPG * PG);
+    /* the heap address range is 96 MiB; libctru's own heap is at the bottom of
+     * it (__ctru_heap_size) */
+    s_base = (uint8_t *)(RT_MEM1_HOST - SLACK);
+    _Static_assert(RT_MEM1_HOST - SLACK + SPAN <= 0x0E000000u, "guest RAM ends above the heap's addresses");
 #else
     s_base = VirtualAlloc(NULL, SPAN, MEM_RESERVE, PAGE_READWRITE);
     AddVectoredExceptionHandler(1, on_fault);
 #endif
     if (!s_base)
         return -1;
-    *mem1 = s_base + OFF1;
-    *mem2 = s_base + OFF2;
+    *mem = s_base + SLACK;
 #ifdef __3DS__
     rt_log("memory mode: %s 3DS", g_old3ds ? "Old" : "New");
     if (!g_old3ds) {
@@ -215,21 +217,20 @@ int gram_init(uint8_t **mem1, uint8_t **mem2)
         return commit_pages(0, NPG);
     }
 #endif
-    /* the slack around both banks catches stray displacements */
-    int rc = commit_pages(0, OFF1 / PG);
-    rc |= commit_pages((OFF1 + M1) / PG, OFF2 / PG);
-    rc |= commit_pages((OFF2 + M2) / PG, NPG);
+    /* the slack at both ends catches stray displacements */
+    int rc = commit_pages(0, SLACK / PG);
+    rc |= commit_pages((SLACK + GUEST_RAM) / PG, NPG);
     /* MEM1 outside the game's root heap, whose interior is released when the
-     * heap is created; the start of MEM2; the runtime's own area and the RELs.
-     * mem_init() points the pages that hold only PowerPC code elsewhere. */
-    rc |= gram_commit(0x80000000u, 0x10000u);
+     * heap is created, and without the PowerPC code; the start of MEM2; the
+     * runtime's own area, the RELs' data and the locked cache. */
+    rc |= gram_commit(0x80000000u, DOL_CODE - 0x80000000u);
     rc |= gram_commit(0x802D0000u, 0x806E1000u - 0x802D0000u);
     rc |= gram_commit(0x81792000u, 0x81800000u - 0x81792000u);
-    rc |= gram_commit(0x90000000u, 0x1000u);
-    rc |= gram_commit(RT_SCRATCH_BASE, 0x30000u);
-    rc |= gram_commit(0x935C0000u, 0x80000u);
-    rc |= gram_commit(0x93760000u, 0x60000u);
-    rc |= gram_commit(0x93800000u, 0x30000u);
+    rc |= gram_commit(MEM2_BASE, 0x1000u);
+    rc |= gram_commit(RT_SCRATCH_BASE, RT_HIGH_END - RT_SCRATCH_BASE);
+    /* OSInit copies its exception handlers from here, for nobody */
+    rc |= gram_commit(0x801AA000u, 0x2000u);
+    rc |= gram_commit(0x801B4000u, 0x1000u);
     return rc;
 }
 #endif
@@ -246,21 +247,57 @@ PLAIN(ram_FrmCreate) PLAIN(ram_FrmAlloc) PLAIN(ram_FrmRecord) PLAIN(ram_FrmFree)
 PLAIN(ram_memset) PLAIN(ram_NoTouch)
 #else
 
+int dsp_audio_off(void);                   /* dsp.c */
+
 /* a block that will hold a child heap: back its header only, the child's own
  * allocations back the rest */
-static int s_child;
 #define CHILD_HEAD 0x200u
 
-/* allocations the CPU never writes: see ram_NoTouch */
-static int s_notouch;
+/* Both this and ram_NoTouch hold for what the calling guest thread allocates,
+ * and only that: the loader's thread may run in between, and a file it reads
+ * into a block without pages is lost (the game then waited forever on a menu
+ * layout that was empty). */
+#define MARKS 8
+typedef struct { uint32_t thread[MARKS]; } Marks;
+static Marks s_child, s_notouch;           /* threads inside ram_ChildHeap, ram_NoTouch */
+
+static uint32_t this_thread(void) { return ld32(0x800000E4u); }
+
+static void mark(Marks *m)
+{
+    for (int i = 0; i < MARKS; i++)
+        if (!m->thread[i]) {
+            m->thread[i] = this_thread();
+            return;
+        }
+}
+
+static int marked(const Marks *m)
+{
+    for (int i = 0; i < MARKS; i++)
+        if (m->thread[i] && m->thread[i] == this_thread())
+            return 1;
+    return 0;
+}
+
+static int unmark(Marks *m)
+{
+    for (int i = 0; i < MARKS; i++)
+        if (m->thread[i] && m->thread[i] == this_thread()) {
+            m->thread[i] = 0;
+            return 1;
+        }
+    return 0;
+}
+
+int samples_block(uint32_t size);          /* sound_3ds.c */
 
 static uint32_t block_len(uint32_t len)
 {
-    if (s_notouch && len >= 0x4000u)
+    if ((len >= 0x4000u && marked(&s_notouch)) || samples_block(len))
         return 0x20u;
-    if (!s_child)
+    if (!unmark(&s_child))
         return len;
-    s_child = 0;
     return len < CHILD_HEAD ? len : CHILD_HEAD;
 }
 
@@ -271,25 +308,34 @@ static uint32_t block_len(uint32_t len)
  *    the host GPU and are never copied back to guest RAM. */
 void ram_NoTouch(PPCContext *c, orig_t orig)
 {
-    s_notouch++;
+    mark(&s_notouch);
     orig(c);
-    s_notouch--;
+    unmark(&s_notouch);
 }
 
 /* EGG / game "create heap (size, parent)" */
 void ram_ChildHeap(PPCContext *c, orig_t orig)
 {
-    /* dAudio::init asks for 13 MiB of sound data. Sound is off on an Old 3DS:
-     * with a small heap the sound archive cannot load its banks, and the
-     * player treats every sound as unavailable. r31 is the caller's copy of
-     * the size, handed to the sound player right after. */
-    if (g_old3ds && c->lr == 0x80069758u && c->r[31] == 0x00D00000u) {
+    /* dAudio::init asks for 13 MiB of sound data. Muted on an Old 3DS, a small
+     * heap will do: the sound archive cannot load its banks, and the player
+     * treats every sound as unavailable. r31 is the caller's copy of the size,
+     * handed to the sound player right after. */
+    if (g_old3ds && dsp_audio_off() && c->lr == 0x80069758u && c->r[31] == 0x00D00000u) {
         c->r[31] = 0x00180000u;
         c->r[3] = 0x00181000u;
     }
-    s_child = 1;
+    mark(&s_child);
     orig(c);
-    s_child = 0;
+    unmark(&s_child);
+}
+
+/* A new block: whatever was read from there before (a texture, a model) is not
+ * there any more, and what is written now may not be announced. Small ones are
+ * left out, they come and go all the time. */
+static void renewed(uint32_t mem, uint32_t size)
+{
+    if (size >= 0x2000u)
+        gx_mem_written(mem, size);
 }
 
 /* AllocUsedBlockFromFreeBlock(heap lists, free block, memory, size, dir): it
@@ -297,6 +343,7 @@ void ram_ChildHeap(PPCContext *c, orig_t orig)
 void ram_ExpAllocUsed(PPCContext *c, orig_t orig)
 {
     uint32_t mem = c->r[5], size = c->r[6];
+    renewed(mem, size);
     gram_commit(mem - 0x10u, 0x10u + block_len(size));
     gram_commit(mem + size, 0x14u);
     orig(c);
@@ -358,14 +405,18 @@ void ram_FrmAlloc(PPCContext *c, orig_t orig)
     int32_t align = (int32_t)c->r[5];
     if (align >= 0) {
         uint32_t at = (head + (uint32_t)align - 1u) & ~((uint32_t)align - 1u);
-        if (at + size <= tail)
+        if (at + size <= tail) {
             gram_commit(head, at - head + block_len(size));
+            renewed(at, size);
+        }
     } else if (tail - head >= size) {
         uint32_t at = (tail - size) & ~((uint32_t)-align - 1u);
-        if (at >= head)
+        if (at >= head) {
             gram_commit(at, block_len(tail - at));
+            renewed(at, tail - at);
+        }
     }
-    s_child = 0;
+    unmark(&s_child);
     orig(c);
 }
 

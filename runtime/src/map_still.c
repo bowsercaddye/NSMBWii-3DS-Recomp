@@ -11,7 +11,7 @@
 #include "runtime.h"
 
 typedef void (*orig_t)(PPCContext *c);
-int skip_mdl_calc(PPCContext *c);        /* hle_lazy.c: no picture follows this step */
+int skip_mdl_calc(PPCContext *c, int may_wait);        /* hle_lazy.c: no picture follows this step */
 
 int g_world_map;                         /* the world map has run: ends the intro skipper */
 
@@ -20,7 +20,7 @@ void map_Calc(PPCContext *c, orig_t orig) { g_world_map = 1; orig(c); }
 void map_TexSrt(PPCContext *c, orig_t orig) { orig(c); }
 void map_MdlSetup(PPCContext *c, orig_t orig) { orig(c); }
 void flower_Exec(PPCContext *c, orig_t orig) { orig(c); }
-void map_CalcWorld(PPCContext *c, orig_t orig) { if (!skip_mdl_calc(c)) orig(c); }
+void map_CalcWorld(PPCContext *c, orig_t orig) { if (!skip_mdl_calc(c, 1)) orig(c); }
 #else
 /* file "map_anim" in sdmc:/3ds/nsmbw/: leave everything moving */
 static int still(void)
@@ -78,9 +78,10 @@ void map_Calc(PPCContext *c, orig_t orig)
 
 void map_CalcWorld(PPCContext *c, orig_t orig)
 {
-    if (skip_mdl_calc(c))
+    int map = still() && s_model && c->r[3] == s_model;
+    if (skip_mdl_calc(c, !map))
         return;
-    if (!still() || !s_model || c->r[3] != s_model) {
+    if (!map) {
         orig(c);
         return;
     }
@@ -139,7 +140,7 @@ void map_TexSrt(PPCContext *c, orig_t orig)
 #define FLOWER_ON 4696u                  /* u8[100] shown, stems' at +4472 */
 #define COURSE_PTR 0x80429DD0u
 #define CAMERA_PTR 0x80429E00u
-#define FLOWER_MARGIN 0x935D0698u
+#define FLOWER_MARGIN 0x84C08108u
 
 static float ldflt(uint32_t a)
 {

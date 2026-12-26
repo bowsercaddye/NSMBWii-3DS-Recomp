@@ -101,7 +101,7 @@ void rt_guest_threads_dump(void)
         rt_log(" live: lr %08lX %s+0x%lX r3 %08lX r4 %08lX r5 %08lX r31 %08lX", (unsigned long)c->lr,
                symbol_name(c->lr, &off), (unsigned long)off, (unsigned long)c->r[3], (unsigned long)c->r[4],
                (unsigned long)c->r[5], (unsigned long)c->r[31]);
-        for (int k = 0; k < 16 && sp >= 0x80000000u && sp < 0x94000000u; k++) {
+        for (int k = 0; k < 16 && sp >= 0x80000000u && sp < GUEST_END; k++) {
             uint32_t next = ld32(sp);
             if (!next || next <= sp)
                 break;
@@ -117,7 +117,7 @@ void rt_guest_threads_dump(void)
                state < 9 ? states[state] : "?", (unsigned long)ld32(th + 0x2D0), (unsigned long)ld32(th + 0x2DC),
                (unsigned long)srr0, symbol_name(srr0, &off));
         rt_log("   lr %08lX %s", (unsigned long)lr, symbol_name(lr, &off));
-        for (int k = 0; k < 14 && sp >= 0x80000000u && sp < 0x94000000u; k++) {
+        for (int k = 0; k < 14 && sp >= 0x80000000u && sp < GUEST_END; k++) {
             uint32_t next = ld32(sp);
             if (!next || next <= sp)
                 break;
@@ -273,9 +273,15 @@ static void timer_thread(void *arg)
 
 void rt_raise(void) { g_rt_pending = 1; }
 
+/* What the sound costs the game's core, all in all: from the interrupt until
+ * the game goes on, with the library's own thread in between. */
+uint32_t g_snd_turns;                      /* dsp.c */
+static uint64_t g_snd_us;
+
 #ifdef __3DS__
 uint64_t g_prof_us[PROF_SLOTS];
 uint32_t g_prof_tick;
+int g_prof_pic;
 #endif
 
 /* Called once per presented frame by the 3DS backend. Returns the number of
@@ -333,6 +339,18 @@ uint32_t rt_prof_frame(void)
            (unsigned long)s_bucket[0], (unsigned long)s_bucket[1], (unsigned long)s_bucket[2],
            (unsigned long)s_bucket[3], (unsigned long)s_bucket[4], (unsigned long)s_bucket[5],
            (unsigned long)s_bucket[6], (unsigned long)s_bucket[7]);
+    double pic = 1000.0 * n;
+    double own = (double)g_prof_us[PROF_GX] - g_prof_us[PROF_GPUWAIT];
+    rt_log("[gfx] graphics thread, ms a picture: %.1f working + %.1f waiting for the GPU; models %.1f (setup %.1f, checks %.1f), "
+           "copies %.1f, textures %.1f, all else %.1f",
+           own / pic, g_prof_us[PROF_GPUWAIT] / pic, g_prof_us[PROF_LIST] / pic, g_prof_us[PROF_STATE] / pic, g_prof_us[PROF_CHECK] / pic,
+           g_prof_us[PROF_COPY] / pic, g_prof_us[PROF_TEX] / pic, (own - g_prof_us[PROF_LIST] - g_prof_us[PROF_COPY]) / pic);
+    if (g_snd_turns)
+        rt_log("[sound] %.0f turns of the sound library a second, %.2f ms each, %.2f of them for the voices: %.0f%% of the time",
+               g_snd_turns * 1e6 / total, g_snd_us / 1000.0 / g_snd_turns, g_prof_us[PROF_AUDIO] / 1000.0 / g_snd_turns,
+               100 * g_snd_us / total);
+    g_snd_turns = 0;
+    g_snd_us = 0;
     uint32_t frames = n;
     memset(g_prof_us, 0, sizeof g_prof_us);
     memset(s_bucket, 0, sizeof s_bucket);
@@ -452,7 +470,7 @@ static int idle_skip(void)
     last_g = g;
     if (credit > CREDIT_MAX_US)
         credit = CREDIT_MAX_US;
-    if (credit <= 0 || !hw_idle_skip_ok())
+    if (credit <= 0 || !hw_idle_skip_ok() || ios_reading())
         return 0;
     int64_t step = (int64_t)(hw_next_retrace_us() - g) + 1;
     if (step > IDLE_STEP_US)
@@ -586,9 +604,7 @@ void rt_crash_report(void (*out)(const char *line))
         {
             uint32_t sp = t->cpu.r[1];
             for (int depth = 0; depth < 24; depth++) {
-                uint32_t hi = (sp & 0xF0000000u) == 0x80000000u ? 0x81800000u : 0x94000000u;
-                uint32_t lo = (sp & 0xF0000000u) == 0x80000000u ? 0x80000000u : 0x90000000u;
-                if ((sp & 3) || sp < lo || sp + 8 > hi)
+                if ((sp & 3) || sp < 0x80000000u || sp > GUEST_END - 8)
                     break;
                 uint32_t next = ld32(sp);
                 if (next <= sp)        /* the stack grows down: the chain goes up */
@@ -820,9 +836,10 @@ static RT_NORETURN void run_fresh(HostThread *me)
     uint32_t pc = ld32(ctx + CTX_SRR0);
     rt_log("[t%d] start context %08lX at %08lX (%s)", me->id, (unsigned long)ctx,
            (unsigned long)pc, symbol_name(pc, NULL));
+    uint32_t back = c->lr;             /* recompiled code does not keep lr */
     ppc_call_indirect(c, pc);
     /* the entry returned: continue at its return address (OSExitThread) */
-    ppc_call_indirect(c, c->lr);
+    ppc_call_indirect(c, back);
     rt_fatal("guest thread ran past its exit function");
 }
 
@@ -1007,16 +1024,26 @@ static void check_interrupts(PPCContext *c)
         return;
     extern volatile int g_vi_hurry;
     g_rt_pending = g_vi_hurry;           /* waiting only for the display: not for the tick */
+#ifndef __3DS__
+    extern int plat_fake_clock(int waiting);      /* the tick keeps real time: do without it */
+    g_rt_pending |= plat_fake_clock(ld32(0x800000E4) == 0);
+#endif
 #ifdef __3DS__
     if (ld32(0x800000E4) == 0 && idle_skip())
         g_rt_pending = 1;                /* and look again at once */
 #endif
     hw_update();
     int delivered = 0;
-    /* IOS replies first: requests complete when they are made (disc reads
-     * are synchronous), before any timer that ran out during a slow read.
+    int dsp_interrupt_pending(void);
+    static uint64_t snd_since;
+    int snd = !snd_since && dsp_interrupt_pending();
+    if (snd)
+        snd_since = plat_time_us();
+    /* IOS replies first: requests complete when they are made (all but short
+     * disc reads on an Old 3DS: ios_poll), before any timer that ran out during a slow read.
      * Otherwise the DVD library's timeout alarm can fire ahead of the reply
      * and it shows its fatal "An error has occurred" screen. */
+    ios_poll();
     if (s_cbq_head != s_cbq_tail) {
         run_callbacks(c);
         delivered = 1;
@@ -1032,6 +1059,10 @@ static void check_interrupts(PPCContext *c)
     }
     if (delivered)
         reschedule(c);
+    if (snd) {
+        g_snd_us += plat_time_us() - snd_since;
+        snd_since = 0;
+    }
 }
 
 /* A link-register sampler used to run here. It was removed: one sample a
@@ -1068,6 +1099,65 @@ void hle_DCZeroRange(PPCContext *c)
  * or a device is about to, for hardware to read. That is the only sign of a
  * changed texture there is. */
 void hle_DCRange(PPCContext *c) { gx_mem_written(c->r[3], c->r[4]); }
+
+/* CXUncompressLZ (source, destination). The sheet with a course's blocks is
+ * unpacked by it, straight to where the GPU reads it, and the game says
+ * nothing: on the Wii the cache has long been written back by the time it is
+ * drawn. So it is said here. The sheet of the course before stayed otherwise,
+ * and was corrected a few rows a picture over the next 32 pictures, with 780 ms
+ * of decoding each on an Old 3DS. Unpacking in C is quicker too. */
+void hle_UncompressLZ(PPCContext *c)
+{
+    uint32_t dest = c->r[4];
+    const uint8_t *s = host_ptr(c->r[3]);
+    uint8_t *d = host_ptr(dest);
+    int ext = s[0] & 15;
+    uint32_t left = s[1] | s[2] << 8 | (uint32_t)s[3] << 16;
+    s += 4;
+    if (!left) {
+        left = s[0] | s[1] << 8 | s[2] << 16 | (uint32_t)s[3] << 24;
+        s += 4;
+    }
+    uint32_t total = left;
+    while (left) {
+        uint32_t flags = *s++;
+        for (int i = 0; i < 8 && left; i++, flags <<= 1) {
+            if (!(flags & 0x80)) {
+                *d++ = *s++;
+                left--;
+                continue;
+            }
+            uint32_t n = s[0] >> 4;
+            if (!ext) {
+                n += 3;
+            } else if (n == 1) {
+                n = ((s[0] & 15u) << 12 | (uint32_t)s[1] << 4 | s[2] >> 4) + 0x111;
+                s += 2;
+            } else if (n == 0) {
+                n = ((s[0] & 15u) << 4 | s[1] >> 4) + 0x11;
+                s += 1;
+            } else {
+                n += 1;
+            }
+            const uint8_t *from = d - (((s[0] & 15u) << 8 | s[1]) + 1);
+            s += 2;
+            if (n > left)
+                n = left;
+            left -= n;
+            while (n--)                    /* may overlap: that is how runs are written */
+                *d++ = *from++;
+        }
+    }
+    gx_mem_written(dest, total);
+}
+
+/* the same for a file that is not packed (source, destination, size) */
+void tex_Copy(PPCContext *c, void (*orig)(PPCContext *c))
+{
+    uint32_t dest = c->r[4], n = c->r[5];
+    orig(c);
+    gx_mem_written(dest, n);
+}
 
 void hle_OSEnableInterrupts(PPCContext *c)
 {

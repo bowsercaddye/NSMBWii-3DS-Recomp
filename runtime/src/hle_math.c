@@ -7,6 +7,7 @@
  * rounding of the last bit. Every output is computed before it is stored,
  * because the callers freely pass the same matrix as input and output. */
 #include <math.h>
+#define RT_GUEST_CODE              /* every address here comes from the game */
 #include "runtime.h"
 
 void gx_fifo_write_block(const uint8_t *b, uint32_t n);
@@ -313,15 +314,14 @@ RT_INLINE void put32(uint8_t *p, uint32_t v) { WR(uint32_t, p, bswap32(v)); }
 RT_INLINE void put16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
 
 /* 8010A6C0(tile, x, y): the four corners of one background tile */
-void hle_TileQuad(PPCContext *c)
+void tile_quad(uint8_t *b, uint32_t tile, uint32_t col, uint32_t row)
 {
-    uint32_t tile = A(3), x = A(4) << 4, y = A(5) << 4;
-    float k = rdf(host_ptr(A(2) - 23980u)), w = rdf(host_ptr(A(2) - 23976u));
+    uint32_t x = col << 4, y = row << 4;
+    float k = rdf(host_ptr(0x80433080u - 23980u)), w = rdf(host_ptr(0x80433080u - 23976u));
     float u0 = k * (float)((tile & 31) * 32 + 4), v0 = k * (float)((tile & 0x3E0) + 4);
     float u1 = w + u0, v1 = w + v0;
     if (tile & 0x400) { float t = u0; u0 = u1; u1 = t; }
     if (tile & 0x800) { float t = v0; v0 = v1; v1 = t; }
-    uint8_t b[48];
     for (int i = 0; i < 4; i++) {
         int right = i == 1 || i == 2, low = i >= 2;
         put16(b + i * 12, x + (right ? 16 : 0));
@@ -329,6 +329,12 @@ void hle_TileQuad(PPCContext *c)
         wrf(b + i * 12 + 4, right ? u1 : u0);
         wrf(b + i * 12 + 8, low ? v1 : v0);
     }
+}
+
+void hle_TileQuad(PPCContext *c)
+{
+    uint8_t b[48];
+    tile_quad(b, A(3), A(4), A(5));
     gx_fifo_write_block(b, sizeof b);
 }
 
@@ -365,6 +371,67 @@ void hle_GXLoadNrmMtxImm(PPCContext *c)
     for (int r = 0; r < 3; r++)
         memcpy(b + 5 + r * 12, m + r * 16, 12);
     gx_fifo_write_block(b, sizeof b);
+}
+
+/* ------------------------------------------------- graphics state put away
+ * Every layer of the course and most effects put the vertex format away and
+ * bring it back, and turn sixteen indirect stages off one by one. */
+#define GX_DATA (ld32(0x80433080u - 20216u))   /* the library's copy of the registers */
+
+/* GXGetVtxDescv(list): attribute and type, twice 32 bits each */
+void hle_GXGetVtxDescv(PPCContext *c)
+{
+    uint32_t g = GX_DATA, lo = ld32(g + 20), hi = ld32(g + 24), a = 0, o = A(3);
+    for (; a <= 20; a++, o += 8) {
+        st32(o, a);
+        st32(o + 4, a < 9 ? lo >> a & 1 : a == 9 ? lo >> 9 & 3 : a == 10 ? (ld8(g + 1316) ? lo >> 11 & 3 : 0) :
+                    a < 13 ? lo >> (2 * a - 9) & 3 : hi >> (2 * a - 26) & 3);
+    }
+    st32(o, 25);
+    st32(o + 4, ld8(g + 1317) ? lo >> 11 & 3 : 0);
+    st32(o + 8, 255);
+}
+
+/* GXGetVtxAttrFmtv(format, list): attribute, count, type, fraction for each */
+void hle_GXGetVtxAttrFmtv(PPCContext *c)
+{
+    uint32_t g = GX_DATA + (A(3) << 2), v[3] = {ld32(g + 28), ld32(g + 60), ld32(g + 92)};
+    /* per attribute from 9: register and bit of its count, type and fraction */
+    static const uint8_t at[12][6] = {
+        {0, 0, 0, 1, 0, 4}, {0, 9, 0, 10, 9, 0}, {0, 13, 0, 14, 9, 0}, {0, 17, 0, 18, 9, 0},
+        {0, 21, 0, 22, 0, 25}, {1, 0, 1, 1, 1, 4}, {1, 9, 1, 10, 1, 13}, {1, 18, 1, 19, 1, 22},
+        {1, 27, 1, 28, 2, 0}, {2, 5, 2, 6, 2, 9}, {2, 14, 2, 15, 2, 18}, {2, 23, 2, 24, 2, 27},
+    };
+    uint32_t o = A(4);
+    for (uint32_t i = 0; i < 12; i++, o += 16) {
+        const uint8_t *k = at[i];
+        uint32_t n = v[k[0]] >> k[1] & 1, type = v[k[2]] >> k[3] & 7, frac = k[4] < 3 ? v[k[4]] >> k[5] & 31 : 0;
+        if (i == 1) {                    /* normals: three of them with an index each; fixed fractions */
+            n = n && v[0] >> 31 ? 2 : n;
+            frac = type == 1 ? 6 : type == 3 ? 14 : 0;
+        }
+        st32(o, i + 9);
+        st32(o + 4, n);
+        st32(o + 8, type);
+        st8(o + 12, (uint8_t)frac);
+    }
+    st32(o, 255);
+}
+
+/* 80164F50: no indirect stages, and all sixteen of them direct */
+void f_801C8110(PPCContext *c);
+void hle_NoIndirect(PPCContext *c)
+{
+    static uint8_t b[80];
+    if (!b[0])
+        for (int i = 0; i < 16; i++) {
+            b[i * 5] = 0x61;
+            b[i * 5 + 1] = (uint8_t)(0x10 + i);
+        }
+    A(3) = 0;
+    f_801C8110(c);
+    gx_fifo_write_block(b, sizeof b);
+    st16(GX_DATA + 2, 0);
 }
 
 /* ---------------------------------------------------------------- audio */

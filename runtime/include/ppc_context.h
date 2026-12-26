@@ -5,6 +5,13 @@
 #include <math.h>
 #include <setjmp.h>
 
+#ifdef __3DS__
+#define RT_CTX_REG 1
+#ifdef RT_GUEST_CODE
+register struct PPCContext *c __asm__("r9");   /* before any function: see RT_CTX */
+#endif
+#endif
+
 #ifdef _MSC_VER
 #include <stdlib.h>
 #include <intrin.h>
@@ -41,6 +48,33 @@ static inline uint32_t ppc_clz(uint32_t v) { return v ? __builtin_clz(v) : 32; }
 typedef union { double d; uint64_t u; } fpr_t;
 typedef struct { uint8_t lt, gt, eq, so; } crf_t;
 
+/* the bits of a floating point register kept in a C variable */
+RT_INLINE uint64_t d2u(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
+RT_INLINE double u2d(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
+
+/* On a 3DS the context pointer has a register of the ARM to itself, r9, in all
+ * recompiled code: 110,000 calls need not pass it on, and the functions need not
+ * keep it. The runtime's C code knows nothing of it and may use r9 as it likes,
+ * as long as it gives it back, which the calling convention asks of it anyway. So
+ *   - recompiled code calls C functions the usual way, c being their argument;
+ *   - C code enters recompiled code through RT_ENTER(context, function), or
+ *     ppc_call_indirect(), or an f_XXXXXXXX (config/hle.txt knows which).
+ * Functions of the table (ppc_func_t) are of the first kind. Elsewhere c is an
+ * ordinary parameter. (Idea: SonWauWau's port to the New 3DS.) */
+#ifdef RT_CTX_REG
+#define RT_CTX void
+#define RT_CTX_AGAIN void
+#define RT_CTX_
+#define RT_C
+#define RT_C_
+#else
+#define RT_CTX PPCContext *RT_RESTRICT c
+#define RT_CTX_AGAIN PPCContext *c      /* the function has a setjmp: c is read again after it */
+#define RT_CTX_ PPCContext *RT_RESTRICT c,
+#define RT_C c
+#define RT_C_ c,
+#endif
+
 typedef struct PPCContext {
     uint32_t r[32];
     fpr_t f[32];        /* ps0 / plain FPR */
@@ -53,7 +87,29 @@ typedef struct PPCContext {
     uint32_t msr;
 } PPCContext;
 
-/* Guest address -> host pointer, 64 KiB pages. Unmapped pages (including the
+/* Guest address -> host pointer.
+ *
+ * On a 3DS all guest memory is one piece at a fixed place, MEM2 right behind MEM1
+ * (config/patches.txt), and an addition of one instruction gets there. The table
+ * below took three and a memory access more, for 468,000 places in the code: a
+ * quarter of it. Nothing catches an address outside: the PC build finds those
+ * (-DRT_CHECK_MAP).
+ *
+ * RT_GUEST_CODE is defined by recompiled code, which uses the cached view of
+ * memory: addresses from 0x80000000. Constants may be in another view, and so may
+ * what the runtime gets. */
+#if defined(__3DS__) && defined(RT_LAZY_RAM)
+#define RT_MEM1_HOST 0x09000000u       /* the difference has to be an ARM immediate */
+RT_INLINE uint8_t *host_ptr(uint32_t a)
+{
+#ifdef RT_GUEST_CODE
+    if (!__builtin_constant_p(a))
+        return (uint8_t *)(a + (RT_MEM1_HOST - 0x80000000u));
+#endif
+    return (uint8_t *)((a & 0x3FFFFFFFu) + RT_MEM1_HOST);
+}
+#else
+/* Elsewhere, 64 KiB pages. Unmapped pages (including the
  * hardware register ranges, for accesses the lifter couldn't see statically)
  * point at a small shared scratch page. */
 /* Guest page -> host, biased so the page offset need not be masked out of the
@@ -63,7 +119,19 @@ typedef struct PPCContext {
  * instruction on each of the 468,000 guest accesses in the generated code. */
 extern uintptr_t g_membias[65536];
 
-RT_INLINE uint8_t *host_ptr(uint32_t a) { return (uint8_t *)(g_membias[a >> 16] + a); }
+#if defined(RT_CHECK_MAP) && defined(RT_GUEST_CODE)
+void rt_check_map(uint32_t a);         /* memory.c */
+#define CHECK_MAP(a) rt_check_map(a)
+#else
+#define CHECK_MAP(a) ((void)0)
+#endif
+
+RT_INLINE uint8_t *host_ptr(uint32_t a)
+{
+    CHECK_MAP(a);
+    return (uint8_t *)(g_membias[a >> 16] + a);
+}
+#endif
 
 RT_INLINE uint32_t ROTL32(uint32_t x, uint32_t n) { n &= 31; return n ? (x << n) | (x >> (32 - n)) : x; }
 
@@ -103,7 +171,7 @@ RT_INLINE uint8_t *host_ptr_o(uint32_t b, int32_t o) {
      * negative offset, which C++ downcasts do produce) wraps to the top of the
      * guest space and lands outside every allocation; applied here it reaches
      * into the leading slack, where a wild access can do no harm. */
-    return (uint8_t *)(g_membias[b >> 16] + b + (uintptr_t)(intptr_t)o);
+    return host_ptr(b) + (intptr_t)o;
 }
 RT_INLINE uint32_t ld8_o(uint32_t b, int32_t o)  { return *host_ptr_o(b, o); }
 RT_INLINE uint32_t ld16_o(uint32_t b, int32_t o) { return bswap16(RD(uint16_t, host_ptr_o(b, o))); }
@@ -318,7 +386,18 @@ void ppc_psq_st(PPCContext *c, uint32_t ea, int w, int gqr, int frs);
 void ppc_lswi(PPCContext *c, uint32_t ea, int rd, int n);
 void ppc_stswi(PPCContext *c, uint32_t ea, int rs, int n);
 
+#ifdef RT_CTX_REG
+typedef void (*ppc_func_t)(void);
+void rt_enter(PPCContext *k, ppc_func_t fn);
+#define RT_ENTER(k, fn) rt_enter(k, fn)
+#ifdef RT_GUEST_CODE
+void rt_call(uint32_t target);
+#define ppc_call_indirect(c, t) rt_call(t)
+#endif
+#else
 typedef void (*ppc_func_t)(PPCContext *c);
+#define RT_ENTER(k, fn) fn(k)
+#endif
 typedef struct { uint32_t addr; ppc_func_t fn; } ppc_func_entry_t;
 extern const ppc_func_entry_t g_ppc_funcs[];
 extern const uint32_t g_ppc_func_count;

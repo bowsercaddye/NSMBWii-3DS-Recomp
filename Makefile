@@ -38,7 +38,7 @@ OPT         := -O2 -DRT_LAZY_RAM -DRT_SMALL_CODE
 #---------------------------------------------------------------------------------
 ARCH    := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 
-CFLAGS  := -g -Wall -Wno-unused-label $(OPT) -std=gnu11 -mword-relocations \
+CFLAGS  := -g -Wall -Wno-unused-label -Wno-unused-but-set-variable $(OPT) -std=gnu11 -mword-relocations \
            -ffunction-sections $(ARCH)
 CFLAGS  += $(INCLUDE) -D__3DS__
 ifeq ($(TRACE),1)
@@ -68,7 +68,7 @@ CFLAGS  += -DRT_PROF_EVERY=0
 endif
 ASFLAGS := -g $(ARCH)
 LDFLAGS  = -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--gc-sections \
-           -Wl,--wrap=__system_allocateHeaps
+           -Wl,--wrap=__system_allocateHeaps -Wl,--section-ordering-file,$(TOPDIR)/config/func_order.ld
 
 LIBS    := -lcitro3d -lctru -lm
 LIBDIRS := $(CTRULIB)
@@ -105,8 +105,13 @@ all: $(BUILD)
 # a .3dsx only gets 64 MiB, too little for the Wii RAM. makerom: tools/bin.
 MAKEROM ?= $(CURDIR)/tools/bin/makerom.exe
 
+# The banner on the HOME Menu: tools/make_banner.py makes build/banner.bnr from
+# the disc, with the logo and the sound of the Wii channel (outside this shell,
+# which has no Python). Without it, the one in assets/, which is silent.
+BANNER := $(firstword $(wildcard build/banner.bnr) assets/banner.bnr)
+
 cxi: all
-	$(MAKEROM) -f cxi -o $(TARGET).cxi -rsf $(RSF) -target t -elf $(TARGET).elf -icon $(TARGET).smdh -banner assets/banner.bnr
+	$(MAKEROM) -f cxi -o $(TARGET).cxi -rsf $(RSF) -target t -elf $(TARGET).elf -icon $(TARGET).smdh -banner $(BANNER)
 
 cia: cxi
 	$(MAKEROM) -f cia -o $(TARGET).cia -content $(TARGET).cxi:0:0
@@ -116,7 +121,7 @@ cia: cxi
 cia-full: all
 	@rm -rf build/romfs && mkdir -p build/romfs
 	cp pcdata/game.iso pcdata/rel_image.bin build/romfs/
-	$(MAKEROM) -f cxi -o $(TARGET)_full.cxi -rsf config/nsmbw3ds_full.rsf -target t -elf $(TARGET).elf -icon $(TARGET).smdh -banner assets/banner.bnr
+	$(MAKEROM) -f cxi -o $(TARGET)_full.cxi -rsf config/nsmbw3ds_full.rsf -target t -elf $(TARGET).elf -icon $(TARGET).smdh -banner $(BANNER)
 	$(MAKEROM) -f cia -o $(TARGET)_full.cia -content $(TARGET)_full.cxi:0:0
 
 $(BUILD):

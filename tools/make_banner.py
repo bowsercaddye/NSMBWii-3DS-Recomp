@@ -1,10 +1,18 @@
-"""assets/banner.png (256x128) -> assets/banner.bnr, the HOME Menu banner.
+"""The HOME Menu banner.
+
+    python tools/make_banner.py game/files/opening.bnr build/banner.bnr
+
+makes it from the banner of the Wii channel on your disc: its logo and the first
+seconds of its sound. build.bat does this, and "make cia" uses it if it is there. Like
+all that comes from the disc, it stays on your computer.
 
     python tools/make_banner.py [in.png [out.bnr]]        needs: pip install pillow
 
-banner.bnr is committed, so this is only needed after changing the picture.
+makes assets/banner.bnr, without sound, from assets/banner.png (256x128): it is
+committed, for when there is no extracted disc.
+
 The banner is a CBMD: an LZ11 compressed CGFX (a flat card with the picture as
-its RGBA4444 texture) and a CWAV, which is silence here.
+its RGBA4444 texture) and a CWAV.
 """
 # The CGFX header and the layouts come from bannertool:
 #
@@ -60,13 +68,14 @@ sdDUMliaV9enETJx8I047utPaZlRG2xmzEgW00tmVD0rZj2iprQWbQazOvgtGg3l1UwhJdvx6dZ05PQW
 """))
 
 
-def texture(img):
-    """RGBA4444 in 8x8 Morton tiles, with ordered dithering against banding."""
+def texture(px, dither):
+    """RGBA4444 in 8x8 Morton tiles, with ordered dithering against banding or
+    each texel to the nearest color. px[x, y] is (r, g, b, a)."""
     bayer = (0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5)
-    px, out = img.load(), bytearray(W * H * 2)
+    out = bytearray(W * H * 2)
     for y in range(H):
         for x in range(W):
-            t = (bayer[(y & 3) * 4 + (x & 3)] + 0.5) / 16
+            t = (bayer[(y & 3) * 4 + (x & 3)] + 0.5) / 16 if dither else 0.5
             r, g, b, a = (min(15, int(v / 17 + t)) if v < 255 else 15 for v in px[x, y])
             i = ((y >> 3) * (W >> 3) + (x >> 3)) << 6
             for k in range(3):
@@ -112,34 +121,170 @@ def lz11(data):
     return bytes(out) + bytes(-len(out) % 4)
 
 
-def silence(rate=32000, frames=3200):
-    """A mono PCM16 CWAV."""
-    data = bytes(frames * 2)
-    head, info, block = 0x40, 0x40, 0x20 + len(data)
+def cwav(channels, rate):
+    """A PCM16 CWAV of one or two channels, each the bytes of its samples."""
+    n, size = len(channels), len(channels[0]) + 31 & ~31
+    head, info, block = 0x40, 0x3C + 28 * (n - 1) + 31 & ~31, 0x20 + size * n
     out = struct.pack("<4sHHIIHH", b"CWAV", 0xFEFF, head, 0x02010000, head + info + block, 2, 0)
     out += struct.pack("<HHII", 0x7000, 0, head, info) + struct.pack("<HHII", 0x7001, 0, head + info, block)
     out = out.ljust(head, b"\0")
-    out += struct.pack("<4sIBBHIIIII", b"INFO", info, 1, 0, 0, rate, 0, frames, 0, 1)
-    out += struct.pack("<HHI", 0x7100, 0, 12)
-    out += struct.pack("<HHIHHII", 0x1F00, 0, 0x18, 0, 0, 0xFFFFFFFF, 0)
+    out += struct.pack("<4sIBBHIIIII", b"INFO", info, 1, 0, 0, rate, 0, len(channels[0]) // 2, 0, n)
+    for c in range(n):
+        out += struct.pack("<HHI", 0x7100, 0, 4 + 8 * n + 20 * c)
+    for c in range(n):
+        out += struct.pack("<HHIHHII", 0x1F00, 0, 0x18 + size * c, 0, 0, 0xFFFFFFFF, 0)
     out = out.ljust(head + info, b"\0")
-    return out + struct.pack("<4sI", b"DATA", block).ljust(0x20, b"\0") + data
+    out += struct.pack("<4sI", b"DATA", block).ljust(0x20, b"\0")
+    return out + b"".join(c.ljust(size, b"\0") for c in channels)
 
 
-def main():
+# ------------------------------------------------- the banner of the Wii channel
+
+def u8_files(b):
+    """{path: bytes} of a U8 archive."""
+    root, = struct.unpack_from(">I", b, 4)
+    n, = struct.unpack_from(">I", b, root + 8)
+    names, out, inside = root + 12 * n, {}, [(n, "")]
+    for i in range(1, n):
+        name, at, size = struct.unpack_from(">III", b, root + 12 * i)
+        while i >= inside[-1][0]:
+            inside.pop()
+        start = names + (name & 0xFFFFFF)
+        path = inside[-1][1] + b[start:b.index(b"\0", start)].decode("ascii")
+        if name >> 24:
+            inside.append((size, path + "/"))
+        else:
+            out[path] = b[at:at + size]
+    return out
+
+
+def unpack(b):
+    """Without the IMD5 header, and LZ77 decompressed."""
+    b = b[0x20:] if b[:4] == b"IMD5" else b
+    if b[:4] != b"LZ77":
+        return b
+    n, i, out = int.from_bytes(b[5:8], "little"), 8, bytearray()
+    while len(out) < n:
+        flags = b[i]
+        i += 1
+        for bit in range(8):
+            if len(out) >= n:
+                break
+            if flags & 0x80 >> bit:
+                v = b[i] << 8 | b[i + 1]
+                i += 2
+                for _ in range((v >> 12) + 3):
+                    out.append(out[-(v & 0xFFF) - 1])
+            else:
+                out.append(b[i])
+                i += 1
+    return bytes(out)
+
+
+def tpl_rgb5a3(b):
+    """(width, height, {(x, y): (r, g, b, a)}) of a TPL with one RGB5A3 picture."""
+    at, = struct.unpack_from(">I", b, struct.unpack_from(">I", b, 8)[0])
+    h, w, fmt, data = struct.unpack_from(">HHII", b, at)
+    if fmt != 5:
+        sys.exit(f"the logo has the texture format {fmt}, not RGB5A3")
+    px, across = {}, w + 3 >> 2
+    for y in range(h):
+        for x in range(w):
+            v, = struct.unpack_from(">H", b, data + ((y >> 2) * across + (x >> 2) << 5) + ((y & 3) * 4 + (x & 3)) * 2)
+            if v & 0x8000:
+                px[x, y] = tuple((v >> k & 31) * 255 // 31 for k in (10, 5, 0)) + (255,)
+            else:
+                px[x, y] = tuple((v >> k & 15) * 17 for k in (8, 4, 0)) + ((v >> 12) * 255 // 7,)
+    return w, h, px
+
+
+def fit(w, h, px):
+    """The picture as large as the card allows, in its middle: each texel is the
+    mean of what it covers, by alpha, so nothing bleeds in at the edges."""
+    k = max(w / (W - 4), h / (H - 4))
+    left, top = (W - w / k) / 2, (H - h / k) / 2
+    def cover(i, start, n):
+        a, b = (i - start) * k, (i + 1 - start) * k
+        return [(j, min(b, j + 1) - max(a, j)) for j in range(max(0, int(a)), min(n, int(b) + 1))
+                if min(b, j + 1) > max(a, j)]
+    rows, cols, out = [cover(y, top, h) for y in range(H)], [cover(x, left, w) for x in range(W)], {}
+    for y in range(H):
+        for x in range(W):
+            sums = [0.0] * 4
+            for j, wy in rows[y]:
+                for i, wx in cols[x]:
+                    p = px[i, j]
+                    a = p[3] * wx * wy
+                    sums[3] += a
+                    for c in range(3):
+                        sums[c] += p[c] * a
+            a = sums[3]
+            out[x, y] = tuple(int(v / a + 0.5) for v in sums[:3]) + (min(255, int(a / (k * k) + 0.5)),) if a else (0, 0, 0, 0)
+    return out
+
+
+def bns(b, seconds, fade=0.4):
+    """(channels, rate): the first seconds of a BNS, the sound of a Wii channel
+    (DSP ADPCM), as PCM16 with a fade at the end."""
+    info, _, data, _ = (v + 8 for v in struct.unpack_from(">IIII", b, 16))
+    codec, _, n, _, rate = struct.unpack_from(">BBBBH", b, info)
+    total, table = struct.unpack_from(">II", b, info + 12)
+    if codec:
+        sys.exit(f"the sound of the channel has the codec {codec}, not DSP ADPCM")
+    count = min(total, int(seconds * rate))
+    fades, channels = min(count, int(fade * rate)), []
+    for c in range(n):
+        at, coef, _ = struct.unpack_from(">III", b, info + struct.unpack_from(">I", b, info + table + 4 * c)[0])
+        coefs = struct.unpack_from(">16h", b, info + coef)
+        at += data
+        y1, y2, out = 0, 0, []
+        while len(out) < count:
+            head = b[at]
+            c1, c2, scale = coefs[(head >> 4) * 2], coefs[(head >> 4) * 2 + 1], 1 << (head & 15)
+            for i in range(14):
+                v = b[at + 1 + (i >> 1)] >> (0 if i & 1 else 4) & 15
+                v = (v - 16 if v > 7 else v) * scale
+                y1, y2 = max(-32768, min(32767, (v << 11) + 1024 + c1 * y1 + c2 * y2 >> 11)), y1
+                out.append(y1)
+            at += 8
+        out = [v if count - i >= fades else v * (count - i) // fades for i, v in enumerate(out[:count])]
+        channels.append(struct.pack(f"<{count}h", *out))
+    return channels, rate
+
+
+def from_channel(src):
+    """(picture, sound) of the opening.bnr of the disc."""
+    with open(src, "rb") as f:
+        b = f.read()
+    top = u8_files(b[b.index(b"\x55\xAA\x38\x2D"):])
+    pictures = u8_files(unpack(top["meta/banner.bin"]))
+    logo = next((v for k, v in pictures.items() if "title_logo" in k.lower()), None)
+    if logo is None:
+        sys.exit(f"{src}: no logo in it")
+    # the HOME Menu plays three seconds at most
+    return fit(*tpl_rgb5a3(logo)), cwav(*bns(unpack(top["meta/sound.bin"]), 3))
+
+
+def from_png(src):
     from PIL import Image
-    assets = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets")
-    src = sys.argv[1] if len(sys.argv) > 1 else os.path.join(assets, "banner.png")
-    dst = sys.argv[2] if len(sys.argv) > 2 else os.path.join(assets, "banner.bnr")
     img = Image.open(src).convert("RGBA")
     if img.size != (W, H):
         sys.exit(f"{src} is {img.width}x{img.height}, it must be {W}x{H}")
-    card = lz11(CGFX_HEADER + texture(img))
+    return img.load(), cwav([bytes(6400)], 32000)
+
+
+def main():
+    assets = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets")
+    src = sys.argv[1] if len(sys.argv) > 1 else os.path.join(assets, "banner.png")
+    dst = sys.argv[2] if len(sys.argv) > 2 else os.path.join(assets, "banner.bnr")
+    channel = src.endswith(".bnr")
+    picture, wav = from_channel(src) if channel else from_png(src)
+    card = lz11(CGFX_HEADER + texture(picture, not channel))     # the logo has plain colors
     start = 0x88
     sound = start + len(card) + 15 & ~15
     out = struct.pack("<4sII", b"CBMD", 0, start).ljust(0x84, b"\0") + struct.pack("<I", sound)
     with open(dst, "wb") as f:
-        f.write((out + card).ljust(sound, b"\0") + silence())
+        f.write((out + card).ljust(sound, b"\0") + wav)
     print(f"{os.path.normpath(dst)}: {os.path.getsize(dst)} bytes")
 
 

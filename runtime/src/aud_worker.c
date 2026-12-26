@@ -10,7 +10,9 @@
  * core and ahead of it: it needs a fraction of a millisecond at a time. With
  * no second core everything runs where it is called. */
 #include "runtime.h"
+#include "guest_ram.h"
 #include "platform.h"
+#include "voices.h"
 
 #define NJOBS 32
 
@@ -57,7 +59,9 @@ int aud_async(void)
 {
     if (s_on < 0) {
         s_on = 0;
-        if (plat_cpu_count() > 1 && !rt_debug_flag("audio_sync")) {
+        /* an Old 3DS reads samples from the disc image as it goes, which is
+         * the game thread's to do; and with voices.c there is nothing to mix */
+        if (plat_cpu_count() > 1 && !g_old3ds && !dsp_direct() && !rt_debug_flag("audio_sync")) {
             s_wake = plat_sem_create();
             s_on = s_wake && plat_audio_thread_start(worker, NULL, 32 * 1024) == 0;
         }

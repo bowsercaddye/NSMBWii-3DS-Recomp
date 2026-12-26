@@ -39,6 +39,9 @@ void gfx_draw_indexed(const GXVertex *v, uint32_t nverts, const uint32_t *idx, u
 }
 
 void gfx_efb_copy(uint32_t trigger) { if (s_gl) gl_efb_copy(trigger); else soft_efb_copy(trigger); }
+/* what the 3DS renderer counts for the rest of the runtime */
+volatile uint32_t g_progress;             /* counted by gl_present and soft_present */
+uint32_t g_gfx_prims_last;                /* not counted here */
 void gfx_present(void) { if (s_gl) gl_present(); else soft_present(); }
 void gfx_texture_will_change(void) { if (s_gl) gl_texture_will_change(); else soft_texture_will_change(); }
 #endif

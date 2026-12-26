@@ -32,8 +32,10 @@ typedef struct {
 
 typedef struct { uint32_t magic, version; } AppData;
 
-static const char *const k_files[] = {"wiimj2d.sav", "banner.bin"};
-#define FILES 2
+/* the save, and what the lower screen keeps (hud.c) */
+static const char *const k_files[] = {"wiimj2d.sav", "banner.bin", "reserve.txt", "coins.txt"};
+#define FILES 4
+#define SAVE_FILES 2
 #define SAVE_SUB "/title/00010000/534d4e45/data/"
 #define FILE_MAX 65536u
 
@@ -152,7 +154,6 @@ int net_link_alive(void)
 
 void net_link_lost(void)
 {
-    say(29, "  Connection lost: playing on alone");
     aptSetHomeAllowed(true);
     aptSetSleepAllowed(true);
 }
@@ -173,7 +174,8 @@ void net_shutdown(void)
 
 static void save_path(char *out, size_t n, int file)
 {
-    snprintf(out, n, "%s%s%s", plat_save_dir(), SAVE_SUB, k_files[file]);
+    snprintf(out, n, "%s%s%s", file < SAVE_FILES || g_net == NET_JOIN ? plat_save_dir() : plat_data_dir(),
+             file < SAVE_FILES ? SAVE_SUB : g_net == NET_JOIN ? "/" : "", k_files[file]);
 }
 
 static uint8_t *s_file[FILES];

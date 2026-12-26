@@ -232,7 +232,9 @@ def render(body, bodies):
                     out.append("\t" + text(f"@{bit}@ = {expr};"))
                     used |= 1 << bit | bits_in(expr)
             continue
-        _, line, flow, arg = it
+        _, line, flow, arg = it[:4]
+        if not line:
+            continue
         used |= bits_in(line)
         line = text(line)
         pre = post = ""

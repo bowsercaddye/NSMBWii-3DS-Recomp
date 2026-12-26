@@ -1,0 +1,26 @@
+# Instructions of the game changed before it is translated:
+# <address> <word there> <word instead>, for SMNE01 rev 2.
+#
+# MEM2 starts at 0x81800000, right behind MEM1, instead of 0x90000000, so that
+# one constant takes any guest address to its host address (host_ptr in
+# ppc_context.h). The game gets the new bounds from low memory (memory.c). These
+# are the places where it has the old ones in its code.
+801AAA08 3C809000 3C808180      # OSInit: MEM2 arena no lower than MEM2 + 0x800
+802B90B0 3F809000 3F808180      # EGG: is this heap in MEM1 or MEM2?
+802E945C 3C000300 3C000500      # physical to cached, for addresses below ...
+
+# Low memory through the uncached view
+801A9E70 3C80C000 3C808000      # ES title version
+801AA70C 3C80C000 3C808000      # console type
+801AAB90 3C80C000 3C808000      # OSInit: IOS version
+
+# The locked cache, 0xE0000000: 16 KiB of ordinary memory at RT_LOCKED_CACHE.
+801AC634 3C60E000 3C6084CF      # LCEnable
+801AC64C 3C60E000 3C6084CF
+801AC6E0 3C60E000 3C6084CF      # LCDisable
+80250278 3CA0E000 3CA084CF      # nw4r::g3d: view matrices
+80250758 3C00E000 3C0084CF
+80250818 3C60E000 3C6084CF
+8025A630 3F60E000 3F6084CF
+8025A754 3C80E000 3C8084CF
+802E95F4 3C00E000 3C0084CF      # remembered, to tell its addresses from others

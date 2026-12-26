@@ -2,7 +2,7 @@
 #pragma once
 #include <stdint.h>
 
-#define NET_VERSION 1                /* change it with anything that changes a step */
+#define NET_VERSION 3                /* change it with anything that changes a step */
 
 int net_link_send(const void *p, uint32_t n);   /* negative: not sent */
 int net_link_recv(void *p, uint32_t n);         /* bytes of the next step packet; 0: none */

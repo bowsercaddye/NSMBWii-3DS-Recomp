@@ -64,11 +64,14 @@ DCFlushRangeNoSync   hle_DCRange
 DCStoreRangeNoSync   hle_DCRange
 ICInvalidateRange    hle_nop
 DCZeroRange          hle_DCZeroRange   # this one really does zero memory
+0x801D8190           hle_UncompressLZ      # CXUncompressLZ: the sheet of blocks, not flushed by the game
+0x800DF3A0           wrap:tex_Copy         # the same for a file that is not packed
 
 # --- Guest RAM on demand (runtime/src/guest_ram.c, Old 3DS build)
 # "wrap:name" keeps the recompiled function and calls name(c, original).
 memset               wrap:ram_memset
 0x802B9430           wrap:ram_ChildHeap      # EGG::ExpHeap::create(size, parent)
+0x80069720           plain                   # dAudio::init: ram_ChildHeap changes its r31
 0x8016E500           wrap:ram_ChildHeap      # the game's own: exp heap in a parent
 0x8016E630           wrap:ram_ChildHeap      # the game's own: frame heap in a parent
 0x801D3E30           wrap:ram_ExpAllocUsed   # AllocUsedBlockFromFreeBlock
@@ -84,6 +87,18 @@ memset               wrap:ram_memset
 0x800E5200           wrap:ram_NoTouch        # reserve a contiguous area by plugging every hole
 0x802BC120           wrap:ram_NoTouch        # EGG::Xfb buffer allocation
 0x802D3490           wrap:ram_NoTouch        # EGG::TextureBuffer::initialize (EFB copies)
+0x800B64E0           wrap:skip_Painter     # dGraph_c::painter: all of the picture (frame_skip.c)
+0x800B0B20           wrap:skip_Fader       # dFader_c::draw
+
+# --- a scene opens once everything in it is loaded (runtime/src/frame_skip.c)
+0x800B0A20           wrap:load_FadeIn      # dFader_c::startFadeIn
+0x800B0B00           wrap:load_FaderCalc   # dFader_c::calc
+0x80162E10           wrap:load_MainLoop    # fManager_c::mainLoop
+
+# --- fewer sounds on the 3DS (runtime/src/sound_3ds.c)
+0x8027B160           wrap:snd_Start        # SoundStartable::detail_StartSound
+0x8027B1C0           wrap:snd_Start        # SoundStartable::detail_HoldSound
+0x80283BA0           wrap:snd_WaveHeader   # detail::WaveFileReader: samples read when first played
 0x800EFB50           wrap:map_Calc           # world map model: per-frame calc (map_still.c)
 0x8016A1A0           wrap:map_CalcWorld      # m3d::mdl_c::calcWorld
 0x80169D90           wrap:map_MdlSetup       # m3d::mdl_c::setup
@@ -160,6 +175,14 @@ PSMTXMultVec         hle_PSMTXMultVec
 0x800B3100           hle_RectOverlap
 0x80080880           hle_BgCtrInSpan
 0x8010A6C0           hle_TileQuad
+0x801C3FE0           hle_GXGetVtxDescv
+0x801C4700           hle_GXGetVtxAttrFmtv
+0x80164F50           hle_NoIndirect
+
+# --- The sound library's clock, for when nobody hears it (runtime/src/dsp.c)
+0x80271E30           wrap:snd_Clock          # SeqPlayer::UpdateTick(ms)
+0x80269740           wrap:snd_Clock          # EnvGenerator::Update(ms)
+0x8026DBA0           wrap:snd_Clock          # Lfo::Update(ms)
 
 # --- The mixer runs on its own core (runtime/src/aud_worker.c): wait for it before
 # setting up, freeing or running the effects it uses
@@ -181,11 +204,49 @@ PSMTXMultVec         hle_PSMTXMultVec
 0x801A62F0           wrap:hook_AudioDrain
 
 # --- Work only a picture needs (runtime/src/hle_lazy.c), and memory still being drawn from
+0x8025DB30           wrap:lazy_MdlProc       # nw4r::g3d::ScnMdl::G3dProc
+0x80164D50           wrap:lazy_CalcMaterial  # ScnRoot::CalcMaterial
 0x80168180           wrap:lazy_MdlNode       # m3d::mdl_c::getMatrixForNode
 0x802CD4B0           wrap:lazy_LightMaps     # EGG::LightTextureManager
+0x8008AC60           wrap:lazy_CoinImage     # the coins' pictures (coins.c)
+0x800878E0           wrap:lazy_Blocks        # the animated blocks of a tileset
+0x8000D000           wrap:water_Draw         # the surface of water, lava, sand... (water.c)
+0x800ECAE0           wrap:water_Waves        # its waves
 0x801D4710           wrap:hook_heap_free     # MEMFreeToExpHeap
 
 # --- Two consoles, one game (runtime/src/net.c)
 0x800D9760           wrap:net_random_seed
 0x8006A130           wrap:net_BgmInfo
 0x80196600           wrap:net_sound_playing
+
+# --- Looking a player or an object up by its number: hundreds of times a step (runtime/src/actors.c)
+0x80162D00           act_ById                # the object with that number
+0x8005F900           act_Player              # daPyMng_c::getPlayer
+
+# --- What is at a point of the course: a few hundred questions a step (runtime/src/tiles.c)
+0x800776F0           tile_Type               # its type, from x, y and the layer
+0x80077700           tile_Kind               # its kind
+0x80101AA0           tile_WrapX              # x in a course that goes round
+0x800789A0           tile_Left               # the edges of the picture
+0x80078B40           tile_Right
+0x80078A70           tile_LeftLast
+0x80078C10           tile_RightLast
+0x80079060           tile_Zoom               # how much of the course it shows
+0x80078EF0           tile_ZoomStart
+0x80078D00           tile_ZoomBase
+0x80082BE0           tile_DrawLayer          # the ground, a layer at a time
+0x802E1AB4           hle_strcmp
+
+# --- Who touches whom (runtime/src/collide.c)
+0x8008C9E0           hle_Collisions
+
+# --- The item kept in reserve on the lower screen (runtime/src/hud.c)
+0x936BE560           wrap:hud_PickUp         # daEnItem_c: the player takes it
+
+# --- Counters on the upper screen as in New Super Mario Bros. 2, if chosen (runtime/src/hud.c)
+0x80157F90           wrap:hud_Counters       # dGameDisplay_c::execute
+0x801590B0           wrap:hud_Spark          # its sparks: a life more,
+0x801597A0           wrap:hud_Spark          # a star coin
+
+# --- The credits keep up with their music (runtime/src/credits.c)
+0x935A9630           wrap:credits_Roll       # the actor that has the names go by

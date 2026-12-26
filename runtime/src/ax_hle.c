@@ -7,6 +7,8 @@
  * END command of the first command list. */
 #include <stdlib.h>
 #include "runtime.h"
+#include "guest_ram.h"
+#include "voices.h"
 
 #define SAMPLES 96                         /* 3 ms at 32 kHz */
 
@@ -93,7 +95,20 @@ typedef struct {
     int stopped;
 } Acc;
 
-static uint8_t mem8(uint32_t byte_addr) { return (uint8_t)ld8(phys(byte_addr)); }
+/* `n` bytes of a sound; an Old 3DS reads them from the disc image by now */
+static const uint8_t *mem(uint32_t byte_addr, uint32_t n)
+{
+    samples_need(phys(byte_addr), n);
+    return (const uint8_t *)host_ptr(phys(byte_addr));
+}
+static uint8_t mem8(uint32_t byte_addr) { return *mem(byte_addr, 1); }
+
+/* The effects (reverb and the like) and the buses that feed them: too much for
+ * an Old 3DS. */
+#define LITE g_old3ds
+
+/* nothing is mixed here: the sound is off, or the chip's own channels play it */
+static int no_mix(void) { return dsp_audio_off() || dsp_direct(); }
 
 /* one ADPCM sample from a nibble in the top four bits */
 #define ADPCM(top, y1, y2) \
@@ -127,7 +142,7 @@ static void acc_read(Acc *a, int16_t *out, uint32_t n)
             k = stop - a->cur;
         int32_t yn1 = a->yn1, yn2 = a->yn2;
         if (adpcm) {
-            const uint8_t *p = host_ptr(phys(a->cur >> 1));
+            const uint8_t *p = mem(a->cur >> 1, k / 2 + 1);
             int shift = a->pred_scale & 0xF, ci = (a->pred_scale >> 4) & 7, low = a->cur & 1;
             int32_t c1 = a->coefs[ci * 2], c2 = a->coefs[ci * 2 + 1];
             uint32_t i = 0;
@@ -151,6 +166,7 @@ static void acc_read(Acc *a, int16_t *out, uint32_t n)
                 out[i] = (int16_t)v;
             }
         } else {
+            samples_need(phys(a->format == 0x0A ? a->cur * 2 : a->cur), a->format == 0x0A ? k * 2 : k);
             for (uint32_t i = 0; i < k; i++) {
                 yn2 = yn1;
                 yn1 = a->format == 0x0A ? (int16_t)ld16(phys((a->cur + i) * 2)) : (int16_t)(mem8(a->cur + i) << 8);
@@ -178,42 +194,45 @@ static void acc_read(Acc *a, int16_t *out, uint32_t n)
     }
 }
 
+/* the samples before a nibble address, counted from the start of memory */
+static uint32_t adpcm_index(uint32_t a) { return (a >> 4) * 14 + ((a & 15) > 2 ? (a & 15) - 2 : 0); }
+static uint32_t adpcm_addr(uint32_t i) { return (i / 14) * 16 + 2 + i % 14; }
+
 /* The accelerator with nobody listening: move the cursor over n samples
- * without decoding them. Same positions, same loop and same end-of-sound as n
- * calls of acc_read, which is all the guest can see of a muted voice. */
+ * without decoding them, or even reading them. Same positions, same loop and
+ * same end-of-sound as n calls of acc_read, which is all the guest can see of
+ * a muted voice. */
 static void acc_skip(Acc *a, uint32_t n)
 {
     int adpcm = a->format == 0x00;
     if (!adpcm && a->format != 0x0A && a->format != 0x19)
         return;
     uint32_t stop = a->end + (a->format == 0x19 ? 0 : 1);
-    while (n) {
-        uint32_t k = n;
-        if (adpcm) {
-            if ((a->cur & 15) == 0) {
-                a->pred_scale = mem8(a->cur >> 1);
-                a->cur += 2;
-            }
-            uint32_t left = 16 - (a->cur & 15);
-            if (k > left)
-                k = left;
+    uint32_t cur = a->cur, end = stop, start = a->start;
+    if (adpcm) {
+        cur = adpcm_index(cur);
+        end = adpcm_index(end);
+        start = adpcm_index(start);
+    }
+    if (cur < end && n >= end - cur) {
+        n -= end - cur;
+        cur = start;
+        if (!rw(a->pb, PB_LOOPING)) {
+            ww(a->pb, PB_RUNNING, 0);
+            a->stopped = 1;
+            n = 0;
+        } else {
+            a->pred_scale = rw(a->pb, PB_LOOP_PS);
+            if (end > start)
+                n %= end - start;
         }
-        if (stop > a->cur && k > stop - a->cur)
-            k = stop - a->cur;
-        a->cur += k;
-        n -= k;
-        if (a->cur == stop) {
+        if (!n) {
             a->cur = a->start;
-            if (rw(a->pb, PB_LOOPING)) {
-                a->pred_scale = rw(a->pb, PB_LOOP_PS);
-            } else {
-                ww(a->pb, PB_RUNNING, 0);
-                a->stopped = 1;
-                if (stop <= a->start)
-                    return;                /* nothing sane to walk */
-            }
+            return;
         }
     }
+    cur += n;
+    a->cur = adpcm ? adpcm_addr(cur) : cur;
 }
 
 /* --------------------------------------------------------- short loops
@@ -237,14 +256,11 @@ typedef struct {
 static Loop s_loops[NLOOPS];
 static uint32_t s_loop_clock;
 
-/* the samples before a nibble address, counted from the start of memory */
-static uint32_t adpcm_index(uint32_t a) { return (a >> 4) * 14 + ((a & 15) > 2 ? (a & 15) - 2 : 0); }
-static uint32_t adpcm_addr(uint32_t i) { return (i / 14) * 16 + 2 + i % 14; }
-
 /* a few words of the sound, to notice other data loaded in its place */
 static uint32_t loop_check(uint32_t start, uint32_t end)
 {
     uint32_t a = start >> 1, len = (end - start) >> 1, h = 0;
+    samples_need(phys(a), len + 1);
     for (int i = 0; i < 8; i++)
         h = h * 31 + ld32(phys((a + len / 8 * (uint32_t)i) & ~3u));
     return h;
@@ -254,7 +270,7 @@ static const Loop *loop_get(const Acc *a)
 {
     if (a->format != 0x00 || a->end <= a->start || a->cur < a->start || a->cur > a->end ||
         (a->start & 15) == 1 || (a->end & 15) == 0 || (a->cur & 15) == 1 ||
-        a->end - a->start > LOOP_MAX || !rw(a->pb, PB_LOOPING) || rw(a->pb, PB_IS_STREAM) == 1)
+        a->end - a->start > (LITE ? LOOP_MAX / 4 : LOOP_MAX) || !rw(a->pb, PB_LOOPING) || rw(a->pb, PB_IS_STREAM) == 1)
         return NULL;
     uint16_t ps = rw(a->pb, PB_LOOP_PS);
     int16_t yn1 = (int16_t)rw(a->pb, PB_LOOP_YN1), yn2 = (int16_t)rw(a->pb, PB_LOOP_YN2);
@@ -341,10 +357,63 @@ static void loop_play(Acc *a, const Loop *l, uint32_t ratio, uint32_t *frac, int
 
 /* ---------------------------------------------------------------- voice */
 
+static Acc s_dec;
+
+void ax_decode_from(const VoiceDesc *d, uint32_t from)
+{
+    s_dec = (Acc){.pb = d->pb, .start = d->start, .end = d->end, .cur = from, .format = d->format,
+                  .pred_scale = d->loop_ps, .yn1 = d->yn1, .yn2 = d->yn2};
+    memcpy(s_dec.coefs, d->coefs, sizeof s_dec.coefs);
+    if (from == d->start) {
+        s_dec.yn1 = d->loop_yn1;
+        s_dec.yn2 = d->loop_yn2;
+    }
+}
+
+void ax_decode(int16_t *out, uint32_t n)
+{
+    uint16_t running = rw(s_dec.pb, PB_RUNNING);
+    acc_read(&s_dec, out, n);
+    ww(s_dec.pb, PB_RUNNING, running);     /* its end in here is not the end of the voice */
+}
+
+/* The voice on the sound chip (voices.c). 1: move it on by the time that has
+ * passed, 0: do not, it starts now or keeps its own time. */
+static int direct_voice(Acc *a, uint32_t ratio)
+{
+    VoiceDesc d = {.pb = a->pb, .start = a->start, .end = a->end, .cur = a->cur, .format = a->format,
+                   .looping = rw(a->pb, PB_LOOPING), .yn1 = a->yn1, .yn2 = a->yn2,
+                   .loop_yn1 = (int16_t)rw(a->pb, PB_LOOP_YN1), .loop_yn2 = (int16_t)rw(a->pb, PB_LOOP_YN2),
+                   .loop_ps = rw(a->pb, PB_LOOP_PS), .rate = (float)ratio * (32000.0f / 65536.0f)};
+    memcpy(d.coefs, a->coefs, sizeof d.coefs);
+    /* where this turn's ramps end */
+    uint16_t vol = (uint16_t)(rw(a->pb, PB_VOL) + (int16_t)rw(a->pb, PB_VOL_DELTA) * SAMPLES);
+    uint32_t mc = rl(a->pb, PB_MIXCTRL);
+    float lr[2] = {0, 0};
+    for (int m = 0; m < 2; m++)
+        if (mc & (k_mix[m].on | k_mix[m].ramp))
+            lr[m] = (uint16_t)(rw(a->pb, PB_MIXER + 2 * m) +
+                               (mc & k_mix[m].ramp ? rw(a->pb, PB_MIXER + 2 * m + 1) * SAMPLES : 0)) *
+                    (float)vol * (1.0f / (32768.0f * 32768.0f));
+    d.l = lr[0];
+    d.r = lr[1];
+    if (rw(a->pb, PB_IS_STREAM) != 1)
+        return voice_play(&d);
+    if (voice_stream(&d)) {
+        ww(a->pb, PB_RUNNING, 0);
+        a->stopped = 1;
+    }
+    a->cur = d.cur;
+    return 0;
+}
+
 static void process_voice(uint32_t pb)
 {
-    if (rw(pb, PB_RUNNING) != 1)
+    if (rw(pb, PB_RUNNING) != 1) {
+        if (dsp_direct())
+            voice_stop(pb);
         return;
+    }
     Acc a;
     a.pb = pb;
     a.start = rl(pb, PB_LOOP_ADDR);
@@ -365,15 +434,22 @@ static void process_voice(uint32_t pb)
     uint32_t ratio = rl(pb, PB_RATIO), pos = rw(pb, PB_FRAC);
     uint16_t src_type = rw(pb, PB_SRC_TYPE);
     const Loop *loop;
-    if (dsp_audio_off()) {
-        uint32_t n = SAMPLES;
+    if (no_mix()) {
+        extern uint32_t g_aud_ticks;           /* dsp.c */
+        uint32_t n = SAMPLES * g_aud_ticks;
         if (src_type != 2) {
-            uint64_t t = pos + (uint64_t)ratio * SAMPLES;
+            uint64_t t = pos + (uint64_t)ratio * n;
             n = (uint32_t)(t >> 16);
             pos = (uint32_t)t & 0xFFFF;
         }
         memset(last, 0, sizeof last);
-        acc_skip(&a, n);
+        if (!dsp_direct()) {
+            acc_skip(&a, n);
+        } else {
+            if (direct_voice(&a, src_type == 2 ? 0x10000 : ratio))
+                acc_skip(&a, n);
+            voice_left(pb, a.cur, a.stopped);
+        }
     } else if (src_type == 2) {                   /* none */
         acc_read(&a, samples, SAMPLES);
         memcpy(last, samples + SAMPLES - 4, sizeof last);
@@ -427,7 +503,7 @@ static void process_voice(uint32_t pb)
      * what used to stop it dead after the player-count screen (see dsp.c).
      * The filter states are left alone rather than decayed; they are DSP
      * scratch, and silence in means nothing downstream reads them. */
-    if (dsp_audio_off()) {
+    if (no_mix()) {
         ww(pb, PB_VOL, (uint16_t)(rw(pb, PB_VOL) +
                                   (int16_t)rw(pb, PB_VOL_DELTA) * SAMPLES));
         uint32_t mc = rl(pb, PB_MIXCTRL);
@@ -492,6 +568,10 @@ static void process_voice(uint32_t pb)
         int ramp = (mctrl & k_mix[m].ramp) != 0;
         uint16_t v = rw(pb, PB_MIXER + 2 * m);
         uint16_t d = ramp ? rw(pb, PB_MIXER + 2 * m + 1) : 0;
+        if (LITE && k_mix[m].buf > BUF_MAIN_R) {
+            ww(pb, PB_MIXER + 2 * m, (uint16_t)(v + SAMPLES * d));
+            continue;
+        }
         int32_t *out = s_buf[k_mix[m].buf];
         int32_t s16 = 0;
         if (d) {
@@ -516,7 +596,7 @@ static void process_voice(uint32_t pb)
 
 static void setup(uint32_t addr)
 {
-    if (dsp_audio_off())
+    if (no_mix())
         return;
     /* 20 buffers x (value hi, value lo, delta); the first 12 are ours */
     for (int b = 0; b < NBUF; b++) {
@@ -543,7 +623,7 @@ static void ramp(uint16_t *out, uint16_t from, uint16_t to)
 
 static void mix_aux(int aux, uint32_t write_addr, uint32_t read_addr, uint16_t volume)
 {
-    if (dsp_audio_off())
+    if (no_mix() || LITE)
         return;
     uint16_t r[SAMPLES];
     ramp(r, s_last_aux_volume[aux], volume);
@@ -566,7 +646,7 @@ static void mix_aux(int aux, uint32_t write_addr, uint32_t read_addr, uint16_t v
 
 static void upload_aux_mix_lrsc(int aux_b, const uint32_t *addr, uint16_t volume)
 {
-    if (dsp_audio_off())
+    if (no_mix() || LITE)
         return;
     int l = aux_b ? BUF_AUXB_L : BUF_AUXA_L;
     int c_buf = aux_b ? BUF_AUXC_S : BUF_AUXC_R;
@@ -588,7 +668,8 @@ static void upload_aux_mix_lrsc(int aux_b, const uint32_t *addr, uint16_t volume
 
 static void output(uint32_t lr_addr, uint32_t surround_addr, uint16_t volume)
 {
-    if (dsp_audio_off()) {
+    if (no_mix()) {
+        voices_master(volume / 32768.0f);
         dsp_ax_sync();                       /* DSP_SYNC */
         return;
     }
@@ -642,7 +723,10 @@ void ax_process_cmdlist(uint32_t addr)
         return;
     }
     PROF_BEGIN(ax);
+    voices_begin();
     ax_process_cmdlist_impl(addr);
+    if (dsp_direct())
+        voices_end();
     PROF_END(ax, PROF_AUDIO);
 }
 

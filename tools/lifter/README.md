@@ -1,12 +1,13 @@
 # Lifter test tools
 
 The *lifter* (`recomp/lift.py`, with `recomp/crflow.py`) turns PowerPC functions into C.
-These tools judge a change to it before anyone waits for a full build. They need no disc
-image and no console.
+These tools judge a change to it before anyone waits for a full build. Only `abtest.py`
+needs the disc image, none needs a console.
 
 | Tool | Question it answers | Needs |
 |---|---|---|
 | `difftest.py` | does the new code still do the same thing? | `binutils-powerpc-linux-gnu`, a host `gcc` |
+| `abtest.py` | does every function of the game still do the same thing? | the generated code of both versions, Visual Studio |
 | `codegen_cost.py` | is the new code smaller? | the same binutils, `arm-none-eabi-gcc` (devkitARM's works) |
 | `biascheck.c` | do guest addresses still land in the right place? | a host `gcc` |
 
@@ -37,6 +38,25 @@ python3 tools/lifter/difftest.py /tmp/ref . 400
 
 A mismatch prints the lines that differ and leaves the program in `fail_<n>.s`.
 
+## `abtest.py`
+
+The same on the game's own functions, all 39,000, in two versions of `build/gen`:
+
+```bash
+python tools/lifter/abtest.py <old_gen> <new_gen> <work_dir> <chunk>
+```
+
+It takes one `ppc_recomp_<chunk>.c` at a time and compares memory, the calls made with the
+registers they read, and what a caller may read afterwards. Its output contains game code:
+keep it out of the repository.
+
+The input is random, so a few functions differ in registers that hold nothing: `f1` after a
+function that never sets it, or `r3` after one that returns nothing. When the functions got
+parameters it was 93 of 39,007; each kind was looked at.
+
+`tools/compare_runs.py` asks the same of the whole game while it plays. Do both: `abtest.py` does
+not look at the stack, and a run only sees the courses it goes to.
+
 ## `codegen_cost.py`
 
 Translates the kernels in `kernels.s`, compiles them for the 3DS's ARM11 and counts
@@ -51,12 +71,10 @@ math, a copy loop, C++ calls, stack traffic, compares between calls.
 
 ## What they do not see
 
-- Both work on **one function at a time**, through `lift_function()`. A real build looks at
-  the whole program (`crflow.py`) and drops the condition bits that no function reads, not
-  even across calls. That part has to be checked on the game's own functions: translate
-  the disc with both versions and compare them function by function on random state. This
-  was done for the version of 2026-12-23 (38,933 functions, no real difference); the script
-  is not here because what it works on is the game's code.
+- `difftest.py` and `codegen_cost.py` work on **one function at a time**, through
+  `lift_function()`. A real build looks at the whole program (`crflow.py`, `regflow.py`) and
+  drops what no function reads, not even across calls. That part is checked on the game's
+  own functions, with `abtest.py`.
 - They show that two versions **agree**, not that either is right.
 - Fewer instructions is not always faster: on an Old 3DS, which has 16 KiB of instruction
   cache and no second level, total code *size* counted for more.

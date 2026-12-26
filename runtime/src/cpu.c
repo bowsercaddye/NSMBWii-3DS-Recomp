@@ -1,44 +1,8 @@
-/* Out-of-line pieces of the guest CPU: indirect calls, SPRs, paired-single
+/* Out-of-line pieces of the guest CPU: SPRs, paired-single
  * quantization and traps. */
 #include <stdio.h>
 #include <string.h>
 #include "runtime.h"
-
-/* indirect calls (virtual functions, function pointers) hit a small
- * direct-mapped cache before the binary search over ~39,000 functions */
-#define CALL_CACHE 4096
-static struct { uint32_t addr; ppc_func_t fn; } s_call_cache[CALL_CACHE];
-
-static ppc_func_t search_function(uint32_t addr);
-
-ppc_func_t lookup_function(uint32_t addr)
-{
-    uint32_t h = (addr >> 2) & (CALL_CACHE - 1);
-    if (s_call_cache[h].addr == addr && s_call_cache[h].fn)
-        return s_call_cache[h].fn;
-    ppc_func_t fn = search_function(addr);
-    if (fn) {
-        s_call_cache[h].addr = addr;
-        s_call_cache[h].fn = fn;
-    }
-    return fn;
-}
-
-static ppc_func_t search_function(uint32_t addr)
-{
-    uint32_t lo = 0, hi = g_ppc_func_count;
-    while (lo < hi) {
-        uint32_t mid = (lo + hi) / 2;
-        uint32_t a = g_ppc_funcs[mid].addr;
-        if (a == addr)
-            return g_ppc_funcs[mid].fn;
-        if (a < addr)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    return NULL;
-}
 
 /* generated: sorted address/name pairs */
 typedef struct { uint32_t addr; const char *name; } sym_t;
@@ -84,13 +48,9 @@ static const char *where(uint32_t addr)
     return buf[k];
 }
 
-void ppc_call_indirect(PPCContext *c, uint32_t target)
+void rt_no_function(PPCContext *c, uint32_t target)
 {
-    ppc_func_t fn = lookup_function(target);
-    if (!fn)
-        rt_fatal("indirect call to unknown function %08lX (lr=%s)",
-                 (unsigned long)target, where(c->lr));
-    fn(c);
+    rt_fatal("indirect call to unknown function %08lX (lr=%s)", (unsigned long)target, where(c->lr));
 }
 
 void ppc_unimplemented(PPCContext *c, uint32_t addr, uint32_t word)
@@ -259,11 +219,8 @@ __asm__(
 "   .type \\name\\n, %function\n"
 "\\name\\n:\n"
 "   ldr r3, [r0, #44]\n"                    /* c->r[11] */
-"   ldr r2, =g_membias\n"
-"   lsr r1, r3, #16\n"
-"   ldr r2, [r2, r1, lsl #2]\n"
 "   add r0, r0, #4*\\n\n"
-"   add r3, r3, r2\n"
+"   add r3, r3, #0x89000000\n"             /* host_ptr(): RT_MEM1_HOST - 0x80000000 */
 "   sub r3, r3, #4*(32-\\n)\n"
 "   .endm\n"
 "   .macro gpr_move from, to, n\n"
