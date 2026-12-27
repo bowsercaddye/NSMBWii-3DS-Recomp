@@ -20,6 +20,12 @@ and compiled for the console's own processor, no emulator involved.*
 > generated code, `rel_image.bin`, `.cia`/`.cxi` files) stays on your computer and
 > **must not be shared**.
 
+> [!NOTE]
+> **Version 1.2.0 is on the branch
+> [Experimental](https://github.com/bowsercaddye/NSMBWii-3DS-Recomp/tree/Experimental)**: faster on
+> the Old 3DS, a lower screen with the look of each world, the choice of the character for one
+> player, and two players over local wireless. This page is about version 1.1.0.
+
 <div align="center">
 
 | | |
