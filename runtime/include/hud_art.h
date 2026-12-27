@@ -18,6 +18,7 @@ typedef struct {
     int light;                            /* 0: black, 32: all of it; not the picture's business */
     int item;                             /* what is in reserve: a power, 0 for nothing */
     int fps10;                            /* pictures a second, times 10 */
+    const char *hint[2];                  /* two lines on the map, or NULL */
     const char *note;                     /* a warning on the title page, or NULL */
 } HudView;
 

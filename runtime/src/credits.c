@@ -4,6 +4,7 @@
  * speed follows the clock, and they end with the music. */
 #include "runtime.h"
 #include "platform.h"
+#include "net.h"
 #include "ppc_context.h"
 
 /* the actor that has the names built, line by line, and the blocks move by R_SPEED */
@@ -28,6 +29,9 @@ void credits_Roll(PPCContext *c, void (*orig)(PPCContext *c))
     static uint32_t steps, music;
     uint32_t a = c->r[3];
     uint64_t now = plat_time_us();
+    static uint64_t ours;
+    if (net_live())                       /* the same on both consoles: a step takes as long as on the Wii */
+        now = ours += 16683;
     if (a != actor || now - last > 5000000u) {
         actor = a;
         speed = ldf(a + R_SPEED);

@@ -27,8 +27,11 @@ void menu_load(void);
 int menu_input(uint32_t down, uint32_t held, int touch_x, int touch_y);
 /* once per step of the game, where it may be told to change scene */
 void menu_step(PPCContext *c);
+uint32_t menu_order(void);                /* what was chosen there since the last call, 0: nothing */
 /* the screen as text, 30 rows of 40, with a colour for each cell; 0: nothing
  * changed since the last call */
 enum { MC_TEXT, MC_TITLE, MC_BUTTON, MC_ON, MC_FOCUS, MC_NOTE };
 typedef struct { char ch[30][40]; uint8_t color[30][40]; } MenuScreen;
 int menu_draw(MenuScreen *m);
+
+void pick_share(void);                    /* pick.c: for one player, one set of lives, coins and power-up */

@@ -12,7 +12,12 @@ void rt_no_function(PPCContext *k, uint32_t target);   /* cpu.c */
  * the entries stayed empty and half of a frame's functions threw each other
  * out, each time for 16 steps through memory no cache holds. */
 #define CALL_CACHE 4096
-static struct { uint32_t addr; ppc_func_t fn; } s_call_cache[CALL_CACHE];
+/* no function is at 1: a call to 0 must not find an entry nobody wrote */
+#ifdef __GNUC__
+__attribute__((aligned(32)))
+#endif
+struct call_entry { uint32_t addr; ppc_func_t fn; } g_call_cache[CALL_CACHE] = {{1, 0}, {1, 0}};
+#define s_call_cache g_call_cache
 
 static ppc_func_t search_function(uint32_t addr);
 
@@ -64,12 +69,32 @@ __attribute__((naked)) void rt_enter(PPCContext *k, ppc_func_t fn)
     __asm__("push {r9, lr}\n\tmov r9, r0\n\tblx r1\n\tpop {r9, pc}");
 }
 
-void rt_call(uint32_t target)
+__attribute__((used)) void rt_call_slow(uint32_t target)
 {
     ppc_func_t fn = find(target);
     if (!fn)
         rt_no_function(c, target);
     fn();
+}
+
+/* a hundred thousand times a second: both entries of the set by hand, see
+ * find(). They share a line of the cache. */
+__attribute__((naked)) void rt_call(uint32_t target)
+{
+    __asm__("ldr ip, =g_call_cache\n\t"
+            "eor r3, r0, r0, lsr #11\n\t"
+            "lsl r3, r3, #16\n\t"
+            "lsr r3, r3, #20\n\t"
+            "add r1, ip, r3, lsl #3\n\t"
+            "ldrd r2, r3, [r1]\n\t"
+            "cmp r2, r0\n\t"
+            "bxeq r3\n\t"
+            "eor r1, r1, #8\n\t"
+            "ldrd r2, r3, [r1]\n\t"
+            "cmp r2, r0\n\t"
+            "bxeq r3\n\t"
+            "b rt_call_slow\n\t"
+            ".ltorg");
 }
 #endif
 

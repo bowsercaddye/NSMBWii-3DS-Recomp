@@ -14,6 +14,7 @@
 #include "guest_ram.h"
 #include "menu.h"
 #include "hud.h"
+#include "net.h"
 #include "ppc_funcs.h"
 
 volatile int g_opt_fps, g_opt_steps, g_opt_volume = 100, g_opt_stereo, g_opt_ui, g_menu_open;
@@ -56,6 +57,7 @@ static int in_course(void) { return in_game() && ld16(SCENE_NOW) == SCENE_STAGE;
 /* power-ups as the game numbers them */
 static const char *const k_power[] = {"as you are", "small", "Super", "Fire", "Mini", "Propeller", "Penguin", "Ice"};
 static volatile int s_power;              /* 0: as he is, else the game's number + 1 */
+static int s_go_power;
 
 /* Where a course's boss waits: the part of the course and the entrance in it
  * that the last door leads to, as the course files have it. (A castle's part
@@ -89,10 +91,10 @@ static void warp_course(PPCContext *c, int world, int level, int boss)
         st32(info + 12, 0xFFFFFFFFu);
         st32(info + 32, 0xFFFFFFFFu);     /* world, course, part, entrance */
     }
-    if (s_power)
+    if (s_go_power)
         for (uint32_t i = 0; i < 4; i++)
             if (ld32(P_ACTIVE + i * 4))
-                st32(P_POWER + (ld32(P_WHO + i * 4) & 3) * 4, (uint32_t)s_power - 1);
+                st32(P_POWER + (ld32(P_WHO + i * 4) & 3) * 4, (uint32_t)s_go_power - 1);
     for (uint32_t i = 0; i < 16; i += 4)
         st32(at + i, 0);
     st8(at + 5, boss ? k_boss[boss - 1].entrance : 0xFF);  /* 0xFF: the course's own */
@@ -143,6 +145,21 @@ static void warp_boss(int world, int i)
     s_go_boss = i + 1;
 }
 
+/* What was chosen, once, in one number: with two consoles it takes effect on
+ * both at the same step (net.c). */
+uint32_t menu_order(void)
+{
+    if ((!s_go && !s_lives) || g_menu_open)
+        return 0;
+    uint32_t o = (uint32_t)(s_go | s_go_world << 2 | s_go_level << 6 | s_go_boss << 12 | s_power << 16 | s_lives << 20);
+    s_go = GO_NOTHING;
+    s_lives = 0;
+    return o;
+}
+
+/* only the first player's menu changes the game */
+static int second(void) { return net_me() == 1; }
+
 void menu_step(PPCContext *c)
 {
     static uint32_t was = SCENE_NONE;
@@ -156,8 +173,10 @@ void menu_step(PPCContext *c)
     /* test: NSMBW_WARP="step:world:level ...", level 0 for the world's map, 51 - 54 for its bosses, 55 the credits */
     static uint32_t step;
     static const char *t;
-    if (!step++)
+    if (!step++) {
         t = getenv("NSMBW_WARP");
+        s_power = getenv("NSMBW_POWER") ? atoi(getenv("NSMBW_POWER")) & 7 : 0;      /* k_power */
+    }
     if (t && *t) {
         unsigned at, w, l;
         if (sscanf(t, "%u:%u:%u", &at, &w, &l) == 3 && step >= at) {
@@ -165,45 +184,44 @@ void menu_step(PPCContext *c)
                 if (l > 50 && l <= 51 + N_BOSS)
                     warp_boss((int)w - 1, (int)l - 51);
                 else
-                    warp(l ? GO_COURSE : GO_WORLD, (int)w - 1, (int)l - 1);
+                    warp(l ? GO_COURSE : GO_WORLD, (int)w - 1, l ? (int)l - 1 : 0);
                 t = strchr(t, ' ') ? strchr(t, ' ') + 1 : NULL;
             }
         }
     }
 #else
     /* the same with a number in "warp": 401 is 4-1, 400 the map of world 4, 451 its tower's boss, 855 the credits */
-    static int to = -1, wait;
+    static int to = -1, wait, after;
     if (to < 0)
-        to = rt_debug_num("warp", 0);
-    if (to && in_game() && ++wait > 200) {
+        to = rt_debug_num("warp", 0), after = rt_debug_num("warp_after", 200), s_power = rt_debug_num("power", 0) & 7;
+    if (to && in_game() && ++wait > after) {
         if (to % 100 > 50 && to % 100 <= 51 + (int)N_BOSS)
             warp_boss(to / 100 - 1, to % 100 - 51);
         else
-            warp(to % 100 ? GO_COURSE : GO_WORLD, to / 100 - 1, to % 100 - 1);
+            warp(to % 100 ? GO_COURSE : GO_WORLD, to / 100 - 1, to % 100 ? to % 100 - 1 : 0);
         to = 0;
     }
 #endif
+    if (in_game())
+        pick_share();
     hud_step(c);
-    if (s_lives) {
+    uint32_t o = net_live() ? net_order() : menu_order();
+    int go = o & 3, world = o >> 2 & 15, level = o >> 6 & 63, boss = o >> 12 & 15, lives = o >> 20 & 127;
+    s_go_power = o >> 16 & 15;
+    if (lives)
         for (uint32_t i = 0; i < 4 && in_game(); i++)
             if (ld32(P_ACTIVE + i * 4))
-                st32(P_LIVES + (ld32(P_WHO + i * 4) & 3) * 4, (uint32_t)s_lives);
-        s_lives = 0;
-    }
-    if (!s_go || g_menu_open)
+                st32(P_LIVES + (ld32(P_WHO + i * 4) & 3) * 4, (uint32_t)lives);
+    if (!go || !in_game())
         return;
-    int go = s_go;
-    s_go = GO_NOTHING;
-    if (!in_game())
-        return;
-    rt_log("[menu] going to world %d, course %d%s", s_go_world + 1, go == GO_COURSE ? s_go_level + 1 : 0, s_go_boss ? ", boss" : "");
+    rt_log("[menu] going to world %d, course %d%s", world + 1, go == GO_COURSE ? level + 1 : 0, boss ? ", boss" : "");
     if (go == GO_CREDITS) {
         c->r[3] = ld32(INFO_PTR);
         f_800BB880(c);                    /* what the end of the last castle calls */
     } else if (go == GO_COURSE)
-        warp_course(c, s_go_world, s_go_level, s_go_boss);
+        warp_course(c, world, level, boss);
     else
-        warp_world(c, s_go_world);
+        warp_world(c, world);
 }
 
 /* -------------------------------------------------------------- options */
@@ -309,6 +327,8 @@ static void build(Page *p)
         break;
     }
     case TAB_LEVELS:
+        if (second())
+            break;
         button(p, 6, 1, 6, DO_WORLD + 0, 0, "<");
         button(p, 6, 33, 6, DO_WORLD + 1, 0, ">");
         if (in_game()) {
@@ -338,7 +358,7 @@ static void build(Page *p)
         button(p, 6, 31, 8, DO_VOLUME + 1, 0, "+");
         button(p, 10, 1, 18, DO_STEREO + 0, !g_opt_stereo, "Mono");
         button(p, 10, 21, 18, DO_STEREO + 1, g_opt_stereo, "Stereo");
-        if (in_game()) {
+        if (in_game() && !second()) {
             button(p, 14, 1, 18, DO_LIVES + 5, 0, "5 lives");
             button(p, 14, 21, 18, DO_LIVES + 99, 0, "99 lives");
             if (in_course()) {
@@ -350,6 +370,8 @@ static void build(Page *p)
         }
         break;
     case TAB_UI:
+        if (second())
+            break;
         button(p, 9, 1, 18, DO_UI + 0, !g_opt_ui, "NSMBWii");
         button(p, 9, 21, 18, DO_UI + 1, g_opt_ui, "NSMB2");
         break;
@@ -514,7 +536,7 @@ int menu_draw(MenuScreen *m)
     memset(m->ch, ' ', sizeof m->ch);
     memset(m->color, MC_TEXT, sizeof m->color);
     char t[64];
-    centered(m, 1, MC_TITLE, "MENU  (the game is paused)");
+    centered(m, 1, MC_TITLE, net_live() ? "MENU  (the game goes on)" : "MENU  (the game is paused)");
 
     switch (s_tab) {
     case TAB_FPS:
@@ -528,6 +550,10 @@ int menu_draw(MenuScreen *m)
         text(m, 24, 1, MC_NOTE, "2-5: faster, but less smooth");
         break;
     case TAB_LEVELS:
+        if (second()) {
+            centered(m, 14, MC_TITLE, "Player 1 chooses the course.");
+            break;
+        }
         snprintf(t, sizeof t, "World %d", s_world + 1);
         centered(m, 7, MC_TITLE, t);
         if (in_game()) {
@@ -543,10 +569,16 @@ int menu_draw(MenuScreen *m)
     case TAB_GAME:
         snprintf(t, sizeof t, "Volume: %d%%", g_opt_volume);
         centered(m, 7, MC_TITLE, t);
-        if (!in_game())
+        if (second())
+            centered(m, 15, MC_NOTE, "Player 1 has the rest.");
+        else if (!in_game())
             centered(m, 15, MC_NOTE, "The rest appears while you play.");
         break;
     case TAB_UI:
+        if (second()) {
+            centered(m, 14, MC_TITLE, "Player 1 chooses the counters.");
+            break;
+        }
         centered(m, 6, MC_TITLE, "Counters on the upper screen");
         text(m, 14, 1, MC_NOTE, "NSMBWii: all of them, as on the Wii.");
         text(m, 17, 1, MC_NOTE, "NSMB2: only the coins and the time.");

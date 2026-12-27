@@ -19,6 +19,7 @@
 #include "guest_ram.h"
 #include "platform.h"
 #include "gx_state.h"
+#include "net.h"
 #include "vshader_shbin.h"
 #include "vshader_tl_shbin.h"
 
@@ -1159,7 +1160,7 @@ static void fold_const(In *in, int is_alpha)
         in->kind = IN_ONE;
 }
 
-static int is_const(const In *in) { return in->kind == IN_HALF || (in->kind == IN_SRC && in->src == GPU_CONSTANT); }
+static int is_const(const In *in) { return in->kind == IN_ONE || in->kind == IN_HALF || (in->kind == IN_SRC && in->src == GPU_CONSTANT); }
 static int is_prev(const In *in) { return in->kind == IN_SRC && in->src == GPU_PREVIOUS; }
 
 /* reduces d +/- lerp(a,b,c) to at most two PICA ops. The second op no longer
@@ -1186,6 +1187,15 @@ static int plan_channel(In a, In b, In c, In d, int sub, uint32_t bias, int room
     }
 
     int dz = d.kind == IN_ZERO;
+    if (lkind == 4 && dz && !sub && (a.kind == IN_ONE || b.kind == IN_ONE) && !is_const(&c)) {
+        /* between a colour and white (fireballs): (1 - c) + b * c, or
+         * a * (1 - c) + c, with no constant for the white. As two constants in
+         * one stage the white took the place of the colour. */
+        int from = a.kind == IN_ONE;
+        ops[0].func = GPU_MULTIPLY_ADD;
+        ops[0].s[0] = from ? b : a; ops[0].s[1] = c; ops[0].inv[1] = !from; ops[0].s[2] = c; ops[0].inv[2] = from;
+        return 1;
+    }
     if (lkind == 4 && !sub && room >= 2 && is_const(&a) && is_const(&b) && !is_const(&d) && !is_prev(&c)) {
         /* a gradient between two fixed colours (skies): one constant per PICA
          * stage, so one end of it each. The buffer colour cannot be the second
@@ -3431,7 +3441,7 @@ static int draw_list(uint32_t addr, const uint8_t *src, uint32_t size, uint32_t 
     int vat;
     if (!allowed || size < 128 || g_gfx_keep < 16 || (vat = gx_list_vat(src, have)) < 0)
         return 0;
-    if (g_gfx_skip_frame) {                /* nothing is drawn: only step over it */
+    if (g_gfx_skip_frame || gx_hidden()) {  /* nothing is drawn: only step over it */
         GXList li;
         if (have < size || !gx_list_scan(addr, src, size, &li, 0))
             return 0;
@@ -4203,6 +4213,8 @@ frame_done:
     } else {
         g_gfx_skip_frame = s_skip_n > 1 && (s_skip_ctr % (uint32_t)s_skip_n) != 0;
     }
+    if (net_live())
+        g_gfx_skip_frame = 0;
     s_frame++;
     g_prof_pic = !(s_frame & 7);
     g_progress++;

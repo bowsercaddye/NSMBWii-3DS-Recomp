@@ -1512,7 +1512,7 @@ void gx_draw_primitive(uint8_t op, const uint8_t *data, uint32_t count)
     case 3: case 4: ntri = count >= 3 ? count - 2 : 0; break;
     default: return;                               /* lines and points: not drawn yet */
     }
-    if (!ntri)
+    if (!ntri || gx_hidden())
         return;
 #ifdef __3DS__
     if (exp_drop(count))

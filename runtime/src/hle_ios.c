@@ -14,6 +14,7 @@
 #include <string.h>
 #include "runtime.h"
 #include "platform.h"
+#include "net.h"
 #include "guest_ram.h"
 
 #include <sys/stat.h>
@@ -284,6 +285,11 @@ static int bg_read(uint32_t in, uint32_t out, uint32_t cb, uint32_t usr)
     s_ahead[s_bg_to].off = off;
     s_bg = 1;
     plat_sem_post(s_bg_go);
+    while (s_bg && net_live()) {           /* a New 3DS has its answer at once, and the two must agree */
+        if (s_bg == 1)
+            plat_sleep_us(100);
+        ios_poll();
+    }
     return 1;
 }
 
@@ -853,6 +859,7 @@ void ios_init(void)
     nand_host_path("/", host, sizeof host);
     mkdirs_for(host);
     plat_mkdir(host);
-    migrate_saves();
+    if (g_net != NET_JOIN)               /* that one has just come from the host */
+        migrate_saves();
     rt_log("save data in %s", plat_save_dir());
 }

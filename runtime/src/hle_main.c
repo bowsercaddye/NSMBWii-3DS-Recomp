@@ -42,6 +42,7 @@
  */
 #include "runtime.h"
 #include "platform.h"
+#include "net.h"
 #include "guest_ram.h"
 #include "ppc_funcs.h"
 #include "menu.h"
@@ -65,6 +66,7 @@ int g_step_pacing;            /* hle_os.c leaves the guest clock alone when set 
 uint64_t g_vi_due_us;         /* hw.c: no retrace before this time, 0: as usual */
 volatile int g_vi_hurry;      /* hw.c: the next retrace need not wait for its time */
 
+extern int g_gfx_hold;        /* frame_skip.c: a scene is loading */
 extern int g_step_draws;      /* hle_lazy.c */
 extern uint32_t g_step_no, g_paint_no;
 
@@ -91,22 +93,59 @@ static int s_max_steps, s_limit;     /* s_limit: pictures a second, 0: none */
 /* what the menu says, or the files; again whenever the menu changes it */
 static void pacing(void)
 {
-    static int own_steps, own_limit, opt_steps, opt_fps;
+    static int own_steps, own_limit, opt_steps, opt_fps, two;
     if (!own_steps) {
         own_steps = g_old3ds || rt_debug_flag("one_step") ? 1 : rt_debug_num("max_steps", MAX_STEPS);
         own_limit = rt_debug_num("fps_limit", FPS_LIMIT);
-    } else if (opt_steps == g_opt_steps && opt_fps == g_opt_fps) {
+    } else if (opt_steps == g_opt_steps && opt_fps == g_opt_fps && two == net_live()) {
         return;
     }
+    two = net_live();
     opt_steps = g_opt_steps;
     opt_fps = g_opt_fps;
     s_max_steps = opt_steps ? opt_steps : own_steps;
     s_limit = opt_fps ? opt_fps : own_limit;
     s_limit = s_limit < 5 ? 5 : s_limit > 60 ? 60 : s_limit;
+    if (two)                         /* net_rate() says how many */
+        s_max_steps = MAX_STEPS;
     g_step_pacing = s_max_steps > 1;
     if (!g_step_pacing && s_limit == 60)
         s_limit = 0;
     rt_log("main loop: up to %d steps for one picture, %d pictures a second", s_max_steps, s_limit ? s_limit : 60);
+}
+
+/* Two consoles draw after the same steps (net.c). Each says how many pictures a
+ * second it can do: fewer when the steps come late, more when there is time
+ * left over. The lower number counts for both. */
+static int s_wish;
+
+int pace_wish(void) { return s_wish; }
+
+static void pace_note(int late, uint32_t spare_us)
+{
+    enum { WINDOW = 40, LEAST = 10 };
+    static int n, lates, rest;
+    static uint32_t spare;
+    if (!s_wish)
+        s_wish = g_old3ds && s_limit > 20 ? 20 : s_limit;
+    if (g_gfx_hold)                  /* loading: says nothing */
+        return;
+    lates += late;
+    spare += spare_us;
+    if (++n < WINDOW)
+        return;
+    if (lates > WINDOW / 4) {
+        s_wish -= s_wish / 8 + 1;
+        rest = 6;
+    } else if (rest) {
+        rest--;
+    } else if (!lates && spare > WINDOW * STEP_US / 9) {
+        s_wish += s_wish < 30 ? 2 : 4;
+    }
+    s_wish = s_wish > s_limit ? s_limit : s_wish;
+    s_wish = s_wish < LEAST ? LEAST : s_wish;
+    n = lates = 0;
+    spare = 0;
 }
 
 void hle_main_step(PPCContext *c)
@@ -122,6 +161,7 @@ void hle_main_step(PPCContext *c)
     int max_steps = s_max_steps, limit = g_step_pacing ? s_limit : 0;
     if (!limit)
         need = 1;
+    uint32_t spare = 0;
 
     uint64_t t0 = plat_time_us(), t1;
     if (last)
@@ -135,6 +175,11 @@ void hle_main_step(PPCContext *c)
     st32(c->r[1], sp);
     st32(sp + 4, c->lr);
 
+    last += net_step_begin(c);       /* waiting for the other console is not being late */
+    if (net_live()) {
+        limit = net_rate();
+        need = 60 / limit + 1;
+    }
     c->r[3] = sd(c, SD_DVD_ERR);
     CALL(80107850, 800E4E5C);                         /* dDvdErr_c::isErrorOccured */
     uint32_t dvd_err = c->r[3];
@@ -159,6 +204,7 @@ void hle_main_step(PPCContext *c)
         g_vi_due_us = 0;
         t1 = plat_time_us();
         t_wait += t1 - t0;
+        spare = (uint32_t)(t1 - t0);
         t0 = t1;
         while (gx_busy() && gx_presents() == presents) {   /* until the last picture is over: see above */
             rt_poll(c);                               /* time for the sound and the rest */
@@ -229,6 +275,14 @@ void hle_main_step(PPCContext *c)
     run++;
     int busy = max_steps > 1 && gx_pictures_behind() > 0 && run < HARD_STEPS && bank >= STEP_US;
     int draw = (!busy && run >= need && (bank < STEP_US || run >= max_steps)) || menu || dvd_now || registered;
+    if (net_live()) {
+        static int sixtieths;
+        pace_note(bank >= 2 * STEP_US, spare);
+        sixtieths += net_rate();
+        draw = sixtieths >= 60 || menu || dvd_now || registered;
+        if (sixtieths >= 60)
+            sixtieths -= 60;
+    }
     if (!menu && !dvd_now) {
         c->r[3] = c->r[13] + 0xFFFFAA20u;
         c->r[4] = 0;
@@ -248,6 +302,7 @@ void hle_main_step(PPCContext *c)
         }
         CALL(800B0B00, 800E4F78);                     /* fader calc */
     }
+    net_step_end(c);
     CALL(800E4820, 800E4F7C);                         /* dAudio::execute */
     CALL(800D08A0, 800E4F80);                         /* dPad::endPad_BR */
     if (paint) {

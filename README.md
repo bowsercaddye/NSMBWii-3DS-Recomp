@@ -9,7 +9,7 @@ and compiled for the console's own processor, no emulator involved.*
 
 ![3DS](https://img.shields.io/badge/New%203DS%20%2F%20Old%203DS-in%20progress-orange)
 ![Windows](https://img.shields.io/badge/Windows-playable-brightgreen)
-![Version](https://img.shields.io/badge/version-1.1.0-blue)
+![Version](https://img.shields.io/badge/version-1.2.2-blue)
 ![Status](https://img.shields.io/badge/status-experimental-yellow)
 
 </div>
@@ -30,14 +30,18 @@ and compiled for the console's own processor, no emulator involved.*
 
 | | |
 |---|---|
-| <img src="docs/images/3ds_title.png" width="400" alt="Title screen on the 3DS"> | <img src="docs/images/3ds_map.png" width="400" alt="World 5 map on the 3DS"> |
-| <img src="docs/images/3ds_course.png" width="400" alt="Course 4-1 on the 3DS, with all the counters of the Wii on the upper screen"> | <img src="docs/images/3ds_nsmb2_ui.png" width="400" alt="Course 5-1 on the 3DS, with only coins and time on the upper screen"> |
-| <img src="docs/images/3ds_menu_ui.png" width="400" alt="The menu on the lower screen, with the choice of the counters"> | <img src="docs/images/3ds_birthday.png" width="400" alt="Princess Peach's birthday, in the opening, on the 3DS"> |
+| <img src="docs/images/3ds_title.png" width="400" alt="Title screen on the 3DS"> | <img src="docs/images/3ds_map.png" width="400" alt="World 1 map on the 3DS"> |
+| <img src="docs/images/3ds_course.png" width="400" alt="Course 4-2 on the 3DS, with all the counters of the Wii on the upper screen"> | <img src="docs/images/3ds_nsmb2_ui.png" width="400" alt="Course 5-1 on the 3DS, with only coins and time on the upper screen"> |
+| <img src="docs/images/3ds_menu_ui.png" width="400" alt="The menu on the lower screen, with the choice of the counters"> | <img src="docs/images/3ds_who.png" width="400" alt="The choice of the character for one player: Luigi between two arrows"> |
 
 *Both screens of the Old 3DS version, in the Azahar emulator. Second row: the counters of the
 upper screen as on the Wii (left) and as in New Super Mario Bros. 2 (right); the menu switches
-between them. The frame rate on the lower screen is the emulator's: a real console is much
+between them. Third row: the menu, and the choice of the character. The frame rate on the lower screen is the emulator's: a real console is much
 slower, see [below](#what-works).*
+
+<img src="docs/images/3ds_themes.png" width="820" alt="The lower screen in the nine worlds, each with its own colours and pattern">
+
+*The lower screen takes the colours of the world you are in.*
 
 </div>
 
@@ -52,7 +56,8 @@ slower, see [below](#what-works).*
 | Graphics | ✅ | ✅ mostly | ✅ mostly, smaller textures |
 | 16:9 picture | ✅ | ✅ | ✅ |
 | Sound | ✅ | ⚠️ on, needs `dspfirm.cdc` | ⚠️ works, off by default: it costs speed |
-| Lower screen: way to the goal, star coins, score, coins, item in reserve, menu | — | ✅ | ✅ |
+| One player: Mario, Luigi or one of the Toads, chosen after "1" in *Select Players*; lives, coins and power-up are the same whoever plays | ✅ | ✅ | ✅ |
+| Lower screen: way to the goal, star coins, score, coins, item in reserve, menu; its own look in every world | — | ✅ | ✅ |
 | Upper screen: counters as on the Wii, or as in New Super Mario Bros. 2 | as on the Wii | ✅ | ✅ |
 | Save data | ✅ | ✅ | ✅ |
 
@@ -60,19 +65,19 @@ The 3DS version is **one `.cia` for every model**: it sees at start which consol
 
 **How fast is it on a 3DS?**
 
-Measured on a **real Old 3DS, with sound**, version 1.1.0, with up to 3 steps of the game for
-each picture (menu, `FPS`):
+Measured on a **real Old 3DS, with sound**. Version 1.1.0 with up to 3 steps of the game for each
+picture (menu, `FPS`), version 1.2.0 with up to 2:
 
-| Scene | Pictures per second | Speed of the game |
-|---|---|---|
-| Map of world 1 | about 9, at times down to 2 | about 75%, then 14% |
-| Course 1-1 | about 11 | about 55% |
-| Bowser's castle | about 9 | about 30% |
-| Credits | about 5 | about 17% |
+| Scene | Pictures per second, 1.1.0 | 1.2.0 | Speed of the game, 1.1.0 | 1.2.0 |
+|---|---|---|---|---|
+| Course 1-1 | about 11 | about 14 | about 55% | about 72% |
+| Course 1-2 | — | about 15 | — | about 88% |
+| Bowser's castle | about 9 | about 11 | about 30% | about 49% |
+| Map of world 1 | about 9, at times down to 2 | 6 to 9, at times down to 2 | about 75%, then 14% | 42 to 67% |
+| Credits | about 5 | about 5 | about 17% | about 24% |
 
-An Old 3DS starts with 1 step for each picture, which makes the game itself slower. So it is in
-slow motion, but it can be played: Bowser's castle has been finished on that console, through to
-the end of the credits. A world map takes about 10 seconds to load.
+So it is in slow motion, but it can be played: Bowser's castle has been finished on that console,
+through to the end of the credits. A world map takes about 10 seconds to load.
 
 No figures from a real New 3DS yet. The Azahar emulator shows much higher frame rates than a
 console, because it does not count the time spent waiting for memory. The lower screen shows
@@ -155,6 +160,35 @@ The Wii Remote is held sideways, as the game expects.
 | A / B (menus) | `A` / `B` | — |
 | Quit | close the window | START + SELECT |
 
+## Two players (3DS, local wireless)
+
+Two consoles, each with this game installed, can play together: one is Mario, the
+other Luigi, each on its own screen.
+
+1. Start the game on both. In the first three seconds press **X** on one (start a
+   game) and **Y** on the other (join a game).
+2. Go to the world map. The first player presses START and picks **Add/Drop
+   Players**; the second player presses A to join and A again for the character;
+   the first player confirms with A.
+
+Good to know:
+
+- It is not Download Play: that cannot carry a game of this size, so both consoles
+  need it installed, in the same version.
+- The first player is Mario here: the choice of the character is for one player alone.
+- Both play from the first player's save. The second player's own save is not touched.
+- The menu (hold SELECT) does not stop the game for two. Courses, bosses, lives and the
+  counters are the first player's to choose; what it says about frame rate and sound is
+  each console's own.
+- The item in reserve is shared: whoever touches it, it comes down over that player.
+- A new scene opens when both consoles have loaded it.
+- Both show the same number of pictures a second: what the slower console can do.
+- The files `map_anim` and `aspect_4_3` have to be the same on both.
+- HOME and sleep are off while connected; START + SELECT quits. The other console then
+  plays on alone.
+- Tested with two emulators in one room (two New 3DS, and a New with an Old one), not yet
+  on two real consoles.
+
 ## Options on the 3DS
 
 An empty file with one of these names in `SD:/3ds/nsmbw/`:
@@ -175,7 +209,8 @@ The full list is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#switches-on-the-3d
 <details>
 <summary><b>Is it playable on an Old 3DS or 2DS?</b></summary>
 
-It runs, courses and bosses included, but at about 10 pictures a second, well under full speed. The console gives a program 80 MB (with more, the HOME Menu crashes) and has a
+It runs, courses and bosses included, but under full speed: 11 to 15 pictures a second in
+most courses ([figures](#what-works)). The console gives a program 80 MB (with more, the HOME Menu crashes) and has a
 third of the clock of a New one, so large textures are at half size and in 16-bit color, and
 the sound is off. An empty file `enable_audio` turns it on: the console's sound chip then
 plays the sounds by itself, without reverb. It still costs some of the frame rate.

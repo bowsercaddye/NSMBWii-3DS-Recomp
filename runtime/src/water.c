@@ -14,6 +14,8 @@
 #include "guest_ram.h"
 #include "ppc_funcs.h"
 
+extern int g_step_draws;                  /* hle_lazy.c: a picture follows this step */
+
 /* the object: four rows of points {x, y, z}, then the settings */
 #define ROW(o, r)  ((o) + 0x48u + 13200u * (r))
 #define N_STRIPS   1100u
@@ -137,7 +139,8 @@ static float quick_sin(float v)
     return v < 0 ? -f : f;
 }
 
-static void heights(uint32_t w, uint32_t n, uint32_t kind, float *h)
+/* those from `from` up to `to` */
+static void heights(uint32_t w, uint32_t kind, uint32_t from, uint32_t to, float *h)
 {
     uint32_t mode = ld8(w - 11512);
     float a = ldf32(NUMBERS + 96), b = ldf32(NUMBERS + 104);
@@ -162,8 +165,8 @@ static void heights(uint32_t w, uint32_t n, uint32_t kind, float *h)
     if (kind == 1)
         a = ldf32(TOC - 25100), b = ldf32(TOC - 25096), da = 0x076C, db = 0x1B58;
     float step = ldf32(TOC - 25068), one = ldf32(TOC - 25176);
-    uint32_t pa = ld32(w - 11520), pb = ld32(w - 11516);
-    for (uint32_t i = 0; i <= n; i++, pa += da, pb += db) {
+    uint32_t pa = ld32(w - 11520) + from * da, pb = ld32(w - 11516) + from * db;
+    for (uint32_t i = from; i < to; i++, pa += da, pb += db) {
         float y = (one + quick_sin(step * ((float)(uint16_t)pa))) * a;
         h[i] = y + (one + quick_sin(step * ((float)(uint16_t)pb))) * b;
     }
@@ -187,17 +190,11 @@ static void heights(uint32_t w, uint32_t n, uint32_t kind, float *h)
         for (int k = 0; k < 28; k++)
             if (LABEL[k] == l)
                 size = ldf32(NUMBERS + AT[k][0]), len = ldf32(NUMBERS + AT[k][1]);
-        int32_t at = (int32_t)ld32(r - 9104);
-        for (int32_t i = at < 0 ? 0 : at; i <= (int32_t)n && (float)i < len + (float)at; i++)
+        int32_t at = (int32_t)ld32(r - 9104), a0 = (int32_t)from, b0 = (int32_t)to;
+        for (int32_t i = at < a0 ? a0 : at; i < b0 && (float)i < len + (float)at; i++)
             h[i] += size * ldf32(r - 11508 + 4 * (uint32_t)(i - at));
-        for (int32_t i = at - 1 < (int32_t)n ? at - 1 : (int32_t)n; i >= 0 && (float)i > (float)at - len; i--)
+        for (int32_t i = at < b0 ? at - 1 : b0 - 1; i >= a0 && (float)i > (float)at - len; i--)
             h[i] += size * ldf32(r - 11508 + 4 * (uint32_t)(at - i));
-    }
-
-    uint32_t r0 = ROW(w - 0x10000u + 0x40u, 0) + 4, r1 = ROW(w - 0x10000u + 0x40u, 1) + 4;
-    for (uint32_t i = 0; i < n; i++) {
-        stf32(r0 + 12 * i, h[i]);
-        stf32(r1 + 12 * i, h[i + 1]);
     }
 }
 
@@ -215,7 +212,7 @@ static void strips_in(float from, float to, float wide, uint32_t n, uint32_t *a,
  * on the screen for others. The original looks the four players up at every
  * strip: 4400 times in every step, and that was most of a step. Here only the
  * strips a player is at are looked at. */
-static void burn(PPCContext *c, uint32_t w, uint32_t n, const float *h)
+static void burn(PPCContext *c, uint32_t w, uint32_t n, uint32_t kind, float *h)
 {
     uint32_t things = ld32(SDA - 22704) + 0x90000u, sp = c->r[1], who[4], a[4], b[4], first = n + 1, end = 0;
     float left = ld32(w - 11544) ? ldf32(w - 11668) : ldf32(things - 412), top = ldf32(w - 11664);
@@ -236,6 +233,8 @@ static void burn(PPCContext *c, uint32_t w, uint32_t n, const float *h)
             end = b[p] > end ? b[p] : end;
         }
     }
+    if (first < end)
+        heights(w, kind, first, end, h);
     for (uint32_t i = first; i < end; i++) {
         float x = left + wide * (float)i, y = top + h[i];
         for (uint32_t p = 0; p < 4; p++) {
@@ -265,6 +264,8 @@ static void burn(PPCContext *c, uint32_t w, uint32_t n, const float *h)
     uint32_t cam = ld32(SDA - 22656), j = 0;
     float from = ldf32(cam + 56), to = from + ldf32(cam + 64);
     strips_in(from - left, to - left, wide, n, &first, &end);
+    if (first < end)
+        heights(w, kind, first, end, h);
     for (uint32_t i = first; i < end && j < 80; i++) {
         float x = left + wide * (float)i;
         if (x > from && x < to)
@@ -272,11 +273,16 @@ static void burn(PPCContext *c, uint32_t w, uint32_t n, const float *h)
     }
 }
 
-/* everything but the heights is the same in every step */
+/* everything but the heights is the same in every step: looked at in nine
+ * places, one of them each time once it has been so */
 static int as_before(uint32_t o, uint32_t n)
 {
+    static uint32_t last, last_n, turn;
     float bottom = ldf32(TOC - 25180), wide = ldf32(TOC - 25184);
-    for (uint32_t k = 0; k < 9; k++) {
+    int known = o == last && n == last_n;
+    last = 0;
+    turn = known && turn < 8 ? turn + 1 : 0;
+    for (uint32_t k = known ? turn : 0; k < (known ? turn + 1 : 9); k++) {
         uint32_t i = k * (n - 1) / 8;
         for (uint32_t q = 0; q < 4; q++) {
             uint32_t p = ROW(o + 0x40u, q) + 12 * i;
@@ -284,8 +290,15 @@ static int as_before(uint32_t o, uint32_t n)
                 return 0;
         }
     }
+    last = o;
+    last_n = n;
     return 1;
 }
+
+/* Only the strips the screen may show are worth it, and only when a picture
+ * follows; the rest of the row stays as it was. What burns is looked at in
+ * every step. */
+#define BESIDE 128.0f
 
 void water_Waves(PPCContext *c, void (*orig)(PPCContext *c))
 {
@@ -301,7 +314,21 @@ void water_Waves(PPCContext *c, void (*orig)(PPCContext *c))
     st32(w - 11524, n);
     if (ld32(w - 11540) == turn)               /* it did not look at the water at all */
         return;
-    heights(w, n, kind, h);
     if (kind == 1 || kind == 2)
-        burn(c, w, n, h);
+        burn(c, w, n, kind, h);
+    if (!g_step_draws)
+        return;
+    uint32_t cam = ld32(SDA - 22656), a, b;
+    float left = ld32(w - 11544) ? ldf32(w - 11668) : ldf32(ld32(SDA - 22704) + 0x90000u - 412);
+    float from = ldf32(cam + 56) - left - BESIDE, to = from + ldf32(cam + 64) + 2 * BESIDE;
+    strips_in(from, to, ldf32(TOC - 25184), n, &a, &b);
+    b = b > n ? n : b;
+    if (a >= b)
+        return;
+    heights(w, kind, a, b + 1, h);
+    uint32_t r0 = ROW(w - 0x10000u + 0x40u, 0) + 4, r1 = ROW(w - 0x10000u + 0x40u, 1) + 4;
+    for (uint32_t i = a; i < b; i++) {
+        stf32(r0 + 12 * i, h[i]);
+        stf32(r1 + 12 * i, h[i + 1]);
+    }
 }

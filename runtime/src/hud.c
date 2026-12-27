@@ -13,6 +13,7 @@
 #include "gx_state.h"
 #include "menu.h"
 #include "hud.h"
+#include "net.h"
 #include "hud_scene.h"
 #include "hud_track.h"
 #include "ppc_funcs.h"
@@ -32,7 +33,8 @@
 #define COURSE       0x80315B90u
 #define COURSE_DEMOS 0x27u
 #define MAP_WORLD    0x8042A24Du          /* the world of the map shown */
-#define P_WHO        0x80354E60u          /* four words each: the character of each player, */
+#define P_ACTIVE     0x80354E50u          /* four words each, by order of joining: plays, */
+#define P_WHO        0x80354E60u          /* the character of each player, */
 #define P_LIVES      0x80354E90u          /* and by character */
 #define P_COINS      0x80354EA0u
 #define SCORE        0x80429CC0u
@@ -87,12 +89,25 @@ void hud_touch(int x, int y)
         s_drop = 1;
 }
 
+int hud_let_go(void)
+{
+    static int test = -1;                 /* "let_go": as if touched at that step */
+    if (test < 0)
+        test = rt_debug_num("let_go", 0);
+    int d = s_drop || (test > 0 && !--test);
+    s_drop = 0;
+    return d;
+}
+
 /* ---------------------------------------------------- the item in reserve */
+
+/* the second player's console has the first one's files next to the save (net_3ds.c) */
+static const char *own_dir(void) { return g_net == NET_JOIN ? "sdmc:/3ds/nsmbw/net_save/" : plat_data_dir(); }
 
 static void reserve_file(int write)
 {
     char path[128];
-    snprintf(path, sizeof path, "%sreserve.txt", plat_data_dir());
+    snprintf(path, sizeof path, "%sreserve.txt", own_dir());
     FILE *f = fopen(path, write ? "w" : "r");
     int v = 0;
     if (!f)
@@ -113,7 +128,7 @@ static int s_best_new;
 static void best_file(int write)
 {
     char path[128];
-    snprintf(path, sizeof path, "%scoins.txt", plat_data_dir());
+    snprintf(path, sizeof path, "%scoins.txt", own_dir());
     FILE *f = fopen(path, write ? "w" : "r");
     unsigned w, l, n;
     if (!f)
@@ -164,12 +179,12 @@ void hud_PickUp(PPCContext *c, void (*orig)(PPCContext *c))
 }
 
 /* from the top of the screen, over the player: as the red ring does it */
-static void drop(PPCContext *c)
+static void drop(PPCContext *c, uint32_t who)
 {
     /* 0 would be a mushroom only for who is small, else a fire flower */
     static const uint8_t KIND[POWERS] = {0, 0x03, 0x09, 0x19, 0x15, 0x11, 0x0E};
-    uint32_t player = act_player(0), sp = c->r[1], at = sp - 32;
-    if (!player || !(ld8(P_THERE) & 1))
+    uint32_t player = act_player(who), sp = c->r[1], at = sp - 32;
+    if (!player || !(ld8(P_THERE) >> who & 1))
         return;
     c->r[1] = sp - 64;
     st32(c->r[1], sp);
@@ -218,7 +233,7 @@ void hud_Counters(PPCContext *c, void (*orig)(PPCContext *c))
 {
     static float up;
     uint32_t g = c->r[3], sp = c->r[1], area = ld8(g + G_READY) ? ld32(g + G_PANES + 4 * AREA_COINS) : 0;
-    int want = g_opt_ui;
+    int want = net_live() ? net_ui() : g_opt_ui;
     if (area && !(ld8(area + PANE_FLAG) & MOVED) == want) {
         #define PANE(i) ld32(g + G_PANES + 4 * (i))
         float y = ldf32(area + PANE_Y);
@@ -256,7 +271,7 @@ static int star_coin(uint32_t i)
 /* sparks at the lives and the star coins */
 void hud_Spark(PPCContext *c, void (*orig)(PPCContext *c))
 {
-    if (!g_opt_ui)
+    if (!(net_live() ? net_ui() : g_opt_ui))
         orig(c);
 }
 
@@ -345,7 +360,7 @@ void hud_step(PPCContext *c)
     v.page = page;
     v.world = world;
     v.level = level;
-    uint32_t who = ld32(P_WHO) & 3;
+    uint32_t me = net_me() && ld32(P_ACTIVE + 4) ? 1 : 0, who = ld32(P_WHO + 4 * me) & 3;
     v.lives = (int)ld32(P_LIVES + 4 * who);
     v.coins = (int)ld32(P_COINS + 4 * who);
     v.score = (int)ld32(SCORE);
@@ -366,7 +381,7 @@ void hud_step(PPCContext *c)
     v.who = (int)who;
     static int made;                      /* 1: this course's track is known, 2: and the player is in it */
     int boss = level == LEVEL_TOWER || level == LEVEL_CASTLE || level == LEVEL_SHIP;
-    uint32_t stage = now == SCENE_STAGE && page == HUD_COURSE ? ld32(STAGE) : 0, player = stage ? act_player(0) : 0;
+    uint32_t stage = now == SCENE_STAGE && page == HUD_COURSE ? ld32(STAGE) : 0, player = stage ? act_player(me) : 0;
     if (page != HUD_COURSE) {
         made = 0;
         v.scene = scene_of_world(world, 0);
@@ -392,6 +407,16 @@ void hud_step(PPCContext *c)
         if (level == LEVEL_GHOST)         /* it is for the player to find out */
             v.track = v.mid = -1;
     }
+    v.hint[0] = v.hint[1] = NULL;
+    if (g_net == NET_HOST || g_net == NET_JOIN) {
+        if (!net_live()) {
+            v.hint[0] = "Connection lost:";
+            v.hint[1] = "playing on alone";
+        } else if (!ld32(P_ACTIVE + 4)) {
+            v.hint[0] = net_me() ? "Player 1: START," : "START, then";
+            v.hint[1] = net_me() ? "then you: A, A" : "Add/Drop Players";
+        }
+    }
     s_view = v;
 #ifndef __3DS__
     /* test: NSMBW_RESERVE="step:item ...", that item is let go then */
@@ -413,11 +438,10 @@ void hud_step(PPCContext *c)
                (unsigned long)ld32(STAR_COINS + 8), v.light, v.scene, v.track, v.mid);
     }
 #endif
-    if (s_drop) {
-        s_drop = 0;
-        if (s_item && page == HUD_COURSE && next == SCENE_NONE && !g_menu_open)
-            drop(c);
-    }
+    int drops = net_live() ? net_drops() : hud_let_go() && !g_menu_open;
+    for (uint32_t i = 0; i < 2; i++)
+        if (drops >> i & 1 && s_item && page == HUD_COURSE && next == SCENE_NONE)
+            drop(c, i);
     static int was;
     if (page != was && page != HUD_COURSE && s_item != s_saved)
         reserve_file(1);

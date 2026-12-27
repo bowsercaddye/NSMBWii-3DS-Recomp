@@ -12,6 +12,7 @@
 
 void gx_fifo_write_block(const uint8_t *b, uint32_t n);
 int dsp_audio_off(void);
+int dsp_direct(void);
 
 #define A(n) (c->r[n])
 
@@ -439,10 +440,11 @@ void hle_NoIndirect(PPCContext *c)
 void hle_ReverbProcess(PPCContext *c);
 
 /* The sound library's reverb callback. With the sound off its input is
- * silence and nothing plays its output: skip it. */
+ * silence, with the voices on the sound chip (dsp_direct) it never sees them,
+ * and nothing plays its output: skip it. */
 void hle_AuxReverb(PPCContext *c)
 {
-    if (dsp_audio_off())
+    if (dsp_audio_off() || dsp_direct())
         return;
     uint32_t self = A(3), bufs = A(5);
     if (ld8(self + 12) == 0 || A(8) == 2)

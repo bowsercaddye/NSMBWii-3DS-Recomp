@@ -393,33 +393,118 @@ static void soften(uint16_t *p)
     shade(p, 0, 150, HUD_W, HUD_H - 150, BLACK, BLACK, 0, 11);
 }
 
-/* white paper with stripes, a strip across the top and a bar along the foot */
-static void paper(void)
+/* Every world has colours and a pattern of its own: stripes for the grass land,
+ * then dunes, snow, waves, bubbles of the poisoned jungle, mountains, clouds,
+ * flames and stars. What lies on the paper has the greys of the original,
+ * multiplied by `on`. All 0xRRGGBB. */
+typedef struct { uint32_t paper, mark, head, head_low, foot, foot_low, on; } Theme;
+static const Theme k_theme[9] = {
+    {0xE8F6D6, 0xD2EBB4, 0x62C04C, 0x2C8C34, 0x58B446, 0x1F7029, 0xF2FCEA},
+    {0xFFEFC8, 0xF7DA9C, 0xDE9A48, 0xA45A1C, 0xE0A04C, 0x9A5016, 0xFFF6E2},
+    {0xCDE4FA, 0xF4FAFF, 0x78B6F0, 0x3A72C6, 0x6CAAEA, 0x2C5CAC, 0xF2F8FF},
+    {0xD2F4F1, 0xA6E2E2, 0x34C2CC, 0x087E9E, 0x2CB6C2, 0x066C8C, 0xEEFCFC},
+    {0xE2D6F2, 0xC8B2E6, 0x9068C6, 0x54308C, 0x845CBA, 0x44247A, 0xF8F2FF},
+    {0xF0E2CE, 0xDFC9A8, 0xBC8A5A, 0x7A4C28, 0xB07E50, 0x6A3E1E, 0xFCF4EA},
+    {0xFFDCEB, 0xFFF6FA, 0xF490BE, 0xC84A86, 0xEC82B2, 0xB43C76, 0xFFF4F9},
+    {0x5A2420, 0x8A3820, 0x4C1814, 0x240A08, 0xF07020, 0xA02408, 0xF4DACC},
+    {0x2C2864, 0x6E66C0, 0x7450D8, 0x38248C, 0x6A48CC, 0x2E1C78, 0xE2DEFA},
+};
+static const Theme *s_theme = k_theme;
+
+static uint32_t on(uint32_t c)
 {
+    uint32_t r = 0;
+    for (int k = 0; k < 24; k += 8)
+        r |= (c >> k & 255) * (s_theme->on >> k & 255) / 255 << k;
+    return r;
+}
+
+/* is this point of the paper in the pattern? In halves of a pixel, from 0 up. */
+static int marked(int world, int x, int y)
+{
+    int u, v, d;
+    switch (world) {
+    default:                              /* stripes */
+        return (2 * x + y) % 32 < 15;
+    case 1:                               /* dunes: every other hill of a wave is turned over */
+        u = (x + y / 3) % 128, d = u % 64 - 32, v = (32 * 32 - d * d) * 12 / 1024;
+        return (y + (u < 64 ? v : -v) + 512) % 48 < 22;
+    case 2:                               /* flakes, large and small */
+        v = y % 104, u = (x + (v < 52 ? 0 : 52)) % 104 - 52, v = v % 52 - 26;
+        d = abs(u) < 26 ? u * u + v * v : 9999;
+        return d < 110 || (abs(u) > 38 && (52 - abs(u)) * (52 - abs(u)) + v * v < 22);
+    case 3:                               /* waves, one row of circles over the other */
+        for (int row = y / 20, k = 0; k < 3; k++) {
+            v = y - (row + 1 - k) * 20 - 20, u = (x + ((row + 1 - k) & 1) * 40) % 80 - 40;
+            d = u * u + v * v;
+            if (v <= 0 && d < 40 * 40)
+                return d > 34 * 34 || (d < 25 * 25 && d > 19 * 19);
+        }
+        return 0;
+    case 4:                               /* bubbles */
+        v = y % 136, u = (x + (v < 68 ? 0 : 60)) % 120 - 60, v = v % 68 - 34;
+        d = u * u + v * v;
+        if (d < 26 * 26)
+            return d > 20 * 20 || (u + 8) * (u + 8) + (v + 8) * (v + 8) < 20;
+        u = abs(u) - 46, d = u * u + (v - 14) * (v - 14);
+        return d < 9 * 9;
+    case 5:                               /* mountains */
+        return (y + abs(x % 72 - 36)) % 40 < 18;
+    case 6:                               /* clouds */
+        v = y % 112, u = (x + (v < 56 ? 0 : 76)) % 152 - 76, v = v % 56 - 32;
+        return v < 12 && (u * u + v * v < 20 * 20 || (u + 24) * (u + 24) + (v - 2) * (v - 2) < 14 * 14 || (u - 25) * (u - 25) + (v - 1) * (v - 1) < 15 * 15);
+    case 7:                               /* flames */
+        u = x % 56 - 28, v = (28 - abs(u)) * (28 - abs(u)) / 22;
+        return (y + v + (x / 56 & 1) * 14) % 72 < 32;
+    case 8:                               /* stars */
+        v = y % 128, u = (x + (v < 64 ? 0 : 58)) % 116 - 58, v = v % 64 - 32;
+        if ((abs(u) + 3) * (abs(v) + 3) < 70 && abs(u) < 18 && abs(v) < 18)
+            return 1;
+        u = abs(u) - 42;
+        return u * u + (v - 18) * (v - 18) < 12;
+    }
+}
+
+/* paper with the world's pattern, a strip across the top and a bar along the foot */
+static void paper(int world)
+{
+    s_theme = &k_theme[world >= 0 && world < 9 ? world : 0];
+    const Theme *t = s_theme;
     for (int x = 0; x < HUD_W; x++)
         for (int y = 0; y < HUD_H; y++) {
-            int s = (2 * x + y) % 16, v = s < 7 ? 255 : s == 7 || s == 15 ? 249 : 243, e = x < HUD_W - 1 - x ? x : HUD_W - 1 - x;
-            if (y >= HEAD_H)              /* the shadow of the strip, and of the edges */
-                v -= (y < HEAD_H + 7 ? 5 * (HEAD_H + 7 - y) : 0) + (e < 7 ? 2 * (7 - e) : 0);
-            else if (y >= HEAD_H - 2)
-                v = 228;
-            s_to[x * HUD_H + HUD_H - 1 - y] = fine(x, y, (uint32_t)v * 0x010101u);
+            int in = 0, dark = 0, e = x < HUD_W - 1 - x ? x : HUD_W - 1 - x;
+            for (int k = 0; k < 4; k++)
+                in += marked(world, 2 * x + (k & 1), 2 * y + (k >> 1));
+            uint32_t c;
+            if (y < HEAD_H - 2) {         /* the pattern again, just to be seen */
+                c = between(t->head, t->head_low, y, HEAD_H - 2);
+                c = between(c, 0xFFFFFF, in, 40);
+            } else if (y < HEAD_H) {
+                c = between(t->head_low, 0, 1, 3);
+            } else {                      /* the shadow of the strip, and of the edges */
+                c = between(t->paper, t->mark, in, 4);
+                dark = (y < HEAD_H + 7 ? 5 * (HEAD_H + 7 - y) : 0) + (e < 7 ? 2 * (7 - e) : 0);
+            }
+            s_to[x * HUD_H + HUD_H - 1 - y] = fine(x, y, between(c, 0, dark, 255));
         }
-    plate(0, FOOT_Y - 1, HUD_W, 60, 22, 0xDCDCE0, 0xDCDCE0);
-    plate(0, FOOT_Y, HUD_W, 60, 22, 0xC2C2C8, 0x9A9AA2);
+    plate(0, FOOT_Y - 1, HUD_W, 60, 22, between(t->foot, 0xFFFFFF, 1, 2), between(t->foot, 0xFFFFFF, 1, 2));
+    plate(0, FOOT_Y, HUD_W, 60, 22, t->foot, t->foot_low);
 }
+
+/* something that lies on it */
+static void raised(int x, int y, int w, int h, int r, uint32_t top, uint32_t low) { plate(x, y, w, h, r, on(top), on(low)); }
 
 /* a hole in a raised frame */
 static void frame_of(int x, int y, int w, int h, int r, int e, uint32_t floor)
 {
-    plate(x - 1, y, w + 2, h + 2, r + 1, 0xE4E4E8, 0xCFCFD5);
-    plate(x, y, w, h, r, 0xC6C6CC, 0xAEAEB6);
-    plate(x + 1, y + 1, w - 2, h - 2, r - 1, 0xEFEFF2, 0xC4C4CB);
-    plate(x + e, y + e, w - 2 * e, h - 2 * e, r - e + 2, 0xACACB4, 0xDDDDE2);
-    plate(x + e + 1, y + e + 2, w - 2 * e - 2, h - 2 * e - 3, r - e + 1, floor, floor);
+    raised(x - 1, y, w + 2, h + 2, r + 1, 0xE4E4E8, 0xCFCFD5);
+    raised(x, y, w, h, r, 0xC6C6CC, 0xAEAEB6);
+    raised(x + 1, y + 1, w - 2, h - 2, r - 1, 0xEFEFF2, 0xC4C4CB);
+    raised(x + e, y + e, w - 2 * e, h - 2 * e, r - e + 2, 0xACACB4, 0xDDDDE2);
+    raised(x + e + 1, y + e + 2, w - 2 * e - 2, h - 2 * e - 3, r - e + 1, floor, floor);
 }
 
-static void circle(int x, int y, int r, uint32_t top, uint32_t low) { plate(x - r, y - r, 2 * r, 2 * r, r, top, low); }
+static void circle(int x, int y, int r, uint32_t top, uint32_t low) { raised(x - r, y - r, 2 * r, 2 * r, r, top, low); }
 
 /* the scenery of the world, small: read from the disc when it is another one */
 static void view(int scene)
@@ -451,7 +536,8 @@ static void view(int scene)
 
 static void page(const HudView *v)
 {
-    s_accent = scene_accent(v->scene);
+    uint32_t at_foot = k_theme[v->world >= 0 && v->world < 9 ? v->world : 0].foot_low;
+    s_accent = v->page == HUD_TITLE ? scene_accent(v->scene) : RGB(at_foot >> 16, at_foot >> 8 & 255, at_foot & 255);
     s_to = s_back;
     if (v->page == HUD_TITLE) {
         scene_draw(s_back, v->scene);
@@ -466,7 +552,7 @@ static void page(const HudView *v)
             centre(212, v->note, WHITE);
         return;
     }
-    paper();
+    paper(v->world);
     char t[24];
     int sign = v->page == HUD_COURSE ? kind_of(v->level) : 0;
     snprintf(t, sizeof t, v->page != HUD_COURSE ? "WORLD %d" : sign ? "WORLD %d-" : "WORLD %d-%d", v->world + 1, v->level + 1);
@@ -479,23 +565,25 @@ static void page(const HudView *v)
     if (v->page == HUD_MAP) {
         frame_of(VIEW_X - 6, VIEW_Y - 6, VIEW_W + 12, VIEW_H + 12, 15, 5, 0xFFFFFF);
         view(v->scene);
+        for (int i = 0; i < 2 && v->hint[0]; i++)
+            small(VIEW_X + (VIEW_W - small_wide(v->hint[i])) / 2, VIEW_Y + VIEW_H - 40 + 18 * i, v->hint[i], WHITE);
         s_to = s_back;
     } else {
         /* the way through the course */
-        plate(13, TRACK_Y - 18, 294, 37, 18, 0xC0C0C6, 0xF2F2F5);
-        plate(14, TRACK_Y - 17, 292, 35, 17, 0xDCDCE0, 0xE6E6EA);
-        plate(17, TRACK_Y - 14, 286, 29, 14, 0xA9A9B1, 0xF4F4F7);
-        plate(18, TRACK_Y - 12, 284, 27, 13, 0xC9C9D0, 0xF1F1F5);
+        raised(13, TRACK_Y - 18, 294, 37, 18, 0xC0C0C6, 0xF2F2F5);
+        raised(14, TRACK_Y - 17, 292, 35, 17, 0xDCDCE0, 0xE6E6EA);
+        raised(17, TRACK_Y - 14, 286, 29, 14, 0xA9A9B1, 0xF4F4F7);
+        raised(18, TRACK_Y - 12, 284, 27, 13, 0xC9C9D0, 0xF1F1F5);
         for (int i = TRACK_L; i < TRACK_R - 16; i += 18) {
             circle(i, TRACK_Y, 3, 0xA8A8B0, 0xB4B4BC);
-            plate(i + 6, TRACK_Y - 1, 7, 2, 0, 0xBCBCC4, 0xBCBCC4);
+            raised(i + 6, TRACK_Y - 1, 7, 2, 0, 0xBCBCC4, 0xBCBCC4);
         }
         if (v->track < 0 && sign == I_GHOST) {          /* it is for the player to find out */
             circle(160, TRACK_Y, 18, 0xE0E0E5, 0xEAEAEE);
             icon(144, TRACK_Y - 16, 32, 32, I_GHOST, 0, 32);
         }
         icon(TRACK_R - 1, TRACK_Y - 13, 26, 26, I_GOAL, RGB(232, 24, 16), 32);
-        plate(STAR_X(0), STAR_Y - 15, STAR_X(2) - STAR_X(0), 31, 0, 0xEDEBD6, 0xDAD7B8);
+        raised(STAR_X(0), STAR_Y - 15, STAR_X(2) - STAR_X(0), 31, 0, 0xEDEBD6, 0xDAD7B8);
         for (int i = 0; i < 3; i++) {
             circle(STAR_X(i), STAR_Y, 22, 0xEFE9BC, 0xB9AF74);
             circle(STAR_X(i), STAR_Y, 21, 0xE6DFA8, 0xC9BF85);
@@ -503,15 +591,15 @@ static void page(const HudView *v)
             circle(STAR_X(i), STAR_Y + 1, 16, 0xF6F5EE, 0xFFFFFF);
         }
     }
-    plate(SCORE_X + 22, SCORE_Y - 21, SCORE_W - 44, 30, 9, 0xBEBEC5, 0xBEBEC5);
-    plate(SCORE_X + 24, SCORE_Y - 19, SCORE_W - 48, 28, 8, 0xEEEEF1, 0xD0D0D6);
+    raised(SCORE_X + 22, SCORE_Y - 21, SCORE_W - 44, 30, 9, 0xBEBEC5, 0xBEBEC5);
+    raised(SCORE_X + 24, SCORE_Y - 19, SCORE_W - 48, 28, 8, 0xEEEEF1, 0xD0D0D6);
     plain(SCORE_X + (SCORE_W - small_wide("Score")) / 2, SCORE_Y - 19, "Score", RGB(112, 112, 120));
-    plate(SCORE_X, SCORE_Y, SCORE_W, SCORE_H, 16, 0xC4C4CA, 0xACACB4);
-    plate(SCORE_X + 3, SCORE_Y + 3, SCORE_W - 6, SCORE_H - 6, 13, 0xF2F2F5, 0xFFFFFF);
+    raised(SCORE_X, SCORE_Y, SCORE_W, SCORE_H, 16, 0xC4C4CA, 0xACACB4);
+    raised(SCORE_X + 3, SCORE_Y + 3, SCORE_W - 6, SCORE_H - 6, 13, 0xF2F2F5, 0xFFFFFF);
     frame_of(HUD_ITEM_X, ITEM_AT(v), HUD_ITEM_W, HUD_ITEM_H, 20, 9, 0xF3F1F6);
     icon(12, FOOT_Y + 3, 26, 26, I_COIN, 0, 32);
     if (v->page == HUD_COURSE) {
-        plate(BEST_X, FOOT_Y + 5, BEST_W, 22, 11, 0x6C6C74, 0x86868E);
+        plate(BEST_X, FOOT_Y + 5, BEST_W, 22, 11, between(s_theme->foot_low, 0, 1, 3), s_theme->foot_low);
         plain(BEST_X + 10, FOOT_Y + 6, "Best", RGB(236, 236, 240));
         icon(BEST_X + 49, FOOT_Y + 8, 16, 16, I_COIN, 0, 32);
     }
@@ -521,7 +609,7 @@ static HudView was;                       /* what is drawn */
 
 int hud_art_other(const HudView *v)
 {
-    return v->page != was.page || v->scene != was.scene || (v->page != HUD_TITLE && (v->world != was.world || v->level != was.level));
+    return v->page != was.page || (v->page != HUD_COURSE && v->scene != was.scene) || (v->page != HUD_TITLE && (v->world != was.world || v->level != was.level));
 }
 
 int hud_art_draw(const HudView *v, int again, HudRect *r, int max)
@@ -531,7 +619,7 @@ int hud_art_draw(const HudView *v, int again, HudRect *r, int max)
     if (!s_ready || max < 16)
         return 0;
     s_to = s_screen;
-    int all = again || hud_art_other(v) || v->who != was.who || (v->track < 0) != (was.track < 0);
+    int all = again || hud_art_other(v) || v->who != was.who || v->hint[0] != was.hint[0] || (v->track < 0) != (was.track < 0);
     if (all) {
         page(v);
         memcpy(s_screen, s_back, HUD_W * HUD_H * 2);

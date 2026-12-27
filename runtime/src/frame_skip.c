@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include "runtime.h"
 #include "menu.h"
+#include "net.h"
+#include "hud.h"
 
 typedef void (*orig_t)(PPCContext *c);
 
@@ -19,6 +21,8 @@ int skip_picture(void)
 {
 #ifdef __3DS__
     extern int g_gfx_skip_frame;
+    if (net_live())                       /* both consoles draw the same ones */
+        return 0;
     /* decided when the last picture was finished, and the game has waited for that */
     return g_gfx_skip_frame;
 #else
@@ -55,7 +59,10 @@ void skip_Fader(PPCContext *c, orig_t orig)
 uint32_t g_gfx_loads;                     /* textures and models made so far */
 int g_gfx_hold;                           /* waiting: draw every frame */
 static uint64_t s_hold_since;
-static uint32_t s_hold_loads, s_hold_frames, s_quiet;
+static uint32_t s_hold_loads, s_hold_frames, s_quiet, s_hold_steps;
+static int s_ready;                       /* this console; with two the scene opens when both are */
+
+int scene_ready(void) { return g_gfx_hold && s_ready; }
 
 #define HOLD_MAX_US 8000000u              /* something in the picture may never settle */
 #define STOP_PROC 0x8042A3B0u             /* fManager_c: which steps to leave out */
@@ -69,17 +76,18 @@ void load_FadeIn(PPCContext *c, orig_t orig)
     static int off = -1;
     if (off < 0)
         off = rt_debug_flag("no_preload");
-    if (off)
+    if (off && !net_live())
         return;
 #else
-    if (!getenv("NSMBW_HOLD"))
+    if (!getenv("NSMBW_HOLD") && !net_live())
         return;
 #endif
     if (!g_gfx_hold)
         s_hold_since = rt_time_us();
     g_gfx_hold = 1;
     s_hold_loads = g_gfx_loads;
-    s_hold_frames = s_quiet = 0;
+    s_hold_frames = s_quiet = s_hold_steps = 0;
+    s_ready = 0;
 }
 
 /* dFader_c::calc: moves the fade on */
@@ -93,6 +101,7 @@ void load_FaderCalc(PPCContext *c, orig_t orig)
 void load_MainLoop(PPCContext *c, orig_t orig)
 {
     extern int g_step_draws;              /* hle_main.c: a picture follows this step */
+    s_hold_steps += g_gfx_hold != 0;
     if (g_gfx_hold && g_step_draws) {
         uint32_t now = g_gfx_loads, made = now - s_hold_loads;
         s_hold_loads = now;
@@ -101,15 +110,19 @@ void load_MainLoop(PPCContext *c, orig_t orig)
 #ifdef __3DS__
         int ready = s_quiet >= 2 && s_hold_frames >= 4;
 #else
-        int ready = s_hold_frames >= (uint32_t)atoi(getenv("NSMBW_HOLD"));
+        const char *hold = getenv("NSMBW_HOLD");
+        int ready = s_hold_frames >= (uint32_t)(hold ? atoi(hold) : 4);
 #endif
         uint32_t us = (uint32_t)(rt_time_us() - s_hold_since);
-        if (ready || us > HOLD_MAX_US) {
-            g_gfx_hold = 0;
+        if (!s_ready && (ready || us > HOLD_MAX_US)) {
+            s_ready = 1;
             rt_log("scene ready after %lu ms and %lu frames", (unsigned long)(us / 1000), (unsigned long)s_hold_frames);
         }
     }
-    int hold = g_gfx_hold || g_menu_open;     /* the menu: the game waits, and is still drawn */
+    /* what the other console said before this scene does not count */
+    if (g_gfx_hold && (net_live() ? s_hold_steps > NET_DELAY + 1 && net_both_ready() : s_ready))
+        g_gfx_hold = 0;
+    int hold = g_gfx_hold || (g_menu_open && !net_live());     /* the menu: the game waits, and is still drawn */
     uint32_t stop = ld32(STOP_PROC);
     if (hold)
         st32(STOP_PROC, stop | STOP_EXECUTE);
