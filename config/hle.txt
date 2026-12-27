@@ -208,6 +208,15 @@ PSMTXMultVec         hle_PSMTXMultVec
 0x80164D50           wrap:lazy_CalcMaterial  # ScnRoot::CalcMaterial
 0x80168180           wrap:lazy_MdlNode       # m3d::mdl_c::getMatrixForNode
 0x802CD4B0           wrap:lazy_LightMaps     # EGG::LightTextureManager
+0x80250E70           wrap:g3d_World          # where the joints of a model are (g3d_world.c)
+0x80251440           wrap:g3d_Skin           # .. and vertices that hang on several
+0x80006EB0           wrap:lazy_LytCalc       # m2d::Base_c::calc: a layout's panes
+0x80007010           wrap:lazy_LytDraw       # .. and its draw
+0x800DF570           wrap:lazy_ArcByName     # a loaded archive, by name
+0x802B76C0           wrap:lazy_ArcFile       # EGG::Archive::getFile
+0x80117AC0           wrap:bg_Make            # the scenery behind a course (course_bg.c)
+0x801194A0           wrap:bg_Place
+0x80119C50           wrap:bg_Show
 0x8008AC60           wrap:lazy_CoinImage     # the coins' pictures (coins.c)
 0x800878E0           wrap:lazy_Blocks        # the animated blocks of a tileset
 0x8000D000           wrap:water_Draw         # the surface of water, lava, sand... (water.c)
@@ -241,6 +250,20 @@ PSMTXMultVec         hle_PSMTXMultVec
 0x8008C9E0           hle_Collisions
 
 # --- The item kept in reserve on the lower screen (runtime/src/hud.c)
+0x93443000           wrap:pick_Number        # how many play (pick.c): dSelectPlayer_c,
+0x935AF360           wrap:pick_StartMember   # .. dScGameSetup_c after it
+0x93437640           wrap:pick_Setup         # .. and dNumberOfPeopleChange_c, who is who
+0x93436CD0           wrap:pick_Place
+0x93437C10           wrap:pick_Opened
+0x93437D60           wrap:pick_Begin
+0x93437DA0           wrap:pick_Step
+0x93599020           wrap:pick_MapMake       # .. and who walks on the map
+0x935C9C80           wrap:pick_MapMake
+0x935C9CE0           wrap:pick_MapMake
+0x935993A0           wrap:pick_MapDress
+0x935C9D80           wrap:pick_MapDress
+0x800D6CC0           wrap:pick_Model
+0x800D6DF0           wrap:pick_Look
 0x936BE560           wrap:hud_PickUp         # daEnItem_c: the player takes it
 
 # --- Counters on the upper screen as in New Super Mario Bros. 2, if chosen (runtime/src/hud.c)

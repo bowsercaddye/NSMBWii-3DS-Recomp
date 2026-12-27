@@ -182,7 +182,7 @@ void menu_step(PPCContext *c)
                 if (l > 50 && l <= 51 + N_BOSS)
                     warp_boss((int)w - 1, (int)l - 51);
                 else
-                    warp(l ? GO_COURSE : GO_WORLD, (int)w - 1, (int)l - 1);
+                    warp(l ? GO_COURSE : GO_WORLD, (int)w - 1, l ? (int)l - 1 : 0);
                 t = strchr(t, ' ') ? strchr(t, ' ') + 1 : NULL;
             }
         }
@@ -196,7 +196,7 @@ void menu_step(PPCContext *c)
         if (to % 100 > 50 && to % 100 <= 51 + (int)N_BOSS)
             warp_boss(to / 100 - 1, to % 100 - 51);
         else
-            warp(to % 100 ? GO_COURSE : GO_WORLD, to / 100 - 1, to % 100 - 1);
+            warp(to % 100 ? GO_COURSE : GO_WORLD, to / 100 - 1, to % 100 ? to % 100 - 1 : 0);
         to = 0;
     }
 #endif

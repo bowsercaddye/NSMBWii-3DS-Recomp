@@ -51,7 +51,8 @@ left are in [3DS_PERFORMANCE_REPORT.md](3DS_PERFORMANCE_REPORT.md).
   `dScWMap_c::setNextWorldScene`. On the PC, `NSMBW_WARP="step:world:course ..."` does the
   same, with course 0 for a world's map and 51 - 54 for a tower, castle, Bowser or ship boss.
 - **Lower screen**: `hud.c` knows what to show and keeps the item in reserve, `hud_art.c`
-  draws it, laid out as in New Super Mario Bros. 2. All the pictures and letters are read
+  draws it, laid out as in New Super Mario Bros. 2, in the colours and with the pattern of the
+  world the player is in (`k_theme`, `marked()`). All the pictures and letters are read
   from the player's disc at start, none is in this repository; the frames and the paper are
   drawn by code. The most coins of each course are kept in `coins.txt`, the item in
   `reserve.txt`. Without them (another version's disc) the old text is printed. An item
@@ -164,7 +165,11 @@ One program. At start it looks at how much memory it got (`platform_3ds.c`, `g_o
 | `runtime/src/tiles.c` | what is at a point of the course, asked thousands of times a step, `strcmp`, and drawing a layer of the ground in one piece: in C |
 | `runtime/src/collide.c` | who touches whom: the pairs that are nowhere near each other are left out before the game's own check |
 | `runtime/src/coins.c` | the coins' and animated blocks' pictures, kept and used again |
-| `runtime/src/water.c` | the surface of water, lava and poison: only what is seen is drawn, its waves in C |
+| `runtime/src/water.c` | the surface of water, lava and poison: only what is seen is drawn and moved, its waves in C |
+| `runtime/src/course_bg.c` | the scenery behind a course: a list of the cells in use |
+| `runtime/src/g3d_world.c` | where the joints of a model are, in C |
+| `runtime/src/pick.c` | one player: the choice of the character after "1" in the menu, and that character on the map |
+| `runtime/src/lyt_replay.c` | flat pictures (counters, score, menus) that have not changed: the same bytes again |
 | `runtime/src/menu.c`, `hud.c`, `hud_art.c` | the lower screen: the menu, the page while playing, the item in reserve; the counters on the upper one |
 | `runtime/src/credits.c` | the roll of the credits, at the pace of the game's steps |
 | `runtime/src/actors.c` | finding an object by its number, in C |
@@ -187,6 +192,7 @@ One program. At start it looks at how much memory it got (`platform_3ds.c`, `g_o
 | `tools/build_pc.py` | incremental PC build (`--trace` records function entries) |
 | `tools/azahar_cpu_tl.sh` | from the disc to Azahar in one command |
 | `tools/summarize_log.py` | a log's frame rates and where the time went |
+| `tools/func_order.py` | from profiles to `config/func_order.ld`, the order of the functions in the 3DS program |
 | `tools/stacks.py`, `tools/crop.py` | guest stacks from a log; zoom into a frame dump |
 | `tools/test_transform.c` | checks the CPU vertex path against its reference |
 | `tools/lifter/` | tests for the generated code, with their own README |
@@ -228,6 +234,7 @@ have to exist, empty. Those marked *N* hold a number.
 | `cpu_tl` | all vertices transformed by the CPU |
 | `calc_always`, `light_always` | models and light maps worked out at every step, drawn or not |
 | `coins_always` | the coins' and animated blocks' pictures drawn anew for every picture |
+| `lyt_always` | the flat pictures go through the game's library for every picture |
 | `water_all` | draw the whole surface of the water, not only what is on the screen |
 | `no_bg_read` | Old 3DS: the game waits for short disc reads again |
 | `one_step`, `max_steps` *N* | one step of the game per picture / at most N (New 3DS) |

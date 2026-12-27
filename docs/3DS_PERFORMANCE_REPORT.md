@@ -453,6 +453,59 @@ Open: the map of world 1 made 8 - 9.5 fps, then stayed at 2.3 - 2.6 for half a m
 "not kept" (0 before), so they are prepared again for every picture. Why the model cache
 turns them away is not known yet.
 
+## 27 December 2026
+
+### A simulator that counts the memory
+
+Azahar takes no time for memory, and that is what a real Old 3DS waits for most. So its
+interpreter was given the caches and the address translation caches of the ARM11: 16 KB of code
+and 16 KB of data on each core, 64 + 8 pages, 90 cycles for a miss in a cache and 50 for one in
+the translation. It is still a little too fast: version 1.1.0 makes 13.4 pictures a second in 1-1
+in it and 10.7 on the console, 11.6 and 8.6 in the castle of world 8. What it showed: about 40%
+of the time of the game's core is waiting for *code*.
+
+Everything below was measured with it, with sound and at most three steps of the game a picture.
+**None of it has been on a console yet.** The speed is that of the game, the pictures are those
+in a second:
+
+| Scene | before (1.1.0) | now |
+|---|---|---|
+| 1-1 | 66%, 13.4 pictures | 100%, 17.8 |
+| 4-2 | 62%, 12.2 | 88%, 16.4 |
+| castle of world 8 (8-24) | 57%, 11.6 | 94%, 14.8 |
+| map of world 1 | 6.5 pictures | 82%, 10.9 |
+
+With at most two steps, which is smoother: 94%, 20.9 pictures in 1-1; 89%, 20.0 in 4-2; 93%, 14.9 in
+the castle; 66%, 11.1 on the map.
+
+### What was done
+
+- **Flat pictures by repetition** (`lyt_replay.c`). The counters, the score and the map's frame are
+  layouts: for the same bytes to the graphics processor the library went through every material
+  again, 5 ms a picture in a course and 10 on the map. Now a sum is made over the panes, their
+  materials and the library's registers; if it is that of the last time, so are the bytes. On the
+  PC more than 11,000 repetitions were compared with what the game would have sent: no difference.
+- **Skeletons in C** (`g3d_world.c`). A joint took some thirty calls. Its pose now stays in the
+  host's registers until the end. 30,000 models a scene compared on the PC.
+- **Matrices nobody asks for** (`hle_lazy.c`). A model that is not drawn owes its matrices, and so
+  does a layout. This was there for some models only; the table for it was too small on maps.
+- **The scenery behind a course** (`course_bg.c`): a wall of 2244 cells, looked at twice in every
+  step by each of two actors. The cells in use are in a list now.
+- **Water, lava and poison** (`water.c`): only the strips near the screen are moved.
+- **Order of the code** (`tools/func_order.py`): functions that call each other are put into the
+  same page, from the simulator's profiles. Misses in the translation of addresses, per 1000
+  instructions: 7.0 to 5.7 on the game's core, 3.8 to 1.4 on the graphics thread's.
+- **Reverb** that nobody hears when the sound chip plays the voices is not worked out any more;
+  indirect calls look at both places of their table before the long way; the thread that looks for
+  interrupts does so every 3 ms instead of every one while the game works.
+- **The lower screen** fades in steps that can be seen: fewer copies of the whole screen.
+
+Tried and dropped: Thumb code for the recompiled functions. It is 58% *larger*, since each of the
+guest's registers is a 32-bit constant away.
+
+What is left: on maps the graphics thread is the limit (the game's core waits some 25 ms a picture
+for it); setting up the 3D materials takes 7% of the game's core in a course.
+
 ## 10. How to measure
 
 `log.txt` gets these lines every few seconds:

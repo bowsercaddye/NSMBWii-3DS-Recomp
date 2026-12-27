@@ -529,6 +529,25 @@ void gx_fifo_write_block(const uint8_t *b, uint32_t n)
     }
 }
 
+/* what was sent since a mark is still in the ring (lyt_replay.c) */
+uint32_t gx_fifo_mark(void) { return s_ring_wl; }
+uint32_t gx_fifo_since(uint32_t mark, uint8_t *to, uint32_t room)
+{
+    uint32_t n = s_ring_wl - mark;
+    if (s_gx_threaded <= 0 || n > RING_SIZE / 2)
+        return 0;
+    if (room > n)
+        room = n;
+    for (uint32_t done = 0; done < room;) {
+        uint32_t at = (mark + done) % RING_SIZE, k = room - done;
+        if (k > RING_SIZE - at)
+            k = RING_SIZE - at;
+        memcpy(to + done, s_ring + at, k);
+        done += k;
+    }
+    return n;
+}
+
 static void fifo_word(uint32_t v);
 void gx_fifo_write32(uint32_t v)
 {

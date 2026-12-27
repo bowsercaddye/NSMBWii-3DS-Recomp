@@ -263,7 +263,10 @@ static void timer_thread(void *arg)
 {
     (void)arg;
     for (;;) {
-        plat_sleep_us(1000);
+        /* a look at everything that may have happened costs an Old 3DS the
+         * time of a small actor: while the game works, nothing it could find
+         * is in a hurry (the display every 16 ms, the sound every 30) */
+        plat_sleep_us(g_old3ds && ld32(0x800000E4u) ? 3000 : 1000);
 #ifdef RT_TRACE_ENABLED
         take_sample();
 #endif

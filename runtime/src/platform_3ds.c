@@ -718,7 +718,8 @@ static void hud_thread(void *arg)
 {
     static const HudRect all = {0, 0, HUD_W, HUD_H};
     static MenuScreen m;
-    enum { FULL = 256, FADE_US = 350000, SOFT_US = 100000 };       /* from dark to light at least */
+    /* from dark to light at least; a smaller step of the light is not to be seen, and costs a whole screen */
+    enum { FULL = 256, FADE_US = 350000, SOFT_US = 100000, STEP = 7 };
     (void)arg;
     s32 prio = 0x3F;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
@@ -755,7 +756,7 @@ static void hud_thread(void *arg)
         int other = !fresh && hud_art_other(&v);
         float to = other ? 0 : (float)(v.light * (FULL / 32)), by = (to - lit) * us / SOFT_US, most = FULL * us / FADE_US;
         by = by > most ? most : by < -most ? -most : by;
-        lit = to - lit < 1.5f && lit - to < 1.5f ? to : lit + by;
+        lit = to - lit < STEP && lit - to < STEP ? to : lit + by;
         int n = 0, light = (int)lit;
         moving = lit != to;
         /* What is seen to change must do so at an even pace, and a new place
@@ -772,6 +773,8 @@ static void hud_thread(void *arg)
                 t0 = plat_time_us();
             }
         }
+        if (moving && !n && !menu && light - shown < STEP && shown - light < STEP)
+            continue;
         if (light != shown || menu)
             show(&all, 1, light);
         else if (n && light)

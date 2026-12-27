@@ -3,6 +3,7 @@
  * starts the guest asks for the host's save piece by piece; from then on only
  * net.c's step packets travel. Every packet can get lost: whoever waits for an
  * answer asks again. */
+#ifdef __3DS__
 #include <3ds.h>
 #include <malloc.h>
 #include <stdio.h>
@@ -443,3 +444,4 @@ void net_menu(void)
     }
     printf("\x1b[2J");
 }
+#endif

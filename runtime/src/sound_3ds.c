@@ -58,8 +58,11 @@ static int muted(uint32_t id)
 /* SoundStartable::detail_StartSound / detail_HoldSound (this, handle, id,
  * info). Not 0 is what they return when a sound of low priority finds no
  * room, which the game has to live with anyway. */
+uint32_t pick_voice(uint32_t id);          /* pick.c */
+
 void snd_Start(PPCContext *c, orig_t orig)
 {
+    c->r[5] = pick_voice(c->r[5]);
     if (muted(c->r[5]))
         c->r[3] = 1;
     else
