@@ -1,5 +1,6 @@
 /* 3DS platform layer (libctru). */
 #ifdef __3DS__
+#include <math.h>
 #include <3ds.h>
 #include <malloc.h>
 #include <stdarg.h>
@@ -995,6 +996,30 @@ int plat_frame(void)
     return 1;
 }
 
+/* How far the console is turned like a steering wheel, for PAD_TILT. x points
+ * to the left and reads the pull of the ground, so it is more than 0 with the
+ * console turned to the left; the sine is the same however far back it is held. Followed as the Wii's library does:
+ * the less a reading is one g, the less it counts. */
+static int console_tilt(void)
+{
+    static int on;
+    static float sine;
+    if (!on) {
+        on = R_SUCCEEDED(HIDUSER_EnableAccelerometer()) ? 1 : -1;
+        rt_log("accelerometer: %s", on > 0 ? "on" : "not there");
+    }
+    accelVector v;
+    if (on < 0 || g_menu_open)
+        return (int)(sine * 16384.0f);
+    hidAccelRead(&v);
+    float x = v.x / 512.0f, y = v.y / 512.0f, z = v.z / 512.0f, len = sqrtf(x * x + y * y + z * z);
+    if (len > 0.1f && len < 2.0f) {
+        float w = len > 1.0f ? 2.0f - len : len;
+        sine += (-x / len - sine) * w * w * 0.25f;
+    }
+    return (int)(sine * 16384.0f);
+}
+
 uint32_t plat_input(void)
 {
     u32 k = g_menu_open ? 0 : hidKeysHeld() & ~s_keys_off;
@@ -1012,7 +1037,7 @@ uint32_t plat_input(void)
         s_minus--;
         b |= PAD_MINUS;
     }
-    return b;
+    return b | PAD_TILT(console_tilt());
 }
 
 /* ---- audio: ndsp channel 0, 32 kHz stereo PCM16 (needs sdmc:/3ds/dspfirm.cdc)

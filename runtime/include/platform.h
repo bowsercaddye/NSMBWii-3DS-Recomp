@@ -44,6 +44,10 @@ enum {
     PAD_JUMP = 1 << 4, PAD_RUN = 1 << 5, PAD_SHAKE = 1 << 6,
     PAD_PLUS = 1 << 7, PAD_MINUS = 1 << 8, PAD_A = 1 << 9, PAD_B = 1 << 10,
 };
+/* The upper half is how far the remote is turned, like a steering wheel: the
+ * sine of the angle, 0x4000 = 1, more than 0 when it is turned to the right. */
+#define PAD_TILT(t) ((uint32_t)(uint16_t)(int16_t)(t) << 16)
+#define PAD_TILT_OF(pad) ((int16_t)((pad) >> 16))
 uint32_t plat_input(void);
 
 /* bytes free: C heap, memory the GPU reads, and what the system has left */

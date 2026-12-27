@@ -59,7 +59,7 @@
 int g_net;
 
 enum { READY = 1, DROP = 2, UI = 4 };
-typedef struct { uint16_t pad, tempo; uint8_t beat[3], playing, flags, rate, none[2]; uint32_t order; } Turn;
+typedef struct { uint16_t pad, tempo; uint8_t beat[3], playing, flags, rate; int16_t tilt; uint32_t order; } Turn;
 typedef struct {
     uint32_t magic, last;            /* turns [last - SENT + 1, last] */
     uint32_t print_step, print;
@@ -84,6 +84,8 @@ uint32_t net_local_pad(void);        /* hle_input.c */
 uint32_t act_player(uint32_t i);     /* actors.c */
 
 void net_set_seed(uint32_t seed) { s_seed = seed; }
+
+static uint32_t turn_pad(const Turn *t) { return t->pad | PAD_TILT(t->tilt); }
 
 uint32_t net_pad(int chan) { return chan < 2 ? s_pads[chan] : 0; }
 
@@ -214,7 +216,9 @@ uint32_t net_step_begin(PPCContext *c)
     if (!g_net)
         return 0;
     Turn t = {0};
-    t.pad = (uint16_t)net_local_pad();
+    uint32_t pad = net_local_pad();
+    t.pad = (uint16_t)pad;
+    t.tilt = PAD_TILT_OF(pad);
     t.tempo = s_music_now.tempo;
     memcpy(t.beat, s_music_now.beat, 3);
     if (g_net != NET_TEST)
@@ -226,8 +230,8 @@ uint32_t net_step_begin(PPCContext *c)
     s_mine[(s_step + DELAY) % HIST] = t;
 
     if (g_net == NET_TEST) {
-        s_pads[0] = s_mine[s_step % HIST].pad;
-        s_pads[1] = s_step >= 7 ? s_mine[(s_step - 7) % HIST].pad : 0;   /* the same, a little later */
+        s_pads[0] = turn_pad(&s_mine[s_step % HIST]);
+        s_pads[1] = s_step >= 7 ? turn_pad(&s_mine[(s_step - 7) % HIST]) : 0;   /* the same, a little later */
         memset(&s_host, 0, sizeof s_host);
         s_host.tempo = 120;
         s_host.beat[1] = s_step % 32 == 0;
@@ -267,8 +271,8 @@ uint32_t net_step_begin(PPCContext *c)
     /* whoever is left alone goes on as the first player */
     const Turn *mine = &s_mine[s_step % HIST], *theirs = &s_theirs[s_step % HIST];
     const Turn *host = g_net == NET_HOST || s_lost ? mine : theirs;
-    s_pads[0] = host->pad;
-    s_pads[1] = s_lost ? 0 : g_net == NET_HOST ? theirs->pad : mine->pad;
+    s_pads[0] = turn_pad(host);
+    s_pads[1] = s_lost ? 0 : turn_pad(g_net == NET_HOST ? theirs : mine);
     s_host = *host;
     s_rate = mine->rate < theirs->rate || s_lost ? mine->rate : theirs->rate;
     s_flags[0] = host->flags;
