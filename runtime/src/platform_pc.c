@@ -467,6 +467,7 @@ int plat_frame(void)
 }
 
 /* Keyboard: arrows, Z = jump, X = run, C = shake, Enter = +, Backspace = -.
+ * Q and E turn the remote to the left and to the right.
  * NSMBW_INPUT="frame:mask,frame:mask,..." scripts input for headless runs. */
 void plat_memory(uint32_t *heap, uint32_t *linear, uint32_t *title) { *heap = *linear = *title = 0; }
 
@@ -484,6 +485,10 @@ uint32_t plat_input(void)
         for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
             if (GetAsyncKeyState(map[i].vk) & 0x8000)
                 b |= map[i].pad;
+    static int tilt;                     /* Q and E turn the remote, up to 45 degrees */
+    int to = fg && (fg == con || fg == g_game_window) ? ((GetAsyncKeyState('E') & 0x8000 ? 1 : 0) - (GetAsyncKeyState('Q') & 0x8000 ? 1 : 0)) * 11585 : 0;
+    tilt += to > tilt + 600 ? 600 : to < tilt - 600 ? -600 : to - tilt;
+    b |= PAD_TILT(tilt);
     const char *script = getenv("NSMBW_INPUT");
     if (script) {
         extern uint32_t hw_frame_count(void);

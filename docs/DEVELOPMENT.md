@@ -37,6 +37,11 @@ left are in [3DS_PERFORMANCE_REPORT.md](3DS_PERFORMANCE_REPORT.md).
 - **Graphics**: the GX command stream is interpreted on a thread of its own, on another
   core, and drawn with citro3d on the 3DS and OpenGL on the PC (which also has a software
   renderer, as a reference).
+- **Turning the remote**: `plat_input` gives the sine of the angle in the upper half of its
+  word (`PAD_TILT`): the 3DS's accelerometer, or Q and E on the PC. `hle_input.c` puts it in
+  `KPADStatus.acc_vertical`, from which the game (`dGameKeyCore_c`) makes the angle for its
+  ladders, seesaws, platforms, trampolines and cannons. For two players it goes along with
+  the buttons.
 - **Audio**: the DSP is not executed; AX command lists are interpreted in C and the result
   goes to the host's audio. With the sound off the game's sound library still runs, because
   the game waits for some sounds to end, but once per frame, in one step as long as the
@@ -255,6 +260,7 @@ have to exist, empty. Those marked *N* hold a number.
 | `gx_skip_all`, `gx_skip_dl`, `gx_no_submit` | leave out a part of the work, to see its cost |
 | `gx_prim_budget`, `gx_keep_nth`, `gx_min_verts`, `gx_max_verts` *N* | leave out some primitives |
 | `intro_fixed`, `autoplay` | the same input at every run |
+| `pad_script` | input written beforehand, steps `poll:keys:polls` counted from the world map; the keys are in `hle_input.c`, `l` and `r` turn the remote. On the PC too |
 | `warp` *N* | straight into a course from the map: 401 is 4-1, 400 the map of world 4, 451 the boss of its tower, 855 the credits |
 | `power` *N* | with `warp`: 1 small, 2 Super, 3 Fire, 4 Mini, 5 Propeller, 6 Penguin, 7 Ice. On the PC `NSMBW_POWER` with `NSMBW_WARP` |
 

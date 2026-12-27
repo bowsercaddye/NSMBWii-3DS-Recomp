@@ -251,6 +251,8 @@ the whole program it is what the build uses: the Old 3DS needs the memory.
 | the course's blocks and ground white for a while | no memory for the textures of a new scene while the old ones were still there |
 | white fireballs | a shade between a colour and pure white needs two constants, a combiner stage has one: the white took the place of the orange. Now the white needs none |
 | Mario's and Luigi's hair through their caps | the game hides a part of a model by culling both sides of its faces; that was read as culling none |
+| the cliffs and the pipes of the map of world 6 plain white | a fourth texture says how much white comes over the model. The PICA has three, and the missing one was read as "all of it". Now the earlier result stays |
+| the clouds of 7-1 without shades, and no blue sky between them | three things left out for want of a second constant in the first PICA stage: the `- 0.5` of `(alpha - 0.5) * 2`, one of three fixed colours, the added half of `x * a + b`. Fixed colours are now added up beforehand, the rest has an op of its own |
 
 **A freeze**, not a drawing bug: with the game playing by itself, 6 runs of 6 stopped at the
 same menu, looking for a group in an empty layout. Blocks that nobody writes to are given no

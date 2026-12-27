@@ -65,6 +65,7 @@ I salvataggi finiscono in `SD:/3ds/nsmbw/save/`.
 | A / B | saltare |
 | X / Y | correre, lanciare |
 | L / R | girare su sé stessi, afferrare |
+| Girare la console come un volante | girare il telecomando: scale girevoli, altalene, piattaforme sui binari |
 | X sulla mappa | "View Map" |
 | START | pausa |
 | SELECT (pressione breve) | tasto − |

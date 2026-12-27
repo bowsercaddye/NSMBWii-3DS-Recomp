@@ -4,6 +4,7 @@
  * NSMBW holds the remote sideways (D-pad on the left), so a physical
  * direction maps to the rotated WPAD bit: left=UP, right=DOWN, up=RIGHT,
  * down=LEFT. Jump is 2, run/fire is 1, spin is a shake. */
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include "runtime.h"
@@ -36,6 +37,7 @@
 #define KS_ACC_SPEED   0x1C
 #define KS_POS         0x20
 #define KS_DIST        0x48
+#define KS_ACC_VERT    0x54
 #define KS_DEV_TYPE    0x5C
 #define KS_WPAD_ERR    0x5D
 #define KS_DPD_VALID   0x5E
@@ -184,11 +186,15 @@ static uint32_t autoplay(uint32_t frame)
 /* Scripted pad, for driving a measurement into a level. The file "pad_script"
  * in sdmc:/3ds/nsmbw/ holds steps "poll:keys:polls", separated by spaces,
  * counted from when the world map has settled: keys are the port's own
- * directions L R U D, J jump, Y run, A, B, + and -, S shake. The opening's
- * presses stop there too. A last step with 0 polls holds for good, pulsing
- * jump. Steps may overlap. */
+ * directions L R U D, J jump, Y run, A, B, + and -, and l and r for the
+ * remote turned 30 degrees to the left or to the right. The opening's presses
+ * stop there too. A last step with 0 polls holds for good, pulsing jump. Steps
+ * may overlap. */
 #define PAD_STEPS 48
+#define KEY_TURN_L 0x10000u          /* not buttons: s_script_tilt */
+#define KEY_TURN_R 0x20000u
 static int s_script_live;            /* 1 once the map is up */
+static int s_script_tilt;            /* as PAD_TILT */
 static uint32_t pad_script(void)
 {
     static struct { uint32_t at, len, keys; } st[PAD_STEPS];
@@ -223,6 +229,8 @@ static uint32_t pad_script(void)
                 case 'B': st[n].keys |= WPAD_B; break;
                 case '+': st[n].keys |= WPAD_PLUS; break;
                 case '-': st[n].keys |= WPAD_MINUS; break;
+                case 'l': st[n].keys |= KEY_TURN_L; break;
+                case 'r': st[n].keys |= KEY_TURN_R; break;
                 }
             n++;
         }
@@ -232,7 +240,7 @@ static uint32_t pad_script(void)
         return 0;
     if (!s_script_live) {
         /* the renderer's count is not the same on two consoles, the step is */
-        settled = (g_net ? g_world_map : g_gfx_prims_last > INTRO_GAMEPLAY_PRIMS) ? settled + 1 : 0;
+        settled = g_world_map || (!g_net && g_gfx_prims_last > INTRO_GAMEPLAY_PRIMS) ? settled + 1 : 0;
         if (settled < 60)
             return 0;
         s_script_live = 1;
@@ -251,7 +259,8 @@ static uint32_t pad_script(void)
             k &= ~WPAD_2;
         b |= k;
     }
-    return b;
+    s_script_tilt = b & KEY_TURN_R ? 0x2000 : b & KEY_TURN_L ? -0x2000 : 0;
+    return b & 0xFFFFu;
 }
 
 /* This console's buttons, for net.c. The script gives the remote's bits. */
@@ -265,7 +274,7 @@ uint32_t net_local_pad(void)
     for (size_t i = 0; i < sizeof k_map / sizeof k_map[0]; i++)
         if (s & k_map[i][0])
             in |= k_map[i][1];
-    return in;
+    return s_script_tilt ? (in & 0xFFFFu) | PAD_TILT(s_script_tilt) : in;
 }
 
 /* KPADInit / KPADInitEx */
@@ -325,6 +334,8 @@ void hle_KPADRead(PPCContext *c)
     } else {
         in = plat_input();
         hold = wpad_buttons(in) | (s_script_live ? 0 : intro_skip(s_frame)) | autoplay(s_frame) | pad_script();
+        if (s_script_tilt)
+            in = (in & 0xFFFFu) | PAD_TILT(s_script_tilt);
     }
     memset(guest_ptr(out), 0, KS_SIZE);
     st32(out + KS_HOLD, hold);
@@ -348,6 +359,11 @@ void hle_KPADRead(PPCContext *c)
     stf(out + KS_ACC_VALUE, 1.0f);
     stf(out + KS_ACC_SPEED, speed);
     stf(out + KS_DIST, 1.0f);
+    /* The angle for what moves with the remote (seesaws, fences, platforms on
+     * rails, trampolines, cannons): dGameKeyCore_c takes 0x4000 * y. */
+    float tilt = (float)PAD_TILT_OF(in) / 16384.0f;
+    stf(out + KS_ACC_VERT, sqrtf(1.0f - tilt * tilt));
+    stf(out + KS_ACC_VERT + 4, tilt);
     st8(out + KS_DEV_TYPE, 0);
     st8(out + KS_WPAD_ERR, WPAD_ERR_NONE);
     st8(out + KS_DPD_VALID, 0);

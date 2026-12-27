@@ -1161,6 +1161,40 @@ static void fold_const(In *in, int is_alpha)
 }
 
 static int is_const(const In *in) { return in->kind == IN_ONE || in->kind == IN_HALF || (in->kind == IN_SRC && in->src == GPU_CONSTANT); }
+
+/* what a fixed input is, as a colour (or as an alpha) */
+static uint32_t const_value(const In *in, int is_alpha)
+{
+    uint32_t bytes = operand_bytes(is_alpha, in->op), v = in->constant & bytes;
+    if (in->kind != IN_SRC)
+        return (in->kind == IN_ONE ? 0xFFFFFFFFu : in->kind == IN_HALF ? 0x80808080u : 0) & (is_alpha ? 0xFF000000u : 0x00FFFFFFu);
+    if (bytes == 0x00FFFFFF)
+        return v;
+    v >>= __builtin_ctz(bytes);
+    return is_alpha ? v << 24 : v * 0x010101u;
+}
+
+/* d + lerp(a, b, c) with a, b and d fixed is lerp(a + d, b + d, c): two fixed
+ * colours instead of three. A PICA stage has one, and the first cannot read a
+ * second from the buffer, so the clouds of 7-1 had lost their shades. */
+static void fold_added(In *a, In *b, const In *c, In *d, int is_alpha, int first)
+{
+    if (!is_const(d) || c->kind != IN_SRC || c->src == GPU_CONSTANT)
+        return;
+    int two = a->kind == IN_ZERO || b->kind == IN_ZERO;
+    if (!(is_const(a) || a->kind == IN_ZERO) || !(is_const(b) || b->kind == IN_ZERO) || (two && !first))
+        return;
+    uint32_t va = const_value(a, is_alpha), vb = const_value(b, is_alpha), vd = const_value(d, is_alpha);
+    for (int i = 0; i < 32; i += 8)
+        if ((va >> i & 255) + (vd >> i & 255) > 255 || (vb >> i & 255) + (vd >> i & 255) > 255)
+            return;
+    *a = (In){.kind = IN_SRC, .src = GPU_CONSTANT, .constant = va + vd};
+    *b = (In){.kind = IN_SRC, .src = GPU_CONSTANT, .constant = vb + vd};
+    d->kind = IN_ZERO;
+    fold_const(a, is_alpha);
+    fold_const(b, is_alpha);
+}
+
 static int is_prev(const In *in) { return in->kind == IN_SRC && in->src == GPU_PREVIOUS; }
 
 /* reduces d +/- lerp(a,b,c) to at most two PICA ops. The second op no longer
@@ -1272,6 +1306,36 @@ static int plan_channel(In a, In b, In c, In d, int sub, uint32_t bias, int room
         ops[0].func = GPU_INTERPOLATE; ops[0].s[0] = b; ops[0].s[1] = a; ops[0].s[2] = c;
     }
     ops[1].func = GPU_SUBTRACT; ops[1].s[0] = d; ops[1].prev_op[1] = 1;
+    return 2;
+}
+
+/* "x * fixed + fixed" as the very first op: the second fixed input has no place
+ * there, so it is added by an op of its own. */
+static int plan_first(int room, Op *ops, int n, int is_alpha)
+{
+    const In *f = is_const(&ops[0].s[0]) ? &ops[0].s[0] : &ops[0].s[1];
+    if (n != 1 || room < 2 || ops[0].func != GPU_MULTIPLY_ADD || !is_const(f) || !is_const(&ops[0].s[2])
+        || const_value(f, is_alpha) == const_value(&ops[0].s[2], is_alpha))
+        return n;
+    ops[0].func = GPU_MODULATE;
+    ops[0].prev_op[2] = 1;
+    ops[1].func = GPU_ADD;
+    ops[1].prev_op[0] = ops[1].prev_op[2] = 1;
+    ops[1].s[1] = ops[0].s[2];
+    ops[1].inv[1] = ops[0].inv[2];
+    return 2;
+}
+
+/* The half a stage adds or takes off before it scales the result, for the
+ * channels planned as one op. Left out, clouds with "(alpha - 0.5) * 2" were
+ * all but solid (the sky of 7-1 was white). */
+static int plan_bias(uint32_t bias, int room, Op *ops, int n)
+{
+    if ((bias != 1 && bias != 2) || n != 1 || room < 2 || ops[0].func == GPU_ADD_SIGNED)
+        return n;
+    ops[1].func = bias == 1 ? GPU_ADD : GPU_SUBTRACT;
+    ops[1].prev_op[0] = ops[1].prev_op[2] = 1;
+    ops[1].s[1].kind = IN_HALF;
     return 2;
 }
 
@@ -1417,10 +1481,25 @@ static void build_program(const DrawSetup *ds, Program *p)
             for (int k = 1; k < 3; k++)
                 if (csel[k] == 8 || csel[k] == 9)
                     ci[k].kind = IN_ZERO;
+        /* The same when it only says how much of another colour comes over an
+         * earlier result: as white it was all of it (the cliffs and the pipes
+         * of the map of world 6 were plain white). */
+        if (en && unit < 0 && (csel[2] == 8 || csel[2] == 9) && csel[0] < 8 && !(csel[0] & 1) && rs_rgb[csel[0] / 2].pica_stage >= 0)
+            ci[2].kind = IN_ZERO;
         Op cop[2], aop[2];
         int room = 6 - p->n - (nstages - s - 1);    /* leave one for each stage to come */
+        if (room >= 2 && !BITS(cenv, 18, 1) && BITS(cenv, 16, 2) != 3)
+            fold_added(&ci[0], &ci[1], &ci[2], &ci[3], 0, p->n == 0);
+        if (room >= 2 && !BITS(aenv, 18, 1) && BITS(aenv, 16, 2) != 3)
+            fold_added(&ai[0], &ai[1], &ai[2], &ai[3], 1, p->n == 0);
         int nc = plan_channel(ci[0], ci[1], ci[2], ci[3], (int)BITS(cenv, 18, 1), BITS(cenv, 16, 2), room, cop);
         int na = plan_channel(ai[0], ai[1], ai[2], ai[3], (int)BITS(aenv, 18, 1), BITS(aenv, 16, 2), room, aop);
+        if (p->n == 0) {
+            nc = plan_first(room, cop, nc, 0);
+            na = plan_first(room, aop, na, 1);
+        }
+        nc = plan_bias(BITS(cenv, 16, 2), room, cop, nc);
+        na = plan_bias(BITS(aenv, 16, 2), room, aop, na);
         int steps = nc > na ? nc : na;
         if (p->n + steps > 6)
             steps = 6 - p->n;
