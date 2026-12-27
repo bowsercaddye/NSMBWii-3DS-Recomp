@@ -9,7 +9,7 @@ and compiled for the console's own processor, no emulator involved.*
 
 ![3DS](https://img.shields.io/badge/New%203DS%20%2F%20Old%203DS-in%20progress-orange)
 ![Windows](https://img.shields.io/badge/Windows-playable-brightgreen)
-![Version](https://img.shields.io/badge/version-1.2.1-blue)
+![Version](https://img.shields.io/badge/version-1.2.2-blue)
 ![Status](https://img.shields.io/badge/status-experimental-yellow)
 
 </div>

@@ -3441,7 +3441,7 @@ static int draw_list(uint32_t addr, const uint8_t *src, uint32_t size, uint32_t 
     int vat;
     if (!allowed || size < 128 || g_gfx_keep < 16 || (vat = gx_list_vat(src, have)) < 0)
         return 0;
-    if (g_gfx_skip_frame) {                /* nothing is drawn: only step over it */
+    if (g_gfx_skip_frame || gx_hidden()) {  /* nothing is drawn: only step over it */
         GXList li;
         if (have < size || !gx_list_scan(addr, src, size, &li, 0))
             return 0;

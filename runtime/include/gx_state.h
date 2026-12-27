@@ -113,6 +113,9 @@ static inline float gx_xf_float(uint32_t raw) { union { uint32_t u; float f; } c
 #define BP_TX_TLUT(n)   ((n) < 4 ? 0x98 + (n) : 0xB8 + (n) - 4)
 
 #define BITS(v, lo, n) (((v) >> (lo)) & ((1u << (n)) - 1))
+/* Both sides of every face culled: how the game hides a part of a model, such
+ * as the hair under a cap. */
+static inline int gx_hidden(void) { return BITS(g_gx.bp[BP_GENMODE], 14, 2) == 3; }
 
 /* BP_COIN: the next copy is of a coin (bit 8: which) at one of 32 angles (bits
  * 0-4), to be kept; or it is no copy, but that kept picture put in its place */
