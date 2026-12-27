@@ -75,7 +75,6 @@ Where the time goes and what comes next is in the
 
 ## Known issues
 
-- **The final movie is black** on the 3DS.
 - The map of world 1 can drop to about 2 pictures a second for a while on an Old 3DS.
 
 ## Get started
