@@ -9,7 +9,7 @@ and compiled for the console's own processor, no emulator involved.*
 
 ![3DS](https://img.shields.io/badge/New%203DS%20%2F%20Old%203DS-in%20progress-orange)
 ![Windows](https://img.shields.io/badge/Windows-playable-brightgreen)
-![Version](https://img.shields.io/badge/version-1.2.0-blue)
+![Version](https://img.shields.io/badge/version-1.2.1-blue)
 ![Status](https://img.shields.io/badge/status-experimental-yellow)
 
 </div>
@@ -50,7 +50,7 @@ slower, see [below](#what-works).*
 | Graphics | ✅ | ✅ mostly | ✅ mostly, smaller textures |
 | 16:9 picture | ✅ | ✅ | ✅ |
 | Sound | ✅ | ⚠️ on, needs `dspfirm.cdc` | ⚠️ works, off by default: it costs speed |
-| One player: Mario, Luigi or one of the Toads, chosen after "1" in *Select Players* | ✅ | ✅ | ✅ |
+| One player: Mario, Luigi or one of the Toads, chosen after "1" in *Select Players*; lives, coins and power-up are the same whoever plays | ✅ | ✅ | ✅ |
 | Lower screen: way to the goal, star coins, score, coins, item in reserve, menu; its own look in every world | — | ✅ | ✅ |
 | Upper screen: counters as on the Wii, or as in New Super Mario Bros. 2 | as on the Wii | ✅ | ✅ |
 | Save data | ✅ | ✅ | ✅ |
@@ -59,30 +59,19 @@ The 3DS version is **one `.cia` for every model**: it sees at start which consol
 
 **How fast is it on a 3DS?**
 
-Measured on a **real Old 3DS, with sound**, version 1.1.0, with up to 3 steps of the game for
-each picture (menu, `FPS`):
+Measured on a **real Old 3DS, with sound**. Version 1.1.0 with up to 3 steps of the game for each
+picture (menu, `FPS`), version 1.2.0 with up to 2:
 
-| Scene | Pictures per second | Speed of the game |
-|---|---|---|
-| Map of world 1 | about 9, at times down to 2 | about 75%, then 14% |
-| Course 1-1 | about 11 | about 55% |
-| Bowser's castle | about 9 | about 30% |
-| Credits | about 5 | about 17% |
+| Scene | Pictures per second, 1.1.0 | 1.2.0 | Speed of the game, 1.1.0 | 1.2.0 |
+|---|---|---|---|---|
+| Course 1-1 | about 11 | about 14 | about 55% | about 72% |
+| Course 1-2 | — | about 15 | — | about 88% |
+| Bowser's castle | about 9 | about 11 | about 30% | about 49% |
+| Map of world 1 | about 9, at times down to 2 | 6 to 9, at times down to 2 | about 75%, then 14% | 42 to 67% |
+| Credits | about 5 | about 5 | about 17% | about 24% |
 
-An Old 3DS starts with 1 step for each picture, which makes the game itself slower. So it is in
-slow motion, but it can be played: Bowser's castle has been finished on that console, through to
-the end of the credits. A world map takes about 10 seconds to load.
-
-**Version 1.2.0 is faster, but has not been measured on a console yet.** These are from a
-simulation of the Old 3DS, with sound and up to 2 steps (3 for version 1.1.0). It is about 25%
-too optimistic: for 1-1 in version 1.1.0 it says 13 where the console makes 11.
-
-| Scene (simulated) | 1.1.0 | 1.2.0 | Speed of the game, 1.2.0 |
-|---|---|---|---|
-| Course 1-1 | 13 | 21 | 94% |
-| Course 4-2 | 12 | 20 | 89% |
-| Castle in world 8 | 12 | 15 | 93% |
-| Map of world 1 | 7 | 11 | 66% |
+So it is in slow motion, but it can be played: Bowser's castle has been finished on that console,
+through to the end of the credits. A world map takes about 10 seconds to load.
 
 No figures from a real New 3DS yet. The Azahar emulator shows much higher frame rates than a
 console, because it does not count the time spent waiting for memory. The lower screen shows
@@ -214,8 +203,8 @@ The full list is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#switches-on-the-3d
 <details>
 <summary><b>Is it playable on an Old 3DS or 2DS?</b></summary>
 
-It runs, courses and bosses included, but under full speed: about 10 pictures a second in
-version 1.1.0, more in 1.2.0 ([figures](#what-works)). The console gives a program 80 MB (with more, the HOME Menu crashes) and has a
+It runs, courses and bosses included, but under full speed: 11 to 15 pictures a second in
+most courses ([figures](#what-works)). The console gives a program 80 MB (with more, the HOME Menu crashes) and has a
 third of the clock of a New one, so large textures are at half size and in 16-bit color, and
 the sound is off. An empty file `enable_audio` turns it on: the console's sound chip then
 plays the sounds by itself, without reverb. It still costs some of the frame rate.

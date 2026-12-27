@@ -257,6 +257,7 @@ PSMTXMultVec         hle_PSMTXMultVec
 0x93437C10           wrap:pick_Opened
 0x93437D60           wrap:pick_Begin
 0x93437DA0           wrap:pick_Step
+0x800E1840           wrap:pick_Load
 0x93599020           wrap:pick_MapMake       # .. and who walks on the map
 0x935C9C80           wrap:pick_MapMake
 0x935C9CE0           wrap:pick_MapMake

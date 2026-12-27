@@ -168,7 +168,7 @@ One program. At start it looks at how much memory it got (`platform_3ds.c`, `g_o
 | `runtime/src/water.c` | the surface of water, lava and poison: only what is seen is drawn and moved, its waves in C |
 | `runtime/src/course_bg.c` | the scenery behind a course: a list of the cells in use |
 | `runtime/src/g3d_world.c` | where the joints of a model are, in C |
-| `runtime/src/pick.c` | one player: the choice of the character after "1" in the menu, and that character on the map |
+| `runtime/src/pick.c` | one player: the choice of the character after "1" in the menu, that character on the map and its voice, and the same lives, coins and power-up for all four |
 | `runtime/src/lyt_replay.c` | flat pictures (counters, score, menus) that have not changed: the same bytes again |
 | `runtime/src/menu.c`, `hud.c`, `hud_art.c` | the lower screen: the menu, the page while playing, the item in reserve; the counters on the upper one |
 | `runtime/src/credits.c` | the roll of the credits, at the pace of the game's steps |
@@ -255,6 +255,8 @@ have to exist, empty. Those marked *N* hold a number.
 | `gx_skip_all`, `gx_skip_dl`, `gx_no_submit` | leave out a part of the work, to see its cost |
 | `gx_prim_budget`, `gx_keep_nth`, `gx_min_verts`, `gx_max_verts` *N* | leave out some primitives |
 | `intro_fixed`, `autoplay` | the same input at every run |
+| `warp` *N* | straight into a course from the map: 401 is 4-1, 400 the map of world 4, 451 the boss of its tower, 855 the credits |
+| `power` *N* | with `warp`: 1 small, 2 Super, 3 Fire, 4 Mini, 5 Propeller, 6 Penguin, 7 Ice. On the PC `NSMBW_POWER` with `NSMBW_WARP` |
 
 ## Environment variables on the PC
 

@@ -33,3 +33,5 @@ uint32_t menu_order(void);                /* what was chosen there since the las
 enum { MC_TEXT, MC_TITLE, MC_BUTTON, MC_ON, MC_FOCUS, MC_NOTE };
 typedef struct { char ch[30][40]; uint8_t color[30][40]; } MenuScreen;
 int menu_draw(MenuScreen *m);
+
+void pick_share(void);                    /* pick.c: for one player, one set of lives, coins and power-up */

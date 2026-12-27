@@ -1160,7 +1160,7 @@ static void fold_const(In *in, int is_alpha)
         in->kind = IN_ONE;
 }
 
-static int is_const(const In *in) { return in->kind == IN_HALF || (in->kind == IN_SRC && in->src == GPU_CONSTANT); }
+static int is_const(const In *in) { return in->kind == IN_ONE || in->kind == IN_HALF || (in->kind == IN_SRC && in->src == GPU_CONSTANT); }
 static int is_prev(const In *in) { return in->kind == IN_SRC && in->src == GPU_PREVIOUS; }
 
 /* reduces d +/- lerp(a,b,c) to at most two PICA ops. The second op no longer
@@ -1187,6 +1187,15 @@ static int plan_channel(In a, In b, In c, In d, int sub, uint32_t bias, int room
     }
 
     int dz = d.kind == IN_ZERO;
+    if (lkind == 4 && dz && !sub && (a.kind == IN_ONE || b.kind == IN_ONE) && !is_const(&c)) {
+        /* between a colour and white (fireballs): (1 - c) + b * c, or
+         * a * (1 - c) + c, with no constant for the white. As two constants in
+         * one stage the white took the place of the colour. */
+        int from = a.kind == IN_ONE;
+        ops[0].func = GPU_MULTIPLY_ADD;
+        ops[0].s[0] = from ? b : a; ops[0].s[1] = c; ops[0].inv[1] = !from; ops[0].s[2] = c; ops[0].inv[2] = from;
+        return 1;
+    }
     if (lkind == 4 && !sub && room >= 2 && is_const(&a) && is_const(&b) && !is_const(&d) && !is_prev(&c)) {
         /* a gradient between two fixed colours (skies): one constant per PICA
          * stage, so one end of it each. The buffer colour cannot be the second

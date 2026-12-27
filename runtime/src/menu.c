@@ -173,8 +173,10 @@ void menu_step(PPCContext *c)
     /* test: NSMBW_WARP="step:world:level ...", level 0 for the world's map, 51 - 54 for its bosses, 55 the credits */
     static uint32_t step;
     static const char *t;
-    if (!step++)
+    if (!step++) {
         t = getenv("NSMBW_WARP");
+        s_power = getenv("NSMBW_POWER") ? atoi(getenv("NSMBW_POWER")) & 7 : 0;      /* k_power */
+    }
     if (t && *t) {
         unsigned at, w, l;
         if (sscanf(t, "%u:%u:%u", &at, &w, &l) == 3 && step >= at) {
@@ -191,7 +193,7 @@ void menu_step(PPCContext *c)
     /* the same with a number in "warp": 401 is 4-1, 400 the map of world 4, 451 its tower's boss, 855 the credits */
     static int to = -1, wait, after;
     if (to < 0)
-        to = rt_debug_num("warp", 0), after = rt_debug_num("warp_after", 200);
+        to = rt_debug_num("warp", 0), after = rt_debug_num("warp_after", 200), s_power = rt_debug_num("power", 0) & 7;
     if (to && in_game() && ++wait > after) {
         if (to % 100 > 50 && to % 100 <= 51 + (int)N_BOSS)
             warp_boss(to / 100 - 1, to % 100 - 51);
@@ -200,6 +202,8 @@ void menu_step(PPCContext *c)
         to = 0;
     }
 #endif
+    if (in_game())
+        pick_share();
     hud_step(c);
     uint32_t o = net_live() ? net_order() : menu_order();
     int go = o & 3, world = o >> 2 & 15, level = o >> 6 & 63, boss = o >> 12 & 15, lives = o >> 20 & 127;

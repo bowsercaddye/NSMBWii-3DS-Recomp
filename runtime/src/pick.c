@@ -11,6 +11,9 @@
  * "NowEntrantRecruit" is ours, and the "Start Game" button that comes after it
  * for several players is left out.
  *
+ * The game keeps lives, coins and power-up for each character. For one player
+ * they are the player's, whoever plays: all four have the same.
+ *
  * Two consoles that play together keep the game's own rule, where the first
  * player is Mario: the second may join on the map as one of the others. */
 #include "runtime.h"
@@ -28,6 +31,10 @@ typedef void (*orig_t)(PPCContext *c);
 #define KEYS         G(23448)
 #define SOUNDS       G(23416)
 #define P_WHO        0x80354E60u         /* the character of each player */
+#define P_POWER      0x80354E70u         /* by character: power-up, */
+#define P_MARKS      0x80354E80u         /* star and the like, */
+#define P_LIVES      0x80354E90u
+#define P_COINS      0x80354EA0u
 
 /* dScGameSetup_c */
 #define SETUP_STATE  116u
@@ -54,6 +61,7 @@ typedef void (*orig_t)(PPCContext *c);
 #define ST_EXIT      0x84C62168u
 
 /* a character there */
+#define M_REMOTE     584u                /* whose buttons turn it */
 #define ST_HOP       0x84C6DDE0u
 #define HOP_STEPS    40
 
@@ -63,6 +71,8 @@ typedef void (*orig_t)(PPCContext *c);
 
 static int s_on, s_said;
 static uint32_t s_height;               /* in front of a box, not in it */
+static uint32_t s_last;                 /* the first player when the game was saved */
+static uint32_t s_own[4][4];            /* what each one had, should the choice be taken back */
 
 static int pressed(PPCContext *c, uint32_t keys)
 {
@@ -89,6 +99,39 @@ static void sound(PPCContext *c, uint32_t id)
 
 static void show(uint32_t pane, int on) { st8(pane + 187, (uint8_t)((ld8(pane + 187) & 0xFE) | on)); }
 
+/* ---------------------------------------------- one player's things, for all */
+
+static void share(uint32_t who)
+{
+    for (uint32_t i = 0; i < 4; i++) {
+        st32(P_POWER + i * 4, ld32(P_POWER + who * 4));
+        st32(P_MARKS + i * 4, ld32(P_MARKS + who * 4));
+        st32(P_LIVES + i * 4, ld32(P_LIVES + who * 4));
+        st32(P_COINS + i * 4, ld32(P_COINS + who * 4));
+    }
+}
+
+/* every step on the map and in the courses */
+void pick_share(void)
+{
+    uint32_t info = INFO;
+    if (net_live() || (MODE & 0x10) || !info || ld32(info + 900) != 3)
+        return;
+    for (uint32_t i = 1; i < 4; i++)
+        if (ld32(info + 900 + i * 4) == 3)
+            return;
+    share(ld32(P_WHO) & 3);
+}
+
+/* a save is read into those tables, and into P_WHO */
+void pick_Load(PPCContext *c, orig_t orig)
+{
+    orig(c);
+    s_last = ld32(P_WHO) & 3;
+}
+
+/* ---------------------------------------------------------------- the choice */
+
 /* dSelectPlayer_c, choosing how many: with one, Mario's voice waits for the choice */
 void pick_Number(PPCContext *c, orig_t orig)
 {
@@ -112,10 +155,16 @@ void pick_StartMember(PPCContext *c, orig_t orig)
     uint32_t o = c->r[3], n = ld32(o + SETUP_NUMBER);
     s_on = ld8(n + 619) && ld32(n + 624) == 1 && !ld32(n + 620) && !(MODE & 0x10) && !net_live();
     if (!s_on) {
+        if (ld8(n + 619) && ld32(P_WHO))    /* saved by one player who was not Mario */
+            for (uint32_t i = 0; i < 4; i++)
+                st32(P_WHO + i * 4, i ^ (i >> 1));
         orig(c);
         return;
     }
     uint32_t info = INFO, w = ld32(o + SETUP_WINDOW);
+    for (uint32_t i = 0; i < 16; i++)
+        s_own[i / 4][i % 4] = ld32(P_POWER + i * 4);
+    share(s_last);
     for (int i = 0; i < 4; i++)
         st32(info + 900 + i * 4, i ? 0 : 3);
     st8(w + W_OPEN, 1);
@@ -130,6 +179,7 @@ void pick_Setup(PPCContext *c, orig_t orig)
     uint32_t w = c->r[3];
     for (uint32_t i = 0; i < 4; i++)     /* one that was not shown is still told to go */
         st8(ld32(w + W_MODEL + i * 4) + 617, 0);
+    st32(ld32(w + W_MODEL) + M_REMOTE, s_on ? 3 : 0);    /* the arrows do not turn Mario */
     orig(c);
     show(ld32(ld32(ld32(w + W_REMOTES) + 12) + 12), !s_on);
     if (s_on) {                          /* "Select Players", as before */
@@ -184,14 +234,12 @@ void pick_Begin(PPCContext *c, orig_t orig)
     st32(ind + 588, 2);                  /* "OK" */
     st8(ind + 569, 1);
     show(ld32(ld32(ld32(ind + 524) + 12) + 12), 0); /* the lights of a remote */
-    st8(ld32(w + W_MODEL) + 618, 1);     /* Mario hops for the first remote's "2": not yet */
     s_height = ld32(ld32(w + W_MODEL) + 604);
 }
 
 static void leave(uint32_t w)
 {
     s_on = 0;
-    st8(ld32(w + W_MODEL) + 618, 0);
     st8(ld32(w + W_ARROW) + 619, 1);
     st8(ld32(w + W_INDICATOR) + 569, 0);
 }
@@ -231,6 +279,8 @@ void pick_Step(PPCContext *c, orig_t orig)
     f_934375B0(c);                       /* back? */
     if (c->r[3]) {
         leave(w);
+        for (uint32_t i = 0; i < 16; i++)
+            st32(P_POWER + i * 4, s_own[i / 4][i % 4]);
         c->r[3] = w;
         orig(c);
         return;
@@ -289,9 +339,21 @@ void pick_Look(PPCContext *c, orig_t orig)
     orig(c);
 }
 
-/* the same with what he says there (SE_VOC_MA_CS_*; SE_VOC_LU_, _KO_ and _KO2_ have the same order) */
-uint32_t pick_voice(uint32_t id)
+/* What he says there: SE_VOC_MA_CS_*, and SE_VOC_LU_, _KO_ and _KO2_ in the
+ * same order. Part of it the game says as who he is, the rest as Mario. "Let's
+ * go!" for one player the others have only as empty sounds: it is the one for
+ * several then, louder, since that one is made for all speaking at once. */
+uint32_t pick_voice(uint32_t id, float *volume)
 {
     static const uint8_t to[4] = {0, 71, 142, 212};
-    return (id >= 805 && id <= 815) || id == 863 ? id + to[ld32(P_WHO) & 3] : id;
+    uint32_t who = ld32(P_WHO) & 3, first = to[who];
+    if (!who)
+        return id;
+    if ((id >= 805 && id <= 815) || id == 863)
+        id += first;
+    if (id == 806 + first || id == 808 + first) {       /* into a course, into a castle */
+        *volume = 124 / 127.0f;          /* as loud as his */
+        id = 807 + first;
+    }
+    return id;
 }
