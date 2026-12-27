@@ -20,12 +20,6 @@ and compiled for the console's own processor, no emulator involved.*
 > generated code, `rel_image.bin`, `.cia`/`.cxi` files) stays on your computer and
 > **must not be shared**.
 
-> [!NOTE]
-> **Version 1.2.0 is on the branch
-> [Experimental](https://github.com/bowsercaddye/NSMBWii-3DS-Recomp/tree/Experimental)**: faster on
-> the Old 3DS, a lower screen with the look of each world, the choice of the character for one
-> player, and two players over local wireless. This page is about version 1.1.0.
-
 <div align="center">
 
 | | |
@@ -65,23 +59,16 @@ The 3DS version is **one `.cia` for every model**: it sees at start which consol
 
 **How fast is it on a 3DS?**
 
-Measured on a **real Old 3DS, with sound**. Version 1.1.0 with up to 3 steps of the game for each
-picture (menu, `FPS`), version 1.2.0 with up to 2:
+Measured on a **real Old 3DS, with sound** (menu, `FPS`: up to 2 steps for each picture):
 
-| Scene | Pictures per second, 1.1.0 | 1.2.0 | Speed of the game, 1.1.0 | 1.2.0 |
-|---|---|---|---|---|
-| Course 1-1 | about 11 | about 14 | about 55% | about 72% |
-| Course 1-2 | — | about 15 | — | about 88% |
-| Bowser's castle | about 9 | about 11 | about 30% | about 49% |
-| Map of world 1 | about 9, at times down to 2 | 6 to 9, at times down to 2 | about 75%, then 14% | 42 to 67% |
-| Credits | about 5 | about 5 | about 17% | about 24% |
+| Scene | Pictures per second | Speed of the game |
+|---|---|---|
+| Course 1-1 | about 14 | about 72% |
+| Course 1-2 | about 15 | about 88% |
+| Bowser's castle | about 11 | about 49% |
+| Map of world 1 | 6 to 9 | 42 to 67% |
 
-So it is in slow motion, but it can be played: Bowser's castle has been finished on that console,
-through to the end of the credits. A world map takes about 10 seconds to load.
-
-No figures from a real New 3DS yet. The Azahar emulator shows much higher frame rates than a
-console, because it does not count the time spent waiting for memory. The lower screen shows
-the frame rate while you play.
+It is in slow motion, but it can be played through to the end. No figures from a real New 3DS yet.
 
 Where the time goes and what comes next is in the
 [performance report](docs/3DS_PERFORMANCE_REPORT.md).
@@ -209,11 +196,9 @@ The full list is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#switches-on-the-3d
 <details>
 <summary><b>Is it playable on an Old 3DS or 2DS?</b></summary>
 
-It runs, courses and bosses included, but under full speed: 11 to 15 pictures a second in
-most courses ([figures](#what-works)). The console gives a program 80 MB (with more, the HOME Menu crashes) and has a
-third of the clock of a New one, so large textures are at half size and in 16-bit color, and
-the sound is off. An empty file `enable_audio` turns it on: the console's sound chip then
-plays the sounds by itself, without reverb. It still costs some of the frame rate.
+It runs, courses and bosses included, but in slow motion ([figures](#what-works)). Large
+textures are at half size and the sound is off; an empty file `enable_audio` turns it on, at
+some cost in speed.
 </details>
 
 <details>
