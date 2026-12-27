@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/images/hero.webp" alt="Three 3DS consoles with New Super Mario Bros. Wii running on both screens">
+<img src="docs/images/hero.webp" alt="Three Nintendo 3DS consoles, blue, red and black, with New Super Mario Bros. Wii on both screens">
 
 # NSMBWii-3DS-Recomp
 
@@ -305,6 +305,9 @@ GPU), audio, disc, saves, Wii Remote. Technical details are in
   that make the recompiled code faster: parameters and results in real registers, one
   register for the guest's state, native code for what a course asks all the time and for
   collisions, and coins drawn once. They are written anew here, no code was taken over.
+- The consoles in the picture at the top: [Consola Nintendo 3ds](https://sketchfab.com/3d-models/consola-nintendo-3ds-23aa4c4a0e6242a6becd8ba261536fae)
+  by [38 grados](https://sketchfab.com/somos.alta), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/),
+  with other colours, buttons and screens.
 
 -claude codex has nothing on cc
 
