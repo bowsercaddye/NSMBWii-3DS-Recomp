@@ -2,7 +2,17 @@
  * makes a network of two places, the other looks for it. Before the game
  * starts the guest asks for the host's save piece by piece; from then on only
  * net.c's step packets travel. Every packet can get lost: whoever waits for an
- * answer asks again. */
+ * answer asks again.
+ *
+ * Every call to the wireless service waits for a thread of the system on core 1,
+ * which the graphics thread leaves little of. On two Old 3DS a step with three
+ * of them was some 30 ms longer than for one player, and the game stood still
+ * meanwhile. In the game a thread of its own makes them, and the game only leaves
+ * and finds its packets in memory.
+ *
+ *   net_loop   this many ms for a call, and every packet comes back as the other
+ *              player's: the first player's side on one console, for tests
+ */
 #ifdef __3DS__
 #include <3ds.h>
 #include <malloc.h>
@@ -41,9 +51,22 @@ static const char *const k_files[] = {"wiimj2d.sav", "banner.bin", "reserve.txt"
 #define FILE_MAX 65536u
 
 static udsBindContext s_bind;
-static int s_up, s_connected, s_bye;
-static uint8_t s_early[256];         /* the host's first step can come before its GO */
-static uint32_t s_early_len;
+static int s_up, s_connected;
+static volatile int s_bye;
+
+typedef struct { uint32_t len; uint8_t data[NET_PACKET]; } Packet;
+#define QUEUE 16                     /* the newest has all that is needed: a full queue drops the oldest */
+static LightLock s_lock = 1;         /* unlocked */
+static Packet s_leaving, s_come[QUEUE];
+static uint32_t s_come_first, s_come_count;
+static volatile int s_thread;        /* 1: it has the link, 2: it is to end */
+static volatile int s_alive = 1;
+static Handle s_wake;                /* a packet to send */
+static volatile uint32_t s_calls[2], s_call_us[2];   /* sent, asked for one */
+
+static int s_loop;                   /* net_loop */
+static Packet s_looped[QUEUE];
+static uint32_t s_loop_in, s_loop_out;
 
 /* ------------------------------------------------------------ the screen */
 
@@ -99,11 +122,20 @@ static void link_down(void)
     s_up = s_connected = 0;
 }
 
-int net_link_send(const void *p, uint32_t n)
+static int push(const void *p, uint32_t n)
 {
     if (!s_connected)
         return -1;
+    uint64_t t0 = plat_time_us();
     Result r = udsSendTo(g_net == NET_HOST ? 2 : UDS_HOST_NETWORKNODEID, CHANNEL, UDS_SENDFLAG_Default, p, n);
+    if (s_loop) {
+        svcSleepThread(s_loop * 1000000LL);
+        Packet *l = &s_looped[s_loop_in++ % QUEUE];
+        memcpy(l->data, p, l->len = n < NET_PACKET ? n : NET_PACKET);
+        r = 0;
+    }
+    s_calls[0]++;
+    s_call_us[0] += (uint32_t)(plat_time_us() - t0);
     return R_FAILED(r) ? -1 : (int)n;
 }
 
@@ -111,60 +143,181 @@ static int pull(void *p, uint32_t n)
 {
     size_t got = 0;
     u16 from = 0;
-    if (!s_connected || R_FAILED(udsPullPacket(&s_bind, p, n, &got, &from)))
+    if (!s_connected)
         return 0;
-    return (int)got;
+    uint64_t t0 = plat_time_us();
+    Result r = udsPullPacket(&s_bind, p, n, &got, &from);
+    if (s_loop) {
+        svcSleepThread(s_loop * 1000000LL);
+        r = got = 0;
+        if (s_loop_out != s_loop_in) {
+            const Packet *l = &s_looped[s_loop_out++ % QUEUE];
+            memcpy(p, l->data, got = l->len);
+        }
+    }
+    s_calls[1]++;
+    s_call_us[1] += (uint32_t)(plat_time_us() - t0);
+    return R_FAILED(r) ? 0 : (int)got;
 }
 
-/* in the game: step packets only */
-int net_link_recv(void *p, uint32_t n)
+/* a step packet for the game */
+static void keep(const void *p, uint32_t n)
+{
+    LightLock_Lock(&s_lock);
+    if (s_come_count == QUEUE) {
+        s_come_first++;
+        s_come_count--;
+    }
+    Packet *k = &s_come[(s_come_first + s_come_count++) % QUEUE];
+    memcpy(k->data, p, k->len = n < NET_PACKET ? n : NET_PACKET);
+    LightLock_Unlock(&s_lock);
+}
+
+/* all that has come. 0: nothing */
+static int pull_all(void)
 {
     static uint32_t buf[(sizeof(Msg) + 3) / 4];
-    if (s_early_len) {
-        uint32_t k = s_early_len < n ? s_early_len : n;
-        memcpy(p, s_early, k);
-        s_early_len = 0;
-        return (int)k;
-    }
-    for (;;) {
-        int got = pull(buf, sizeof buf);
-        if (got <= 0)
-            return 0;
-        if (got >= (int)MSG_HEAD && buf[0] == MSG_MAGIC) {
-            const Msg *m = (const Msg *)buf;
-            if (m->type == MSG_BYE)
-                s_bye = 1;
-            else if (m->type == MSG_READY && g_net == NET_HOST) {   /* GO got lost */
-                Msg go = {.magic = MSG_MAGIC, .type = MSG_GO};
-                net_link_send(&go, MSG_HEAD);
-            }
-            continue;
+    int any = 0;
+    for (int got; (got = pull(buf, sizeof buf)) > 0; any = 1) {
+        const Msg *m = (const Msg *)buf;
+        if (got < (int)MSG_HEAD || m->magic != MSG_MAGIC) {
+            keep(buf, (uint32_t)got);
+        } else if (m->type == MSG_BYE) {
+            s_bye = 1;
+        } else if (m->type == MSG_READY && g_net == NET_HOST) {     /* GO got lost */
+            Msg go = {.magic = MSG_MAGIC, .type = MSG_GO};
+            push(&go, MSG_HEAD);
         }
-        memcpy(p, buf, (uint32_t)got < n ? (uint32_t)got : n);
-        return got;
     }
+    return any;
+}
+
+static int both_there(void)
+{
+    udsConnectionStatus st;
+    return s_loop || R_FAILED(udsGetConnectionStatus(&st)) || (st.node_bitmask & 3) == 3;
+}
+
+static void link_thread(void *arg)
+{
+    (void)arg;
+    Handle h[2] = {s_wake, s_bind.event};
+    uint32_t poll_us = s_loop ? 1000 : 25000;
+    uint64_t heard = plat_time_us(), asked = heard, pulled = heard;
+    while (s_thread == 1) {
+        s32 which = -1;
+        svcWaitSynchronizationN(&which, h, 2, false, poll_us * 1000LL);
+        Packet out;
+        LightLock_Lock(&s_lock);
+        out.len = s_leaving.len;
+        memcpy(out.data, s_leaving.data, out.len);
+        s_leaving.len = 0;
+        LightLock_Unlock(&s_lock);
+        if (out.len)
+            push(out.data, out.len);
+        uint64_t now = plat_time_us();
+        /* the event says that something came; without it a look now and then */
+        if (which == 1 || !svcWaitSynchronization(s_bind.event, 0) || now - pulled > poll_us) {
+            svcClearEvent(s_bind.event);
+            int any = pull_all();
+            pulled = plat_time_us();
+            if (any)
+                heard = pulled;
+        }
+        if (now - heard > 100000 && now - asked > 100000) {
+            asked = now;
+            s_alive = both_there();
+        }
+    }
+    s_thread = 0;
+}
+
+static void thread_start(void)
+{
+    s_thread = 1;
+    if (R_FAILED(svcCreateEvent(&s_wake, RESET_ONESHOT)) || plat_service_thread_start(link_thread, NULL, 16 * 1024)) {
+        rt_log("[net] no thread for the wireless: the game makes its calls");
+        s_thread = 0;
+    }
+}
+
+static void thread_end(void)
+{
+    if (!s_thread)
+        return;
+    s_thread = 2;
+    svcSignalEvent(s_wake);
+}
+
+/* ------------------------------------------------------- the game's side */
+
+int net_link_send(const void *p, uint32_t n)
+{
+    if (!s_thread)
+        return push(p, n);
+    if (n > NET_PACKET)
+        return -1;
+    LightLock_Lock(&s_lock);
+    memcpy(s_leaving.data, p, n);
+    s_leaving.len = n;
+    LightLock_Unlock(&s_lock);
+    svcSignalEvent(s_wake);
+    return (int)n;
+}
+
+int net_link_recv(void *p, uint32_t n)
+{
+    int got = 0;
+    if (!s_thread && !s_come_count)
+        pull_all();
+    LightLock_Lock(&s_lock);
+    if (s_come_count) {
+        const Packet *k = &s_come[s_come_first++ % QUEUE];
+        s_come_count--;
+        memcpy(p, k->data, k->len < n ? k->len : n);
+        got = (int)k->len;
+    }
+    LightLock_Unlock(&s_lock);
+    return got;
 }
 
 int net_link_alive(void)
 {
-    udsConnectionStatus st;
     if (s_bye || !s_connected)
         return 0;
-    return R_FAILED(udsGetConnectionStatus(&st)) || (st.node_bitmask & 3) == 3;
+    return s_thread ? s_alive : both_there();
 }
 
 void net_link_lost(void)
 {
+    thread_end();
     aptSetHomeAllowed(true);
     aptSetSleepAllowed(true);
 }
 
+void net_link_stats(char *out, uint32_t n)
+{
+    static uint32_t calls[2], us[2];
+    uint32_t c[2], u[2];
+    for (int i = 0; i < 2; i++) {
+        c[i] = s_calls[i] - calls[i];
+        u[i] = s_call_us[i] - us[i];
+        calls[i] += c[i];
+        us[i] += u[i];
+    }
+    snprintf(out, n, "%lu packets sent, %.1f ms each; asked for one %lu times, %.1f ms each", (unsigned long)c[0],
+             c[0] ? u[0] / 1000.0 / c[0] : 0, (unsigned long)c[1], c[1] ? u[1] / 1000.0 / c[1] : 0);
+}
+
 void net_shutdown(void)
 {
+    thread_end();
+    for (int i = 0; i < 100 && s_thread; i++)
+        svcSleepThread(5000000);
     if (s_connected) {
         Msg m = {.magic = MSG_MAGIC, .type = MSG_BYE};
         for (int i = 0; i < 5; i++) {
-            net_link_send(&m, MSG_HEAD);
+            push(&m, MSG_HEAD);
             svcSleepThread(4000000);
         }
     }
@@ -261,7 +414,7 @@ static int host(void)
                 continue;
             if (s_in.type == MSG_READY) {
                 s_out = (Msg){.magic = MSG_MAGIC, .type = MSG_GO};
-                net_link_send(&s_out, MSG_HEAD);
+                push(&s_out, MSG_HEAD);
                 net_set_seed(seed);
                 free_files();
                 return 1;
@@ -280,7 +433,7 @@ static int host(void)
             s_out.len = s_in.off >= have ? 0 : have - s_in.off < PIECE ? (uint16_t)(have - s_in.off) : PIECE;
             memcpy(s_out.data, s_file[s_in.file] ? s_file[s_in.file] + (s_out.len ? s_in.off : 0) : s_out.data,
                    s_out.len);
-            net_link_send(&s_out, MSG_HEAD + s_out.len);
+            push(&s_out, MSG_HEAD + s_out.len);
         }
     }
 }
@@ -341,7 +494,7 @@ static int join(void)
         do {
             if (ask) {
                 s_out = (Msg){.magic = MSG_MAGIC, .type = ready ? MSG_READY : MSG_ASK, .file = (uint8_t)file, .off = off};
-                net_link_send(&s_out, MSG_HEAD);
+                push(&s_out, MSG_HEAD);
                 asked = now;
                 ask = 0;
                 svcSleepThread(1500000);
@@ -351,10 +504,8 @@ static int join(void)
                 break;
             heard = now;
             if (ready && (s_in.magic != MSG_MAGIC || (got >= (int)MSG_HEAD && s_in.type == MSG_GO))) {
-                if (s_in.magic != MSG_MAGIC && got <= (int)sizeof s_early) {
-                    memcpy(s_early, &s_in, (size_t)got);
-                    s_early_len = (uint32_t)got;
-                }
+                if (s_in.magic != MSG_MAGIC)     /* its first step can come before its GO */
+                    keep(&s_in, (uint32_t)got);
                 net_set_seed(seed);
                 free_files();
                 return 1;
@@ -424,6 +575,16 @@ void net_menu(void)
         g_net = NET_TEST;
         return;
     }
+    if ((s_loop = rt_debug_num("net_loop", 0)) > 0) {
+        udsNetworkStruct net;
+        g_net = NET_HOST;
+        udsGenerateDefaultNetworkStruct(&net, COMM_ID, 0, 2);
+        if (!link_up() || R_FAILED(udsCreateNetwork(&net, k_pass, sizeof k_pass, &s_bind, CHANNEL, UDS_DEFAULT_RECVBUFSIZE)))
+            rt_fatal("net_loop: no network");
+        s_connected = 1;
+        thread_start();
+        return;
+    }
     int want = choose();
     if (want != NET_OFF) {
         g_net = want;                    /* the save folder and the link go by it */
@@ -438,6 +599,7 @@ void net_menu(void)
             g_net = NET_OFF;
         } else {
             rt_log("[net] both are ready: %s", want == NET_HOST ? "first player" : "second player");
+            thread_start();
             aptSetHomeAllowed(false);    /* the other console would only wait */
             aptSetSleepAllowed(false);
         }

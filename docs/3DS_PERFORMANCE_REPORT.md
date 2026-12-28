@@ -550,3 +550,36 @@ for it); setting up the 3D materials takes 7% of the game's core in a course.
 - For the generated code, see the [lifter tools](../tools/lifter/README.md).
 - A frame rate says nothing about the picture: look at the map and at a course after
   every change to the renderer. The missing grass was in a version that had measured well.
+
+## 28 December 2026
+
+### Two players on two consoles
+
+The first log of two real Old 3DS playing together (1.2.3, the first player's side): 4800 steps in
+step, 0.0 - 0.9 ms a step waiting for the other console, and the two games never parted. But 3.3
+pictures a second in 1-1, with the game at 33% of its speed.
+
+| 1-1, a real Old 3DS, averages | one player (1.2.0) | two players (1.2.3) |
+|---|---|---|
+| pictures a second, speed | 14.1, 72% | 3.3, 33% |
+| a step of the game | 4.5 ms | 37.0 ms |
+| what a picture needs of the game's core | 21.9 ms | 20.7 ms |
+| waiting for the display, a picture | 4.7 ms | 30.1 ms |
+
+So every step, and the wait for the display that has one in it, was 25 - 32 ms longer, also on
+screens with next to nothing on them. That fits the calls to the wireless service, three in each
+step: one to send and two to ask for packets. The thread that answers them shares core 1 with the
+graphics thread, and the game's own thread stood still until it did.
+
+- **A thread of its own** (`net_3ds.c`) makes the calls. The game leaves its packet in memory and
+  finds the other one's there. While a call lasts, newer packets take the place of the one waiting.
+- **Half the packets**: one for every two steps. Each has the buttons of the last twelve steps, and a
+  button counts five steps after it was pressed. While waiting, a packet goes out every 20 ms
+  instead of every 8.
+- **The picture rate** both agree on goes down to 20 (or what the menu says for more than three
+  steps a picture), not to 10. In a course that is too much, the game slows down as it does for one
+  player.
+
+Checked in Azahar with calls made 9 ms long (`net_loop` = 9, one console that gets its own packets
+back): the game's thread spends 0.01 ms a step on the wireless instead of 22.9. What two consoles
+gain from it is not measured yet; the log now says how long the calls take.

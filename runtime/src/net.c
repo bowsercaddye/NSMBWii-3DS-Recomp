@@ -43,7 +43,8 @@
 #define HIST 64
 #define SENT 12                      /* steps in a packet: at least 2 * DELAY + 1 */
 #define LOST_US 25000000             /* a slow card can take a while over a course */
-#define RESEND_US 8000
+#define RESEND_US 20000
+#define SEND_EVERY 2                 /* steps: a packet has SENT of them, and DELAY is time enough */
 
 #define SD_RND_GAME (-22332)         /* dGameCom's random state; small data, off r13 */
 #define SD_RND_LIB  (-21232)
@@ -65,6 +66,7 @@ typedef struct {
     uint32_t print_step, print;
     Turn turn[SENT];
 } StepPacket;
+_Static_assert(sizeof(StepPacket) <= NET_PACKET, "a step packet has to fit");
 #define STEP_MAGIC 0x4E534D31u
 
 static Turn s_mine[HIST], s_theirs[HIST];
@@ -212,7 +214,8 @@ void net_sound_playing(PPCContext *c, void (*orig)(PPCContext *))
 
 uint32_t net_step_begin(PPCContext *c)
 {
-    uint64_t took = 0;
+    static uint64_t own_us;
+    uint64_t took = 0, begin = plat_time_us();
     if (!g_net)
         return 0;
     Turn t = {0};
@@ -240,9 +243,11 @@ uint32_t net_step_begin(PPCContext *c)
         return 0;
     }
     if (!s_lost) {
-        send_turns();
+        if (s_step % SEND_EVERY == 0)
+            send_turns();
         receive_turns();
         uint64_t t0 = plat_time_us(), sent = t0;
+        own_us += t0 - begin;
         while (s_have <= s_step) {
             wait_a_little(c, 300);
             receive_turns();
@@ -264,6 +269,10 @@ uint32_t net_step_begin(PPCContext *c)
         if (s_step % 600 == 599) {
             rt_log("[net] step %lu: waited %.1f ms a step for the other console, %lu times over 2 ms; %d pictures a second here, %d for both%s",
                    (unsigned long)s_step, s_wait_us / 600000.0, (unsigned long)s_waits, pace_wish(), net_rate(), s_parted ? ", PARTED" : "");
+            char link[128];
+            net_link_stats(link, sizeof link);
+            rt_log("[net] wireless: %s; the game's own thread %.2f ms a step", link, own_us / 600000.0);
+            own_us = 0;
             s_wait_us = 0;
             s_waits = 0;
         }
@@ -414,5 +423,6 @@ int net_link_send(const void *p, uint32_t n) { (void)p; (void)n; return -1; }
 int net_link_recv(void *p, uint32_t n) { (void)p; (void)n; return 0; }
 int net_link_alive(void) { return 0; }
 void net_link_lost(void) {}
+void net_link_stats(char *out, uint32_t n) { snprintf(out, n, "none"); }
 void net_shutdown(void) {}
 #endif
