@@ -9,7 +9,7 @@
 No emulator: the game's PowerPC code is translated to C ahead of time
 and compiled for the console's own processor.
 
-![Version](https://img.shields.io/badge/version-1.2.3-2f7fd6?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-1.2.4-2f7fd6?style=for-the-badge)
 ![3DS](https://img.shields.io/badge/3DS-in%20progress-d8262f?style=for-the-badge&logo=nintendo3ds&logoColor=white)
 ![Windows](https://img.shields.io/badge/Windows-playable-3aa84a?style=for-the-badge)
 
@@ -199,8 +199,8 @@ other Luigi, each on its own screen.
 - The files `map_anim` and `aspect_4_3` have to be the same on both.
 - HOME and sleep are off while connected; START + SELECT quits. The other console then
   plays on alone.
-- Tested with two emulators in one room (two New 3DS, and a New with an Old one), not yet
-  on two real consoles.
+- It runs on two real Old 3DS. Install the newest version on both: an older one on either side
+  slows both down.
 
 </details>
 

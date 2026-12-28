@@ -116,14 +116,17 @@ static void pacing(void)
 
 /* Two consoles draw after the same steps (net.c). Each says how many pictures a
  * second it can do: fewer when the steps come late, more when there is time
- * left over. The lower number counts for both. */
+ * left over. The lower number counts for both. It does not go below one picture
+ * in three steps, or in as many as the menu says: a slow course is slower then,
+ * as it is for one player, and does not jump. */
 static int s_wish;
 
 int pace_wish(void) { return s_wish; }
 
 static void pace_note(int late, uint32_t spare_us)
 {
-    enum { WINDOW = 40, LEAST = 10 };
+    enum { WINDOW = 40 };
+    int least = 60 / (g_opt_steps > 3 ? g_opt_steps : 3);
     static int n, lates, rest;
     static uint32_t spare;
     if (!s_wish)
@@ -142,8 +145,9 @@ static void pace_note(int late, uint32_t spare_us)
     } else if (!lates && spare > WINDOW * STEP_US / 9) {
         s_wish += s_wish < 30 ? 2 : 4;
     }
+    s_wish = s_wish < least ? least : s_wish;
     s_wish = s_wish > s_limit ? s_limit : s_wish;
-    s_wish = s_wish < LEAST ? LEAST : s_wish;
+    s_wish = s_wish < 10 ? 10 : s_wish;          /* net_rate() has no less */
     n = lates = 0;
     spare = 0;
 }
