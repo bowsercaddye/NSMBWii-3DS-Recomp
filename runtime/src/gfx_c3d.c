@@ -148,10 +148,9 @@ static C3D_RenderTarget *s_efb_rt, *s_screen;
  * column of the picture, from the bottom up, like the screen's.
  *
  * The picture has the screen's own size there and goes to the screen without
- * being drawn once more. On the consoles the pixels are what the GPU spends its
- * time on: 26 ms for a course at 0.75 (480x342 for the picture, and then the
- * whole screen again), of which 21 went with the pixels. "Fine" in the menu
- * brings that size back.
+ * being drawn once more. On an Old 3DS the GPU takes as long for it as it did at
+ * 0.75 (480x342, and then the whole screen again), 28 ms for 1-1: its time does
+ * not go with the pixels. "Fine" in the menu brings that size back.
  *
  * Below the picture, from row s_rows on, the game draws the little textures it
  * copies out of the EFB (coins, moving tiles), while the picture above is being
