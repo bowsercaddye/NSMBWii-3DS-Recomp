@@ -1129,6 +1129,8 @@ static void swap_at_retrace(void)
 {
     extern uint64_t hw_next_retrace_us(void);
     static uint64_t last_slot;
+    if (getenv("NSMBW_FAKE_CLOCK"))      /* no time passes while the game waits for this thread */
+        return;
     uint64_t next = hw_next_retrace_us(), slot = next - 16683;
     uint64_t t = plat_time_us();
     if (t - rt_guest_to_real_us(slot) > SWAP_GRACE_US || slot <= last_slot)

@@ -125,6 +125,17 @@ From cheapest to dearest, a primitive takes the first of these that can draw it:
 The guest tells which memory it writes (cache flushes, DMA, disc reads), and textures and
 models are read again only when something wrote near them.
 
+**The picture** is drawn at the top screen's own size (400x240), on its side, and the display
+hardware copies it to the screen (`EfbMap` in `gfx_c3d.c`). Below it is a strip for the small textures
+the game draws and copies out of the EFB. `fine=1` in `options.txt`, "Smoother, slower" in the menu,
+draws it at 480x342 and scales it down.
+
+**Recorded scenes**: a build with `make GXCAP=1` writes the graphics commands of a scene into
+`gxcap.bin` when the file `gxcap` holds its course (402 for 4-2, 140 for the map of world 1;
+`gxcap_after` *N*: so many pictures into it), and with
+`gxreplay` plays that file without the game (`gx_capture.c`): the same scene for two versions of the
+renderer, to compare their time and their pictures. The recordings hold data of the game: do not share them.
+
 **Rule: never drop anything silently.** On an Old 3DS the heap soon has no large block
 left, so every `malloc` in this path needs a way to go on in smaller pieces, and a line in
 the log. The grass of world 1 went missing twice because of an allocation that failed
@@ -183,6 +194,7 @@ One program. At start it looks at how much memory it got (`platform_3ds.c`, `g_o
 | `runtime/src/map_still.c` | the scenery that stands still on the 3DS |
 | `runtime/src/hw.c` | hardware registers: PI, VI, PE/CP, AI, EXI, the GX FIFO and its thread |
 | `runtime/src/gx.c` | GX command processor: registers, display lists, EFB copies |
+| `runtime/src/gx_capture.c` | recorded scenes, to test the renderer without the game (`GXCAP=1`) |
 | `runtime/src/gx_vertex.c` | vertex loader; transforms, lighting and texgen on the CPU |
 | `runtime/src/gx_texture.c` | GX texture decoding (all formats) with a cache |
 | `runtime/src/gfx_c3d.c` | 3DS renderer: TEV → 6 PICA combiners, batching, model cache |

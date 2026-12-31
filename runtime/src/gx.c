@@ -440,7 +440,10 @@ static const uint8_t *parse_whole(const uint8_t *p, const uint8_t *end)
                     while (lim - p >= 4 && !RD(uint32_t, p))
                         p += 4;
             } else {
-                p += execute(p, (uint32_t)(end - p));
+                uint32_t k = execute(p, (uint32_t)(end - p));
+                if (!k)
+                    return p;
+                p += k;
             }
         }
         if (p == end)

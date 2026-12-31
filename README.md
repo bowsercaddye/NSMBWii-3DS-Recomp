@@ -9,7 +9,7 @@
 No emulator: the game's PowerPC code is translated to C ahead of time
 and compiled for the console's own processor.
 
-![Version](https://img.shields.io/badge/version-1.2.4-2f7fd6?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-1.2.5-2f7fd6?style=for-the-badge)
 ![3DS](https://img.shields.io/badge/3DS-in%20progress-d8262f?style=for-the-badge&logo=nintendo3ds&logoColor=white)
 ![Windows](https://img.shields.io/badge/Windows-playable-3aa84a?style=for-the-badge)
 
@@ -166,7 +166,7 @@ The Wii Remote is held sideways, as the game expects.
 | A on the world map ("View Map") | `A` | X |
 | + (pause) | `Enter` | START |
 | − | `Backspace` | SELECT (short press) |
-| Menu: frame rate limit, courses, bosses, lives, volume, mono or stereo, counters (`UI`) | | hold SELECT |
+| Menu: frame rate limit, courses, bosses, lives, volume, mono or stereo, counters and picture (`UI`) | | hold SELECT |
 | Let the item in reserve fall | | touch it on the lower screen |
 | A / B (menus) | `A` / `B` | — |
 | Quit | close the window | START + SELECT |

@@ -1,7 +1,7 @@
 # 3DS performance report
 
 How fast the 3DS build runs, where the time goes, what was done about it, what was tried
-and does not work, and what is left. State of **2026-12-24**. The day-by-day notes this
+and does not work, and what is left. State of **2026-12-31**. The day-by-day notes this
 replaces are in the git history of this file.
 
 **Contents**
@@ -83,8 +83,9 @@ Before, the game sat still until its picture was drawn; now it goes on with the 
 at most one ahead. **Graphics is still the limit there in Azahar.** On a console the game's
 code suffers more from the small caches than graphics does, so the two should be closer.
 
-The GPU itself is nearly idle (under 1 ms of drawing per frame in Azahar): the cost is the
-CPU work of feeding it. Lowering the resolution would not help. The game's own time is
+Azahar shows the GPU as nearly idle, but it does not count the GPU's time. On a real Old 3DS
+drawing takes about 26 ms a picture, most of it for pixels: see
+[31 December](#31-december-2026). The game's own time is
 spread over thousands of small functions with no hot spot.
 
 ## 4. What made it faster
@@ -228,7 +229,6 @@ waits for one to end.
 | `-O3`, `-fno-trapping-math`, `-fno-math-errno`, `-fno-signed-zeros`, `-fipa-pta`, a branch hint on `rt_poll` | identical code |
 | `-funroll-loops` | more instructions |
 | removing the profiling timestamps | 5 times *slower* in Azahar, which switches threads there |
-| rendering at a lower resolution | the GPU is waiting already |
 | doing the last CPU vertex transforms on the GPU | taking 4,646 primitives a frame to zero gave 1.0 → 1.1 fps |
 | a 4 MB model cache on the Old 3DS | coloured noise over the scene from the world map on, cause unknown; 3.5 MB is clean in every scene tried |
 | 96 MB of memory on the Old 3DS | the HOME Menu crashes and takes the console with it; no emulator shows it |
@@ -409,8 +409,7 @@ byte. The ground in one piece was slower than the game's own way until `gx_fifo_
 wrote what fits and went on.
 
 What was looked at in SonWauWau's port and brings nothing here: other compiler flags
-(`-fno-tree-pre`, `-fno-gcse`, no unwind tables: less than 0.1% of the code); shorter shaders and a
-lower resolution (the GPU waits for the processor, not the other way round); five screen buffers
+(`-fno-tree-pre`, `-fno-gcse`, no unwind tables: less than 0.1% of the code); shorter shaders; five screen buffers
 (the renderer never waits for the display).
 
 ### Three mistakes, and loading
@@ -583,3 +582,51 @@ graphics thread, and the game's own thread stood still until it did.
 Checked in Azahar with calls made 9 ms long (`net_loop` = 9, one console that gets its own packets
 back): the game's thread spends 0.01 ms a step on the wireless instead of 22.9. What two consoles
 gain from it is not measured yet; the log now says how long the calls take.
+
+## 31 December 2026
+
+### The picture at the screen's own size, and less work for the graphics thread
+
+A console's log (1.2.0, Old 3DS) says what no emulator does: the GPU needs a median of 26.3 ms a
+picture, and about 5 ms with next to nothing on it. The other 21 go with the pixels. The picture was
+drawn at 480x342, and then the whole screen once more to scale it down.
+
+- **The picture has the screen's own size** (400x240), lies on its side as the screen's memory has it,
+  and the display hardware copies it there. 96,000 pixels a picture instead of 260,000, not counting
+  what is drawn over. Edges are less smooth; the menu's UI page has "Smoother, slower" for the size before.
+- **The command parser** (`gx.c`) works through whole commands where they lie, and compares register
+  writes with what is there already before it does anything.
+- **The setup for reading vertices** (`gx_vertex.c`) is kept for each format instead of made for each draw.
+- **Draws and shader constants** are written into the command buffer directly (`tl_draw`, `unifs` in
+  `gfx_c3d.c`): citro3d needed 4,000 instructions for each. It still does the first draw into each
+  target, and all of the state.
+- **Display lists** are hashed again only near memory that was written, and all of them every 128
+  frames instead of every 32.
+
+The graphics thread alone, playing back recorded scenes in a simulator with an Old 3DS's caches
+(ms a picture; the simulator does not count the GPU's time):
+
+| | 1.2.4 | 1.2.5 |
+|---|---|---|
+| 1-1 | 28.3 | 25.0 |
+| 4-2 | 27.4 | 21.5 |
+| 8-Castle | 30.5 | 25.0 |
+| title screen | 31.5 | 21.0 |
+
+These figures vary by about 7% from one run to the next. The map was not measured in 1.2.4; the last
+two changes together took it from 53 to 46.
+
+The whole game in the same simulator, as an Old 3DS, pictures a second: 1-1 17.6 to 19.3, 8-Castle 14.2
+to 16.4, map of world 1 11.0 to 13.4. In the courses the limit is now the game's own core, which has no
+hot spot left. **None of this has been measured on a console yet**, and the GPU's part, the largest one
+expected on a New 3DS, can only be seen there.
+
+Checked: apart from the change of size, which moves edges, the pictures of the recorded scenes are the
+same pixel for pixel after each change. The game's memory over 11,000 frames, with 1-1, 4-2 and
+8-Castle, is that of 1.2.4 but for the usual leftovers.
+
+No gain: `func_order.ld` made again from new profiles.
+
+Two traps. Floats read through a `uint32_t *` for the command buffer: the compiler dropped the writes
+before them, and the screen was black. And `compare_runs.py` could stand still for ever, in older versions
+too: with the artificial clock the drawing thread waited for a time that never came.
