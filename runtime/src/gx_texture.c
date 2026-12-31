@@ -377,7 +377,7 @@ const GXTexture *gx_get_texture_key(int unit) { return get_texture(unit, 0); }
 #ifdef __3DS__
 /* The sheet a course's blocks are on is 2 MiB, and a corner of it is rewritten
  * every frame for the coins and question blocks. So large textures are hashed
- * by the page: only those written to are read again, and each every 32nd
+ * by the page: only those written to are read again, and each every 128th
  * frame, should a write ever go unannounced. */
 #define PART (1u << WR_SHIFT)
 #define PARTS_MAX 520
@@ -390,7 +390,7 @@ static uint32_t hash_parts(const Entry *e, uint32_t addr, const uint8_t *src, ui
     int have = e && e->part && e->nparts == s_nparts;
     for (uint32_t i = 0; i < s_nparts; i++) {
         uint32_t next = (p & ~(PART - 1)) + PART, n = (next < end ? next : end) - p;
-        if (have && ((turn + i) & 31) && !wr_since(p, n, e->seen))
+        if (have && ((turn + i) & 127) && !wr_since(p, n, e->seen))
             s_parts[i] = e->part[i];
         else
             s_parts[i] = hash(src + (p - addr), n);
@@ -453,14 +453,14 @@ static const GXTexture *get_texture(int unit, int pixels)
     uint32_t seen = s_wr_gen, data;
 #ifdef __3DS__
     /* not written since: the same texels. Each texture is still read again
-     * every 32nd frame, should a write ever go unannounced. */
+     * every 128th frame, should a write ever go unannounced. */
     static int track = -1;
     if (track < 0)
         track = !rt_debug_flag("hash_textures");
     s_nparts = 0;
     if (track && !blank && size >= 4 * PART && size <= (PARTS_MAX - 2) * PART)
         data = hash_parts(e, addr, src, size);
-    else if (track && usable && !blank && ((s_frame + (uint32_t)(e - s_entries[0])) & 31) &&
+    else if (track && usable && !blank && ((s_frame + (uint32_t)(e - s_entries[0])) & 127) &&
         !wr_since(addr, size, e->seen))
         data = e->data;
     else
