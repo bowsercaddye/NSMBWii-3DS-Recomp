@@ -228,6 +228,10 @@ static int wr_range(uint32_t addr, uint32_t len, uint32_t *a, uint32_t *b)
 
 void gx_mem_written(uint32_t addr, uint32_t len)
 {
+#ifdef RT_GXCAP
+    void gxcap_written(uint32_t addr, uint32_t len);
+    gxcap_written(addr, len);
+#endif
     uint32_t a, b, g = s_wr_gen + 1;
     if (!wr_range(addr, len, &a, &b))
         return;

@@ -14,6 +14,11 @@ void rt_main(void)
 
     if (mem_init())
         rt_fatal("not enough memory");
+#ifdef RT_GXCAP
+    int gx_replay(void);
+    if (gx_replay())                     /* gx_capture.c: only the drawing, from a file */
+        return;
+#endif
 
     snprintf(path, sizeof path, "%sgame.iso", plat_asset_dir());
     if (iso_open(path))

@@ -10,12 +10,14 @@ typedef struct {
     uint32_t cp_vcd_lo, cp_vcd_hi;
     uint32_t cp_vat[3][8];
     uint32_t cp_array_base[16], cp_array_stride[16];
-    uint32_t xf_mem[0x1000];     /* matrices (0x000), normal (0x400), post (0x500), lights (0x600) */
-    float xf_memf[0x1000];       /* the same words as floats (kept in sync by xf_write) */
-    /* Bumped by xf_write whenever a word of a matrix row actually changes, so
-     * a backend can tell that a row it uploaded is stale with one compare
-     * instead of re-reading the row. One counter per 4-word row. */
-     uint32_t xf_row_gen[0x400];
+    union {
+        uint32_t xf_mem[0x1000]; /* matrices (0x000), normal (0x400), post (0x500), lights (0x600) */
+        float xf_memf[0x1000];   /* the same words as the floats they are */
+    };
+    /* Bumped whenever a word of a matrix row actually changes, so a backend
+     * can tell that a row it uploaded is stale with one compare instead of
+     * re-reading the row. One counter per 4-word row. */
+    uint32_t xf_row_gen[0x400];
     uint32_t xf_regs[0x58];      /* 0x1000..0x1057 */
     uint8_t tmem_tlut[0x80000];  /* palettes loaded with BP 0x64/0x65 */
     /* TEV registers PREV, C0-C2 (signed, /255) and konst K0-K3 (0..1), as
@@ -76,6 +78,16 @@ static inline uint32_t gx_be32(const uint8_t *p)
 #define XF_NUM_TEXGENS   0x3F
 #define XF_TEXGEN0       0x40
 #define XF_POSTMTX0      0x50
+
+/* What a draw is set up from and has been written with another value since:
+ * gx_vertex.c makes those parts of its setup again, and clears it. */
+extern uint32_t g_gx_vtx_dirty;
+#define VD_FORMAT 1u             /* what is in a vertex, and how (CP VCD, VAT) */
+#define VD_ARRAYS 2u             /* where the first 12 arrays are */
+#define VD_MTX    4u             /* the matrix indices for vertices without their own */
+#define VD_PROJ   8u             /* XF registers: projection, */
+#define VD_CHAN   16u            /* color channels, */
+#define VD_TEXGEN 32u            /* texture coordinates */
 
 static inline float gx_xf_float(uint32_t raw) { union { uint32_t u; float f; } c = {raw}; return c.f; }
 

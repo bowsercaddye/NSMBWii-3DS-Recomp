@@ -1,11 +1,13 @@
 /* 3DS render backend (citro3d / PICA200).
  *
- * The EFB is a 512x512 RGBA8 render-target texture: EFB pixel (ex, ey) maps to
- * RT pixel (ex*0.75, (528-ey)*0.75), y up. Vertices come transformed from
- * gx_vertex.c and are mapped to that space on the CPU; GX depth d (0 near)
- * becomes z_ndc = d - 1, so the PICA's reversed depth stores 1 - d.
- * A copy to XFB draws the EFB onto the top screen; copies to textures render
- * the EFB region into a GPU texture registered under the destination address.
+ * The EFB is a 512x512 RGBA8 render-target texture in which the picture lies
+ * on its side, as the top screen's memory has it, and at the size it has there
+ * (EfbMap). Vertices come transformed from gx_vertex.c and are mapped to that
+ * space on the CPU; GX depth d (0 near) becomes z_ndc = d - 1, so the PICA's
+ * reversed depth stores 1 - d.
+ * A copy to XFB is a transfer of the EFB to the top screen; copies to textures
+ * render the EFB region into a GPU texture registered under the destination
+ * address.
  * The TEV is translated to the 6 PICA combiner stages (approximate where the
  * PICA has no equivalent). */
 #ifdef __3DS__
@@ -19,6 +21,7 @@
 #include "guest_ram.h"
 #include "platform.h"
 #include "gx_state.h"
+#include "menu.h"
 #include "net.h"
 #include "vshader_shbin.h"
 #include "vshader_tl_shbin.h"
@@ -26,12 +29,8 @@
 #define EFB_W 640
 #define EFB_H 528
 #define RT_SIZE 512
-/* Pixels the GPU fills per frame. Dropping this was measured three times and
- * is worth nothing: 0.75 (480x396), 0.5 (320x264) and 0.265 (170x140) all ran
- * within noise of each other, because the GPU spends under 1 ms a frame
- * rasterising -- the frame time is CPU work. Keep it at 0.75, where the EFB
- * still covers the 400x240 screen without upscaling. */
-#define RT_SCALE 0.75f
+#define SCREEN_W 400
+#define SCREEN_H 240
 
 /* Slots are CVert-sized; a GPU-transform vertex is a 68-byte TLVert, so it
  * takes ceil(68/56) of them -- 1.21 slots each. The heaviest measured scene
@@ -101,6 +100,39 @@ static void use_program(int tl)
 }
 static C3D_Tex s_efb_tex;
 static C3D_RenderTarget *s_efb_rt, *s_screen;
+
+/* Where the EFB's pixels are in the target: (ex, ey) at x = top - ey * ky,
+ * y = RT_SIZE - ex * kx, so that the target's memory begins with the left
+ * column of the picture, from the bottom up, like the screen's.
+ *
+ * The picture has the screen's own size there and goes to the screen without
+ * being drawn once more. On the consoles the pixels are what the GPU spends its
+ * time on: 26 ms for a course at 0.75 (480x342 for the picture, and then the
+ * whole screen again), of which 21 went with the pixels. "Fine" in the menu
+ * brings that size back.
+ *
+ * Below the picture, from row s_rows on, the game draws the little textures it
+ * copies out of the EFB (coins, moving tiles), while the picture above is being
+ * made. They have a scale of their own, as fine as there is room for. */
+typedef struct { float kx, ky, top; } EfbMap;
+static EfbMap s_map[2];                       /* the picture; the strip below it */
+static int s_xfb_w = EFB_W, s_xfb_h = 456;    /* size of the last picture shown */
+static int s_cols, s_rows, s_fine;            /* and what s_map was made for */
+
+static void efb_maps(void)
+{
+    s_cols = s_xfb_w;
+    s_rows = s_xfb_h;
+    s_fine = g_opt_fine;
+    s_map[0].kx = s_fine ? 0.75f : (float)SCREEN_W / s_cols;
+    s_map[0].ky = s_fine ? 0.75f : (float)SCREEN_H / s_rows;
+    s_map[0].top = s_rows * s_map[0].ky;
+    s_map[1].kx = (float)RT_SIZE / EFB_W;
+    s_map[1].ky = 1.0f;
+    s_map[1].top = ceilf(s_map[0].top) + EFB_H;
+}
+
+static const EfbMap *efb_map(int y) { return &s_map[y >= s_rows]; }
 static CVert *s_vbuf;
 static uint32_t s_vpos, s_vend;    /* this picture's part of it: next free slot, end */
 /* A heavy frame''+chr(39)+''s ~12,200 primitives average 7.5 vertices each, and a strip of
@@ -650,6 +682,21 @@ static void gpu_parts(int idle, uint32_t cmd_used)
     GPUCMD_SetBuffer(s_cmd + s_cmd_at, s_cmd_len, 0);
 }
 
+/* what goes to the screen afterwards: s_screen, or the picture as it is in the EFB */
+enum { SHOW_NOTHING, SHOW_SCREEN, SHOW_EFB };
+
+static void show_transfer(int show)
+{
+    /* RGBA8 in tiles -> RGB8 in lines. Of each line of the EFB only the part
+     * that is the picture: bit 2, for an output narrower than the input */
+    uint32_t w = show == SHOW_EFB ? RT_SIZE : SCREEN_H;
+    GX_DisplayTransfer(show == SHOW_EFB ? s_efb_tex.data : s_screen->frameBuf.colorBuf, GX_BUFFER_DIM(w, SCREEN_W),
+                       (u32 *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL), GX_BUFFER_DIM(SCREEN_H, SCREEN_W),
+                       GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
+                       GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |
+                       GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO) | (show == SHOW_EFB ? 1u << 2 : 0));
+}
+
 /* hand what has been prepared to the GPU, once it is done with the last */
 static void gpu_submit(int show)
 {
@@ -669,11 +716,8 @@ static void gpu_submit(int show)
     if (any)
         GX_ProcessCommandList(buf, n * 4, 0);
     if (show)
-        C3D_FrameBufTransfer(&s_screen->frameBuf, GFX_TOP, GFX_LEFT,
-                             GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
-                             GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
-                             GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
-    s_gpu_swap = show;
+        show_transfer(show);
+    s_gpu_swap = show != SHOW_NOTHING;
     if (any || show) {
         s_gpu_state = 2;
         if (!late)
@@ -726,6 +770,8 @@ static void begin_frame(void)
     }
     g_gfx_stage = 2;
 
+    if (s_fine != g_opt_fine || s_cols != s_xfb_w || s_rows != s_xfb_h)
+        efb_maps();
     draw_on(&s_efb_rt->frameBuf);
     s_in_frame = 1;
     s_todo = G_ALL;
@@ -739,7 +785,7 @@ static void split_frame(void)
 {
     batch_flush();
     g_gfx_stage = 3;              /* mid-frame split */
-    gpu_submit(0);
+    gpu_submit(SHOW_NOTHING);
     gpu_wait();
     gpu_parts(1, 0);
     g_gfx_stage = 4;
@@ -844,7 +890,7 @@ void gfx_init(void)
     C3D_TexSetFilter(&s_efb_tex, GPU_LINEAR, GPU_LINEAR);
     C3D_TexSetWrap(&s_efb_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 
-    s_screen = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    s_screen = C3D_RenderTargetCreate(SCREEN_H, SCREEN_W, GPU_RB_RGBA8, -1);      /* no depth */
     C3D_DepthMap(true, -1.0f, 0.0f);
 }
 
@@ -1911,8 +1957,17 @@ static void setup_textures(DrawSetup *ds, float scale[3][2])
     }
 }
 
-/* viewport mapping, folded per draw: rt = clip * a + w * b */
+/* viewport mapping, folded per draw: rt = clip * a + w * b, where the EFB's x
+ * becomes the target's y and the other way round (EfbMap) */
 typedef struct { float ax, bx, ay, by, az, bz; } RtMap;
+
+/* the part of the EFB this draw goes to */
+static const EfbMap *draw_map(void)
+{
+    int oy = (int)BITS(g_gx.bp[BP_SCISSOR_OFFSET], 10, 10) * 2, y0 = (int)BITS(g_gx.bp[BP_SCISSOR_TL], 0, 11) - oy;
+    float top = gx_xf_float(g_gx.xf_regs[XF_VIEWPORT + 4]) - fabsf(gx_xf_float(g_gx.xf_regs[XF_VIEWPORT + 1])) - (float)oy;
+    return efb_map(top >= (float)s_rows - 0.5f ? s_rows : y0);
+}
 
 static void rt_map(RtMap *m)
 {
@@ -1921,12 +1976,13 @@ static void rt_map(RtMap *m)
     float yo = gx_xf_float(g_gx.xf_regs[XF_VIEWPORT + 4]), fz = gx_xf_float(g_gx.xf_regs[XF_VIEWPORT + 5]);
     uint32_t off = g_gx.bp[BP_SCISSOR_OFFSET];
     float ox = (float)(BITS(off, 0, 10) * 2), oy = (float)(BITS(off, 10, 10) * 2);
-    const float k = RT_SCALE / (RT_SIZE / 2);
+    const EfbMap *e = draw_map();
+    const float half = RT_SIZE / 2;
     /* EFB pixel = clip/w * scale + origin; done in homogeneous form */
-    m->ax = wd * k;
-    m->bx = (xo - ox) * k - 1.0f;
-    m->ay = -ht * k;
-    m->by = ((float)EFB_H - (yo - oy)) * k - 1.0f;
+    m->ax = -wd * e->kx / half;
+    m->bx = 1.0f - (xo - ox) * e->kx / half;
+    m->ay = -ht * e->ky / half;
+    m->by = (e->top - (yo - oy) * e->ky) / half - 1.0f;
     m->az = zr / 16777216.0f;
     m->bz = fz / 16777216.0f - 1.0f;
 }
@@ -1934,8 +1990,8 @@ static void rt_map(RtMap *m)
 static void to_rt(const GXVertex *v, const DrawSetup *ds, const float scale[3][2], const RtMap *m, CVert *o)
 {
     float w = v->pos[3];
-    o->pos[0] = v->pos[0] * m->ax + w * m->bx;
-    o->pos[1] = v->pos[1] * m->ay + w * m->by;
+    o->pos[0] = v->pos[1] * m->ay + w * m->by;
+    o->pos[1] = v->pos[0] * m->ax + w * m->bx;
     o->pos[2] = v->pos[2] * m->az + w * m->bz;
     o->pos[3] = w;
     memcpy(o->col, v->color[ds->chan], sizeof o->col);
@@ -1976,15 +2032,17 @@ static void set_scissor(void)
     if (y0 < 0) y0 = 0;
     if (x1 > EFB_W) x1 = EFB_W;
     if (y1 > EFB_H) y1 = EFB_H;
-    u32 left = (u32)(x0 * RT_SCALE), right = (u32)(x1 * RT_SCALE + 0.5f);
-    u32 bottom = (u32)((EFB_H - y1) * RT_SCALE), top = (u32)((EFB_H - y0) * RT_SCALE + 0.5f);
-    if (left >= right || bottom >= top) {
+    const EfbMap *e = draw_map();
+    if (e == &s_map[0] && y1 > s_rows) y1 = s_rows;
+    int left = (int)(e->top - y1 * e->ky + 0.01f), right = (int)(e->top - y0 * e->ky + 0.5f);
+    int bottom = (int)(RT_SIZE - x1 * e->kx + 0.01f), top = (int)(RT_SIZE - x0 * e->kx + 0.5f);
+    if (x0 >= x1 || y0 >= y1 || left >= right || bottom >= top) {
         /* nothing visible: a pixel outside the EFB's part of the target, not
          * an inside-out rectangle the GPU has to make sense of */
         left = bottom = RT_SIZE - 1;
         right = top = RT_SIZE;
     }
-    C3D_SetScissor(GPU_SCISSOR_NORMAL, left, bottom, right, top);
+    C3D_SetScissor(GPU_SCISSOR_NORMAL, (u32)left, (u32)bottom, (u32)right, (u32)top);
 }
 
 /* unique vertices are converted once and drawn with an index list (strips
@@ -2054,7 +2112,7 @@ static uint32_t reg_group(uint32_t r, uint32_t diff)
         if (x == XF_DUALTEX || x == XF_NUM_TEXGENS)
             return G_GEN;
         if (x >= XF_VIEWPORT && x < XF_PROJECTION + 7)
-            return G_PROJ;
+            return x < XF_PROJECTION ? G_PROJ | G_SCISSOR : G_PROJ;     /* both go by draw_map() */
         if (x < XF_TEXGEN0)
             return 0;
         if (ind)
@@ -2073,7 +2131,7 @@ static uint32_t reg_group(uint32_t r, uint32_t diff)
         return ind;
     case 0x2:
         if (r <= BP_SCISSOR_BR)
-            return G_SCISSOR;
+            return G_SCISSOR | G_PROJ;
         if (r < BP_TREF(0))
             return r >= 0x25 ? ind : 0;
         r = (r - BP_TREF(0)) * 2;
@@ -2281,13 +2339,13 @@ static void tl_projection(void)
         P[i] = gx_xf_float(g_gx.xf_regs[XF_PROJECTION + i]);
     float r[4][4] = {{0}};
     if (g_gx.xf_regs[XF_PROJECTION + 6] == 0) {      /* perspective: w = -z */
-        r[0][0] = P[0] * m.ax; r[0][2] = P[1] * m.ax - m.bx;
-        r[1][1] = P[2] * m.ay; r[1][2] = P[3] * m.ay - m.by;
+        r[1][0] = P[0] * m.ax; r[1][2] = P[1] * m.ax - m.bx;
+        r[0][1] = P[2] * m.ay; r[0][2] = P[3] * m.ay - m.by;
         r[2][2] = P[4] * m.az - m.bz; r[2][3] = P[5] * m.az;
         r[3][2] = -1.0f;
     } else {
-        r[0][0] = P[0] * m.ax; r[0][3] = P[1] * m.ax + m.bx;
-        r[1][1] = P[2] * m.ay; r[1][3] = P[3] * m.ay + m.by;
+        r[1][0] = P[0] * m.ax; r[1][3] = P[1] * m.ax + m.bx;
+        r[0][1] = P[2] * m.ay; r[0][3] = P[3] * m.ay + m.by;
         r[2][2] = P[4] * m.az; r[2][3] = P[5] * m.az + m.bz;
         r[3][3] = 1.0f;
     }
@@ -3789,11 +3847,17 @@ static void copy_env(uint32_t fmt)
     C3D_TexEnvOpAlpha(env, noalpha ? GPU_TEVOP_A_SRC_ALPHA : (GPU_TEVOP_A)ca, 0, 0);
 }
 
-/* EFB rect -> RT texture coordinates */
-static void efb_tc(int ex, int ey, float *s, float *t)
+/* a quad with w x h pixels of the EFB on it, from (x, y): that corner at (x0, y0) */
+static void quad_efb(CVert *q, float x0, float y0, float x1, float y1, int x, int y, int w, int h)
 {
-    *s = ex * RT_SCALE / RT_SIZE;
-    *t = (EFB_H - ey) * RT_SCALE / RT_SIZE;
+    static const float white[4] = {1, 1, 1, 1};
+    const EfbMap *e = efb_map(y);
+    quad(q, x0, y0, x1, y1, -0.5f, (float)x, (float)y, (float)(x + w), (float)(y + h), white);
+    for (int i = 0; i < 6; i++) {
+        float ex = q[i].tc[0][0], ey = q[i].tc[0][1];
+        q[i].tc[0][0] = (e->top - ey * e->ky) / RT_SIZE;
+        q[i].tc[0][1] = 1.0f - ex * e->kx / RT_SIZE;
+    }
 }
 
 static int patch_textures(GpuTex *src, uint32_t dest, uint32_t copy_fmt);
@@ -3922,12 +3986,8 @@ static void copy_to_texture(int x0, int y0, int w, int h, int half, uint32_t cop
     g->plain_gb = s_clean.gb;
     g->plain_fmt = plain_fmt;
     /* destination: texel row 0 (t = 0) receives the top EFB row */
-    float sx0, st0, sx1, st1;
-    efb_tc(x0, y0, &sx0, &st0);
-    efb_tc(x0 + w, y0 + h, &sx1, &st1);
     float x1n = 2.0f * tw / g->fx / g->tex.width - 1.0f, y1n = 2.0f * th / g->fy / g->tex.height - 1.0f;
-    static const float white[4] = {1, 1, 1, 1};
-    quad(q, -1, -1, x1n, y1n, -0.5f, sx0, st0, sx1, st1, white);
+    quad_efb(q, -1, -1, x1n, y1n, x0, y0, w, h);
     draw_on_tex(g);
     copy_env(copy_fmt);
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
@@ -3940,6 +4000,50 @@ static void copy_to_texture(int x0, int y0, int w, int h, int half, uint32_t cop
     g->patched = (uint8_t)patch_textures(g, dest, copy_fmt);
     draw_on(&s_efb_rt->frameBuf);
 }
+
+#ifdef RT_GXCAP
+/* gx_capture.c: the copies that are there, some of which are only made once */
+void gfx_copies_io(FILE *f, int save)
+{
+    struct { uint32_t key, plain_ar, plain_gb, plain_fmt; uint16_t w, h, tw, th; uint8_t fx, fy, plain, patched; uint32_t have; } d;
+    gpu_wait();
+    if (save) {
+        for (int i = 0; i < GPU_TEX_SLOTS; i++) {
+            GpuTex *g = &s_gtex[i];
+            if (!g->used || !g->efb_copy)
+                continue;
+            memset(&d, 0, sizeof d);
+            d.key = g->key; d.w = g->w; d.h = g->h; d.tw = g->tex.width; d.th = g->tex.height; d.fx = g->fx; d.fy = g->fy;
+            d.plain = g->plain; d.patched = g->patched; d.plain_ar = g->plain_ar; d.plain_gb = g->plain_gb; d.plain_fmt = g->plain_fmt;
+            d.have = 1;
+            fwrite(&d, sizeof d, 1, f);
+            fwrite(g->tex.data, g->tex.size, 1, f);
+        }
+        memset(&d, 0, sizeof d);
+        fwrite(&d, sizeof d, 1, f);
+        fwrite(s_coin, sizeof s_coin, 1, f);
+        fwrite((void *)g_coin_have, sizeof g_coin_have, 1, f);
+        return;
+    }
+    if (!s_ghash_ready)
+        ghash_init();
+    while (fread(&d, sizeof d, 1, f) == 1 && d.have) {
+        GpuTex *g = gtex_alloc();
+        if (!C3D_TexInitVRAM(&g->tex, d.tw, d.th, GPU_RGBA8))
+            rt_fatal("replay: no VRAM for a copy");
+        g->rt = g->used = g->efb_copy = 1;
+        g->key = d.key; g->w = d.w; g->h = d.h; g->fx = d.fx; g->fy = d.fy;
+        g->plain = d.plain; g->patched = d.patched; g->plain_ar = d.plain_ar; g->plain_gb = d.plain_gb; g->plain_fmt = d.plain_fmt;
+        g->last_use = s_frame;
+        ghash_insert(g);
+        s_gtex_bytes += g->tex.size;
+        fread(g->tex.data, g->tex.size, 1, f);
+        rt_log("[gxreplay] copy %08lX %dx%d", (unsigned long)d.key, d.w, d.h);
+    }
+    fread(s_coin, sizeof s_coin, 1, f);
+    fread((void *)g_coin_have, sizeof g_coin_have, 1, f);
+}
+#endif
 
 /* block size of a GX texture format: width, height, bytes */
 static void tex_block(uint32_t fmt, int *bw, int *bh, int *bytes)
@@ -4010,12 +4114,17 @@ static void clear_rect(int x0, int y0, int w, int h)
         return;
     float d = (g_gx.bp[BP_CLEAR_Z] & 0xFFFFFF) / 16777216.0f;
     float col[4] = {(ar & 255) / 255.0f, (gb >> 8) / 255.0f, (gb & 255) / 255.0f, ((ar >> 8) & 255) / 255.0f};
-    CVert *q = alloc_verts(6);
+    const EfbMap *e = efb_map(y0);
+    const float half = RT_SIZE / 2;
+    int above = y0 < s_rows && y0 + h > s_rows;     /* the strip below the picture as well */
+    CVert *q = alloc_verts(above ? 12 : 6);
     if (!q)
         return;
-    float nx0 = x0 * RT_SCALE / (RT_SIZE / 2) - 1, nx1 = (x0 + w) * RT_SCALE / (RT_SIZE / 2) - 1;
-    float ny1 = (EFB_H - y0) * RT_SCALE / (RT_SIZE / 2) - 1, ny0 = (EFB_H - y0 - h) * RT_SCALE / (RT_SIZE / 2) - 1;
-    quad(q, nx0, ny0, nx1, ny1, d - 1.0f, 0, 0, 0, 0, col);
+    float ny0 = 1 - (x0 + w) * e->kx / half, ny1 = 1 - x0 * e->kx / half;
+    quad(q, (e->top - (above ? s_rows : y0 + h) * e->ky) / half - 1, ny0, (e->top - y0 * e->ky) / half - 1, ny1, d - 1.0f, 0, 0, 0, 0, col);
+    if (above)
+        quad(q + 6, (s_map[1].top - (y0 + h)) / half - 1, 1 - (x0 + w) * s_map[1].kx / half,
+             (s_map[1].top - s_rows) / half - 1, 1 - x0 * s_map[1].kx / half, d - 1.0f, 0, 0, 0, 0, col);
     simple_env(0);
     uint32_t cm = g_gx.bp[BP_CMODE0];
     int mask = 0;
@@ -4023,7 +4132,7 @@ static void clear_rect(int x0, int y0, int w, int h)
     if (BITS(cm, 4, 1)) mask |= GPU_WRITE_ALPHA;
     if (BITS(g_gx.bp[BP_ZMODE], 4, 1)) mask |= GPU_WRITE_DEPTH;
     C3D_DepthTest(true, GPU_ALWAYS, (GPU_WRITEMASK)mask);
-    draw_verts(q, 6);
+    draw_verts(q, above ? 12 : 6);
     s_clean.x0 = x0;
     s_clean.y0 = y0;
     s_clean.x1 = all ? x0 + w : 0;
@@ -4171,39 +4280,31 @@ void gfx_present(void)
     batch_flush();
     begin_frame();
     uint32_t sz = g_gx.bp[BP_EFB_SIZE];
-    int w = (int)BITS(sz, 0, 10) + 1, h = (int)BITS(sz, 10, 10) + 1;
-    CVert *q = alloc_verts(6);
+    s_xfb_w = (int)BITS(sz, 0, 10) + 1;
+    s_xfb_h = (int)BITS(sz, 10, 10) + 1;
+    /* drawn once more, onto the screen's own target, only if it does not have
+     * the screen's size: "fine", or the first one after another size */
+    int splash = splash_begin(), own = splash || s_fine || s_xfb_w != s_cols || s_xfb_h != s_rows;
+    CVert *q = own ? alloc_verts(6) : NULL;
     if (q) {
-        float s0, t0, s1, t1;
-        efb_tc(0, 0, &s0, &t0);
-        efb_tc(w, h, &s1, &t1);
+        /* the target's y is the screen's x from the right */
         static const float white[4] = {1, 1, 1, 1};
-        /* screen NDC (x right, y up), then the citro3d screen tilt: (x, y) -> (y, -x) */
-        float xs[6] = {-1, 1, 1, -1, 1, -1}, ys[6] = {1, 1, -1, 1, -1, -1};
-        float ss[6] = {s0, s1, s1, s0, s1, s0}, ts[6] = {t0, t0, t1, t0, t1, t1};
-        for (int i = 0; i < 6; i++) {
-            q[i].pos[0] = ys[i];
-            q[i].pos[1] = -xs[i];
-            q[i].pos[2] = -0.5f;
-            q[i].pos[3] = 1.0f;
-            memcpy(q[i].col, white, sizeof white);
-            q[i].tc[0][0] = ss[i];
-            q[i].tc[0][1] = ts[i];
-            q[i].tc[1][0] = q[i].tc[1][1] = q[i].tc[2][0] = q[i].tc[2][1] = 0;
-        }
+        const float s1 = s_map[0].top / RT_SIZE, s0 = s1 - s_xfb_h * s_map[0].ky / RT_SIZE;
+        quad(q, -1, -1, 1, 1, -0.5f, s0, 1.0f - s_xfb_w * s_map[0].kx / RT_SIZE, s1, 1, white);
+        if (splash)
+            for (int i = 0; i < 6; i++) {
+                q[i].tc[0][0] = q[i].pos[1] < 0 ? SCREEN_W / 512.0f : 0;
+                q[i].tc[0][1] = q[i].pos[0] > 0 ? 1 : 1 - SCREEN_H / 256.0f;
+            }
         draw_on(&s_screen->frameBuf);
         simple_env(1);
         C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-        C3D_TexBind(0, &s_efb_tex);
-        if (splash_begin())
-            for (int i = 0; i < 6; i++) {
-                q[i].tc[0][0] = xs[i] > 0 ? 400 / 512.0f : 0;
-                q[i].tc[0][1] = ys[i] > 0 ? 1 : 1 - 240 / 256.0f;
-            }
+        if (!splash)
+            C3D_TexBind(0, &s_efb_tex);
         draw_verts(q, 6);
     }
     g_gfx_stage = 9;              /* present */
-    gpu_submit(1);
+    gpu_submit(own ? SHOW_SCREEN : SHOW_EFB);
     s_in_frame = 0;
 frame_done:
     /* Decide before the next frame's drawing begins: exp_drop() in

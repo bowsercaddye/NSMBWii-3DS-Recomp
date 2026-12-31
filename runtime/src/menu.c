@@ -17,7 +17,7 @@
 #include "net.h"
 #include "ppc_funcs.h"
 
-volatile int g_opt_fps, g_opt_steps, g_opt_volume = 100, g_opt_stereo, g_opt_ui, g_menu_open;
+volatile int g_opt_fps, g_opt_steps, g_opt_volume = 100, g_opt_stereo, g_opt_ui, g_opt_fine, g_menu_open;
 volatile float g_stat_fps, g_stat_steps;
 
 #define HOLD_US 400000u                   /* SELECT this long opens the menu */
@@ -242,10 +242,11 @@ void menu_load(void)
         if (sscanf(line, "volume=%d", &v) == 1 && v >= 0 && v <= 100) g_opt_volume = v;
         if (sscanf(line, "stereo=%d", &v) == 1) g_opt_stereo = v == 1;
         if (sscanf(line, "ui=%d", &v) == 1) g_opt_ui = v == 1;
+        if (sscanf(line, "fine=%d", &v) == 1) g_opt_fine = v == 1;
     }
     fclose(f);
-    rt_log("options: %d fps at most, %d steps for a picture, volume %d%%, %s, counters as in %s", g_opt_fps, g_opt_steps, g_opt_volume,
-           g_opt_stereo ? "stereo" : "mono", g_opt_ui ? "NSMB2" : "NSMBWii");
+    rt_log("options: %d fps at most, %d steps for a picture, volume %d%%, %s, counters as in %s, %s picture", g_opt_fps, g_opt_steps,
+           g_opt_volume, g_opt_stereo ? "stereo" : "mono", g_opt_ui ? "NSMB2" : "NSMBWii", g_opt_fine ? "smoother" : "fast");
 }
 
 static void save(void)
@@ -258,7 +259,8 @@ static void save(void)
     FILE *f = fopen(path, "w");
     if (!f)
         return;
-    fprintf(f, "fps=%d\nsteps=%d\nvolume=%d\nstereo=%d\nui=%d\n", g_opt_fps, g_opt_steps, g_opt_volume, g_opt_stereo, g_opt_ui);
+    fprintf(f, "fps=%d\nsteps=%d\nvolume=%d\nstereo=%d\nui=%d\nfine=%d\n", g_opt_fps, g_opt_steps, g_opt_volume, g_opt_stereo,
+            g_opt_ui, g_opt_fine);
     fclose(f);
 }
 
@@ -274,7 +276,8 @@ typedef struct { Button b[MAX_BUTTONS]; int n; } Page;
 
 /* what a button does: a group, and which one of it */
 enum { DO_TAB = 0, DO_FPS_SET = 100, DO_FPS_ADD = 200, DO_STEPS = 300, DO_WORLD = 400, DO_COURSE = 500,
-       DO_MAP = 600, DO_POWER = 700, DO_LIVES = 800, DO_VOLUME = 900, DO_RESTART = 1000, DO_CLOSE = 1100, DO_BOSS = 1200, DO_BOSS_HERE = 1300, DO_STEREO = 1400, DO_UI = 1500 };
+       DO_MAP = 600, DO_POWER = 700, DO_LIVES = 800, DO_VOLUME = 900, DO_RESTART = 1000, DO_CLOSE = 1100, DO_BOSS = 1200, DO_BOSS_HERE = 1300, DO_STEREO = 1400, DO_UI = 1500,
+       DO_FINE = 1600 };
 
 static void button(Page *p, int row, int col, int w, int id, int on, const char *text)
 {
@@ -370,6 +373,8 @@ static void build(Page *p)
         }
         break;
     case TAB_UI:
+        button(p, 24, 1, 18, DO_FINE + 0, !g_opt_fine, "Fast");
+        button(p, 24, 21, 18, DO_FINE + 1, g_opt_fine, "Smoother, slower");
         if (second())
             break;
         button(p, 9, 1, 18, DO_UI + 0, !g_opt_ui, "NSMBWii");
@@ -412,6 +417,7 @@ static void press(int id)
     }
     case DO_STEREO: g_opt_stereo = arg; s_unsaved = 1; return;
     case DO_UI: g_opt_ui = arg; s_unsaved = 1; return;
+    case DO_FINE: g_opt_fine = arg; s_unsaved = 1; return;
     case DO_RESTART: warp(GO_COURSE, (int)ld8(COURSE + 12), (int)ld8(COURSE + 13)); close_menu(); return;
     case DO_BOSS: warp_boss(s_world, arg); close_menu(); return;
     case DO_BOSS_HERE: {
@@ -575,6 +581,7 @@ int menu_draw(MenuScreen *m)
             centered(m, 15, MC_NOTE, "The rest appears while you play.");
         break;
     case TAB_UI:
+        centered(m, 23, MC_TITLE, "Edges in the upper screen's picture");
         if (second()) {
             centered(m, 14, MC_TITLE, "Player 1 chooses the counters.");
             break;

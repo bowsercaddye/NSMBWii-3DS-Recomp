@@ -9,6 +9,7 @@ extern volatile int g_opt_steps;          /* most steps for one picture, 0: the 
 extern volatile int g_opt_volume;         /* percent */
 extern volatile int g_opt_stereo;         /* 0: both sides the same, mixed by the sound chip */
 extern volatile int g_opt_ui;             /* counters on the upper screen, 0: as on the Wii, 1: as in NSMB 2 */
+extern volatile int g_opt_fine;           /* the upper screen's picture drawn finer than the screen is */
 extern volatile int g_menu_open;          /* the game stands still meanwhile */
 
 /* once a second, from hle_main.c */

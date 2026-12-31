@@ -26,7 +26,12 @@ static int s_depth;
 
 /* ------------------------------------------------------------- registers */
 
-extern int g_gx_vtx_dirty;   /* gx_vertex.c: per-draw setup must be recomputed */
+/* What the last command to a register held, in the stream's own byte order. The
+ * game sets everything a material uses, every time, and three quarters of those
+ * commands only repeat what is there: they are over after one compare
+ * (parse_whole). A register whose writes do something has a value in here that
+ * no command to it can have: 0, where the low byte would be the register. */
+static uint32_t s_bp_seen[256], s_cp_seen[256];
 
 uint32_t g_gx_state_gen, g_gx_xfmem_gen;
 uint32_t g_gx_dirty[(GXR_COUNT + 31) / 32];
@@ -37,38 +42,40 @@ static void reg_changed(uint32_t r)
     g_gx_state_gen++;
 }
 
-static int cp_same(uint8_t reg, uint32_t v)
+static void cp_write(uint32_t reg, uint32_t raw)
 {
+    uint32_t v = bswap32(raw), i = reg & 15;
+    s_cp_seen[reg] = raw;
     switch (reg >> 4) {
-    case 3: return reg == 0x30 && g_gx.cp_matidx_a == v;
-    case 4: return reg == 0x40 && g_gx.cp_matidx_b == v;
-    case 5: return reg == 0x50 && g_gx.cp_vcd_lo == v;
-    case 6: return reg == 0x60 && g_gx.cp_vcd_hi == v;
-    case 7: case 8: case 9: return g_gx.cp_vat[(reg - 0x70) >> 4][reg & 7] == v;
-    case 10: return g_gx.cp_array_base[reg & 15] == (v & 0x3FFFFFFF);
-    case 11: return g_gx.cp_array_stride[reg & 15] == (v & 0xFF);
+    case 3: case 4:                          /* matrix indices */
+        if (!i && *(reg == 0x30 ? &g_gx.cp_matidx_a : &g_gx.cp_matidx_b) != v) {
+            *(reg == 0x30 ? &g_gx.cp_matidx_a : &g_gx.cp_matidx_b) = v;
+            reg_changed(reg == 0x30 ? GXR_MTX : GXR_MTX + 1);
+            g_gx_vtx_dirty |= VD_MTX;
+        }
+        break;
+    case 5: case 6:                          /* what a vertex consists of */
+        if (!i && *(reg == 0x50 ? &g_gx.cp_vcd_lo : &g_gx.cp_vcd_hi) != v) {
+            *(reg == 0x50 ? &g_gx.cp_vcd_lo : &g_gx.cp_vcd_hi) = v;
+            g_gx_vtx_dirty |= VD_FORMAT;
+        }
+        break;
+    case 7: case 8: case 9:                  /* and its formats */
+        if (g_gx.cp_vat[(reg - 0x70) >> 4][i & 7] != v) {
+            g_gx.cp_vat[(reg - 0x70) >> 4][i & 7] = v;
+            g_gx_vtx_dirty |= VD_FORMAT;
+        }
+        break;
+    case 10: case 11: {                      /* arrays: the last four hold matrices */
+        uint32_t *at = reg < 0xB0 ? &g_gx.cp_array_base[i] : &g_gx.cp_array_stride[i];
+        v &= reg < 0xB0 ? 0x3FFFFFFF : 0xFF;
+        if (*at != v) {
+            *at = v;
+            if (i < 12)
+                g_gx_vtx_dirty |= VD_ARRAYS;
+        }
+        break; }
     }
-    return 0;
-}
-
-static void cp_write(uint8_t reg, uint32_t v)
-{
-    if (cp_same(reg, v))
-        return;
-    g_gx_vtx_dirty = 1;
-    if (reg == 0x30) {
-        reg_changed(GXR_MTX);
-        g_gx.cp_matidx_a = v;
-    }
-    else if (reg == 0x40) {
-        reg_changed(GXR_MTX + 1);
-        g_gx.cp_matidx_b = v;
-    }
-    else if (reg == 0x50) g_gx.cp_vcd_lo = v;
-    else if (reg == 0x60) g_gx.cp_vcd_hi = v;
-    else if (reg >= 0x70 && reg < 0xA0) g_gx.cp_vat[(reg - 0x70) >> 4][reg & 7] = v;
-    else if (reg >= 0xA0 && reg < 0xB0) g_gx.cp_array_base[reg & 15] = v & 0x3FFFFFFF;
-    else if (reg >= 0xB0 && reg < 0xC0) g_gx.cp_array_stride[reg & 15] = v & 0xFF;
 }
 
 /* The generation counters say "the state a draw is built from may have
@@ -81,17 +88,39 @@ static void xf_write(uint32_t addr, uint32_t v)
         if (g_gx.xf_mem[addr] == v)
             return;
         g_gx.xf_mem[addr] = v;
-        g_gx.xf_memf[addr] = gx_xf_float(v);
         g_gx.xf_row_gen[addr >> 2]++;
         g_gx_xfmem_gen++;
     }
     else if (addr < 0x1058) {
-        if (g_gx.xf_regs[addr - 0x1000] == v)
+        uint32_t r = addr - 0x1000;
+        if (g_gx.xf_regs[r] == v)
             return;
-        g_gx.xf_regs[addr - 0x1000] = v;
-        g_gx_vtx_dirty = 1;
-        reg_changed(GXR_XF + addr - 0x1000);
+        g_gx.xf_regs[r] = v;
+        /* the viewport is all of them that the vertices' setup does not read */
+        g_gx_vtx_dirty |= r < XF_DUALTEX ? VD_CHAN : r >= XF_NUM_TEXGENS || r == XF_DUALTEX ? VD_TEXGEN :
+                          r >= XF_PROJECTION ? VD_PROJ : 0;
+        reg_changed(GXR_XF + r);
     }
+}
+
+/* n words in a row, from a command or from an array of the game's */
+static void xf_load(uint32_t addr, const uint8_t *src, uint32_t n)
+{
+    if (addr + n > 0x1000 || ((uintptr_t)src & 0xFFF) + n * 4 > 0x1000) {
+        for (uint32_t i = 0; i < n; i++)
+            xf_write(addr + i, gx_be32(src + i * 4));
+        return;
+    }
+    uint32_t *d = &g_gx.xf_mem[addr], *end = d + n, changed = 0;
+    for (; d != end; d++, src += 4) {
+        uint32_t v = bswap32(RD(uint32_t, src));
+        if (*d == v)
+            continue;
+        *d = v;
+        g_gx.xf_row_gen[(uint32_t)(d - g_gx.xf_mem) >> 2]++;
+        changed = 1;
+    }
+    g_gx_xfmem_gen += changed;
 }
 
 /* indexed XF loads: matrices fetched from the arrays at CP 0xAC-0xAF */
@@ -113,8 +142,7 @@ static void xf_indexed_load(uint8_t op, uint32_t v)
                    (unsigned long)ld32(src | 0x80000000u), (unsigned long)ld32((src + 4) | 0x80000000u),
                    (unsigned long)ld32((src + 8) | 0x80000000u), (unsigned long)ld32((src + 12) | 0x80000000u));
     }
-    for (uint32_t i = 0; i < size; i++)
-        xf_write(addr + i, ld32((src + i * 4) | 0x80000000u));
+    xf_load(addr, (const uint8_t *)host_ptr(src | 0x80000000u), size);
 }
 
 void gx_indexed_load(uint8_t op, uint32_t v) { xf_indexed_load(op, v); }
@@ -154,36 +182,43 @@ static void tev_reg_write(uint32_t reg, uint32_t v)
 
 volatile uint32_t g_gx_xfb_copies;   /* frames presented, for rt_time_adapt */
 
-static void bp_write(uint32_t reg, uint32_t v)
+static void bp_write(uint32_t raw)
 {
+    uint32_t v = bswap32(raw), reg = v >> 24;
+    v &= 0xFFFFFF;
     if (reg == 0xFE) {                       /* mask for the next write */
-        s_bp_mask = v & 0xFFFFFF;
+        s_bp_mask = v;
         return;
     }
     uint32_t prev = g_gx.bp[reg];
-    g_gx.bp[reg] = (prev & ~s_bp_mask) | (v & s_bp_mask);
-    s_bp_mask = 0xFFFFFF;
-    /* tokens and EFB copy setup are not draw state; neither is a rewrite of
-     * the value already there (the side effects below still run) */
-    if ((reg < 0x45 || reg > 0x53) && (reg & 0xF8) != 0xE0 && g_gx.bp[reg] != prev)
-        reg_changed(reg);
-    v = g_gx.bp[reg];
+    if (s_bp_mask != 0xFFFFFF) {
+        v = (prev & ~s_bp_mask) | (v & s_bp_mask);
+        s_bp_mask = 0xFFFFFF;
+    }
+    g_gx.bp[reg] = v;
     switch (reg) {
     case 0x45: case 0x47: case 0x48:
         hw_bp_event(reg, v);
-        break;
+        return;
     case BP_COPY_TRIGGER:
         if (v & (1u << 14))
             g_gx_xfb_copies++;
         gfx_efb_copy(v);
-        break;
+        return;
     case 0x65:
+        if (v != prev)
+            reg_changed(reg);
         tlut_load(v);
-        break;
-    default:
-        if (reg >= 0xE0 && reg <= 0xE7)
-            tev_reg_write(reg, v);
+        return;
+    case 0xE0: case 0xE1: case 0xE2: case 0xE3: case 0xE4: case 0xE5: case 0xE6: case 0xE7:
+        tev_reg_write(reg, v);
+        return;
     }
+    s_bp_seen[reg] = bswap32(reg << 24 | v);
+    /* tokens and EFB copy setup are not draw state; neither is a rewrite of
+     * the value already there */
+    if (v != prev && (reg < 0x45 || reg > 0x53))
+        reg_changed(reg);
 }
 
 /* -------------------------------------------------------------- parsing */
@@ -285,6 +320,7 @@ static void call_display_list(uint32_t addr, uint32_t size)
     s_depth--;
 }
 
+/* a command without its payload */
 static uint32_t cmd_length(uint8_t op)
 {
     if (op >= 0x80) return 3;                   /* draw: op count(2), then vertices */
@@ -297,131 +333,198 @@ static uint32_t cmd_length(uint8_t op)
     default: return 1;                          /* NOP, invalidate vertex cache */
     }
 }
+#define LONGEST 9
 
-static void need_payload(Parser *p, const uint8_t *c, uint32_t n)
+static void check_opcode(uint8_t op)
 {
-    memmove(p->cmd, c, 5);
-    p->payload_len = 0;
-    p->payload_need = n;
+    int valid = op == 0x00 || op == 0x08 || op == 0x10 || op == 0x20 || op == 0x28 || op == 0x30 ||
+                op == 0x38 || op == 0x40 || op == 0x48 || op == 0x61 || (op >= 0x80 && op < 0xC0);
+    static int bad;
+    if (!valid && bad++ < 3)
+        rt_log("GX: unknown opcode %02X (depth %d): stream out of sync", op, s_depth);
 }
 
-/* a command whose payload has been collected */
-static void finish_payload(Parser *p, const uint8_t *payload, uint32_t need)
+/* the payload of a draw or an XF load: how many bytes */
+static uint32_t payload_size(const uint8_t *c)
 {
-    const uint8_t *c = p->cmd;
-    uint8_t op = c[0];
-    if (op >= 0x80) {
-        gx_draw_primitive(op, payload, gx_be16(c + 1));
-    } else {                                    /* XF load */
+    return c[0] >= 0x80 ? gx_be16(c + 1) * gx_vertex_size(c[0] & 7) : (gx_be16(c + 1) + 1) * 4;
+}
+
+static void with_payload(const uint8_t *c, const uint8_t *payload, uint32_t n)
+{
+    if (c[0] >= 0x80) {
+        if (c[0] < 0xC0 && n)
+            gx_draw_primitive(c[0], payload, gx_be16(c + 1));
+    } else {
         uint32_t addr = gx_be16(c + 3);
         if (addr < 0x400) g_xf_stats[0]++;
-        for (uint32_t i = 0; i < need / 4; i++)
-            xf_write(addr + i, gx_be32(payload + i * 4));
+        xf_load(addr, payload, n / 4);
     }
-    p->payload_need = 0;
 }
 
-static void execute(Parser *p, const uint8_t *c)
+/* The command at c, read a byte at a time, with `have` bytes of the stream from
+ * there on. Its length; 0: the rest of it is still to come. */
+static uint32_t execute(const uint8_t *c, uint32_t have)
 {
     uint8_t op = c[0];
-    if (s_debug > 0) {
-        int valid = op == 0x00 || op == 0x08 || op == 0x10 || op == 0x20 || op == 0x28 || op == 0x30 ||
-                    op == 0x38 || op == 0x40 || op == 0x48 || op == 0x61 || (op >= 0x80 && op < 0xC0);
-        static int bad;
-        if (!valid && bad++ < 3)
-            rt_log("GX: unknown opcode %02X (depth %d): stream out of sync", op, s_depth);
+    uint32_t k = cmd_length(op), n;
+    if (have < k)
+        return 0;
+    if (op >= 0x80 || (op & 0xF8) == 0x10) {
+        n = payload_size(c);
+        if (have - k < n)
+            return 0;
+        with_payload(c, c + k, n);
+        k += n;
     }
-    if (op >= 0x80) {
-        uint32_t count = gx_be16(c + 1);
-        uint32_t n = count * gx_vertex_size(op & 7);
-        if (op >= 0xC0 || !n) {
-            p->skip = n;
-            return;
-        }
-        need_payload(p, c, n);
-        return;
-    }
-    switch (op & 0xF8) {
-    case 0x08: cp_write(c[1], gx_be32(c + 2)); break;
-    case 0x10: need_payload(p, c, (gx_be16(c + 1) + 1) * 4); break;
+    if (s_debug > 0)
+        check_opcode(op);
+    switch (op < 0x80 ? op & 0xF8 : 0) {
+    case 0x08: cp_write(c[1], bswap32(gx_be32(c + 2))); break;
     case 0x20: case 0x28: case 0x30: case 0x38: xf_indexed_load(op & 0xF8, gx_be32(c + 1)); break;
     case 0x40: call_display_list(gx_be32(c + 1), gx_be32(c + 5)); break;
-    case 0x60: bp_write(c[1], gx_be32(c + 1) & 0xFFFFFF); break;
+    case 0x60: bp_write(bswap32(gx_be32(c + 1))); break;
     }
+    return k;
+}
+
+/* All commands that are whole, in place. A picture is some five thousand of
+ * them, most of them repeating the state that is there, and as many zero bytes
+ * at the ends of the lists. Where the first one begins that is not whole. */
+static const uint8_t *parse_whole(const uint8_t *p, const uint8_t *end)
+{
+    while (p != end) {
+        /* nothing here is read across the end of a page of the host's: gx_be32 */
+        const uint8_t *lim = (const uint8_t *)(((uintptr_t)p | 0xFFF) + 1);
+        if (lim > end)
+            lim = end;
+        while (lim - p >= LONGEST && s_bp_mask == 0xFFFFFF) {
+            uint32_t op = *p, w;
+            while (op == 0x61) {
+                w = RD(uint32_t, p + 1);
+                p += 5;
+                if (s_bp_seen[w & 0xFF] != w) {
+                    bp_write(w);
+                    break;
+                }
+                if (lim - p < LONGEST)
+                    break;
+                op = *p;
+            }
+            if (op == 0x61)
+                continue;
+            if (op >= 0x80) {
+                uint32_t count = bswap32(RD(uint32_t, p)) >> 8 & 0xFFFF;
+                uint32_t n = count * gx_vertex_size(op & 7);
+                if ((uint32_t)(end - p) - 3 < n)
+                    return p;
+                if (op < 0xC0 && n)
+                    gx_draw_primitive((uint8_t)op, p + 3, count);
+                p += 3 + n;
+            } else if (op == 0x10) {
+                w = bswap32(RD(uint32_t, p + 1));
+                uint32_t n = (w >> 16) + 1, addr = w & 0xFFFF;
+                if ((uint32_t)(end - p) - 5 < n * 4)
+                    return p;
+                if (addr < 0x400) g_xf_stats[0]++;
+                xf_load(addr, p + 5, n);
+                p += 5 + n * 4;
+            } else if (op == 0x08) {
+                w = RD(uint32_t, p + 2);
+                if (s_cp_seen[p[1]] != w)
+                    cp_write(p[1], w);
+                p += 6;
+            } else if (!op) {
+                p++;
+                if (!((uintptr_t)p & 3))
+                    while (lim - p >= 4 && !RD(uint32_t, p))
+                        p += 4;
+            } else {
+                p += execute(p, (uint32_t)(end - p));
+            }
+        }
+        if (p == end)
+            break;
+        uint32_t k = execute(p, (uint32_t)(end - p));
+        if (!k)
+            break;
+        p += k;
+    }
+    return p;
+}
+
+/* A command that one piece of the stream ends in and the next goes on with */
+static const uint8_t *parse_split(Parser *p, const uint8_t *data, const uint8_t *end)
+{
+    uint32_t n = (uint32_t)(end - data), k;
+    if (p->skip) {
+        k = p->skip < n ? p->skip : n;
+        p->skip -= k;
+        return data + k;
+    }
+    if (!p->payload_need) {                     /* what comes before a payload */
+        if (!p->len)
+            p->cmd[p->len++] = *data++;
+        uint8_t op = p->cmd[0];
+        k = cmd_length(op);
+        while (p->len < k && data != end)
+            p->cmd[p->len++] = *data++;
+        if (p->len < k)
+            return data;
+        p->len = 0;
+        if (op < 0x80 && (op & 0xF8) != 0x10) {
+            execute(p->cmd, k);
+            return data;
+        }
+        p->payload_len = 0;
+        p->payload_need = payload_size(p->cmd);
+        if (op >= 0xC0) {
+            p->skip = p->payload_need;
+            p->payload_need = 0;
+        }
+        return data;
+    }
+    k = p->payload_need - p->payload_len;
+    if (k <= n && !p->payload_len) {            /* all there: use it in place */
+        p->payload_need = 0;
+        with_payload(p->cmd, data, k);
+        return data + k;
+    }
+    if (p->payload_need > p->payload_cap) {
+        free(p->payload);                       /* nothing in it yet */
+        p->payload_cap = p->payload_need + 4096;
+        p->payload = malloc(p->payload_cap);
+        if (!p->payload) {
+            static int told;
+            if (!told++)
+                rt_log("GX: no memory for %lu bytes of a command, skipped", (unsigned long)p->payload_need);
+            p->payload_cap = 0;
+            p->skip = p->payload_need;
+            p->payload_need = 0;
+            return data;
+        }
+    }
+    if (k > n)
+        k = n;
+    memcpy(p->payload + p->payload_len, data, k);
+    p->payload_len += k;
+    if (p->payload_len == p->payload_need) {
+        n = p->payload_need;
+        p->payload_need = 0;
+        with_payload(p->cmd, p->payload, n);
+    }
+    return data + k;
 }
 
 static void parse_bytes(Parser *p, const uint8_t *data, uint32_t n)
 {
-    while (n) {
-        if (p->skip) {
-            uint32_t k = p->skip < n ? p->skip : n;
-            p->skip -= k;
-            data += k;
-            n -= k;
-            continue;
-        }
-        if (p->payload_need) {
-            uint32_t k = p->payload_need - p->payload_len;
-            if (k <= n && !p->payload_len) {        /* all there: use it in place */
-                p->payload_need = 0;
-                finish_payload(p, data, k);
-                data += k;
-                n -= k;
-                continue;
-            }
-            if (p->payload_need > p->payload_cap) {
-                free(p->payload);             /* nothing in it yet */
-                p->payload_cap = p->payload_need + 4096;
-                p->payload = malloc(p->payload_cap);
-                if (!p->payload) {
-                    static int told;
-                    if (!told++)
-                        rt_log("GX: no memory for %lu bytes of a command, skipped", (unsigned long)p->payload_need);
-                    p->payload_cap = 0;
-                    p->skip = p->payload_need;
-                    p->payload_need = 0;
-                    continue;
-                }
-            }
-            if (k > n)
-                k = n;
-            memcpy(p->payload + p->payload_len, data, k);
-            p->payload_len += k;
-            data += k;
-            n -= k;
-            if (p->payload_len == p->payload_need)
-                finish_payload(p, p->payload, p->payload_need);
-            continue;
-        }
-        if (!p->len) {
-            /* Materials set the same BP registers over and over, ten thousand
-             * a frame: a value that is there already is stepped over. Not the
-             * registers whose writes do something (the switch in bp_write). */
-            while (n >= 5 && data[0] == 0x61 && s_bp_mask == 0xFFFFFF) {
-                uint32_t r = data[1], v = gx_be32(data + 1) & 0xFFFFFF;
-                if (g_gx.bp[r] != v || r >= 0xE0 || (r >= 0x45 && r <= 0x65))
-                    break;
-                data += 5;
-                n -= 5;
-            }
-            if (!n)
-                return;
-            /* a whole command, as nearly all are: no need to collect it */
-            uint32_t k = cmd_length(data[0]);
-            if (k <= n && (k >= 5 || data[0] < 0x80 || n >= 5)) {
-                const uint8_t *c = data;
-                data += k;
-                n -= k;
-                execute(p, c);
-                continue;
-            }
-        }
-        p->cmd[p->len++] = *data++;
-        n--;
-        if (p->len >= cmd_length(p->cmd[0])) {
-            execute(p, p->cmd);
-            p->len = 0;
-        }
+    const uint8_t *end = data + n;
+    for (;;) {
+        if (!(p->len | p->payload_need | p->skip))
+            data = parse_whole(data, end);
+        if (data == end)
+            return;
+        data = parse_split(p, data, end);
     }
 }
 

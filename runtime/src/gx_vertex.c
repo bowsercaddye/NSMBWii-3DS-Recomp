@@ -182,8 +182,8 @@ static void read_color(const uint8_t *p, uint32_t fmt, uint8_t *c, float *out)
 
 /* --------------------------------------------------------- per-draw setup
  * Vertex layout (CP) and transform state (XF regs) only change on register
- * writes, which set g_gx_vtx_dirty; everything derived from them is decoded
- * once here instead of for every vertex. */
+ * writes, which say so in g_gx_vtx_dirty; everything derived from them is
+ * decoded once here instead of for every vertex. */
 
 typedef struct {
     uint8_t type, fmt, n, array;     /* type: 0 none, 1 direct, 2 index8, 3 index16 */
@@ -193,24 +193,30 @@ typedef struct {
 } Attr;
 
 typedef struct VtxPlan {
+    uint32_t id[5];                         /* the format: VCD and VAT as written */
     int valid, nrm_idx3;
     uint32_t pnmtx_direct, texmtx_direct;   /* bit i: texmtx index i in the stream */
     Attr pos, nrm, col[2], tex[8];
     uint32_t ntex;                          /* last tex attribute present + 1 */
     uint32_t vsize;                         /* bytes per vertex in the stream */
-    /* Host base and stride of each CP vertex array. An indexed attribute used
-     * to pay a page-table lookup per attribute per vertex; MEM1 and MEM2 are
-     * each contiguous on the host (attr_ptr already relies on that to read in
-     * place), so one lookup per array per draw is enough. Safe to cache here
-     * because cp_write sets g_gx_vtx_dirty on every CP write, array base and
-     * stride included, which invalidates every plan. */
-    const uint8_t *abase[16];
-    uint32_t astride[16];
     uint8_t off_pos, off_nrm, off_col[2], off_tex[8];    /* where each attribute is in the stream */
-    uint32_t key;                                        /* names the format and the arrays */
+    uint32_t arrays;                        /* bit i: array i is read */
+    uint32_t format_key;                    /* names the format */
+    /* Host base and stride of the arrays that are read, as of arrays_gen. MEM1
+     * and MEM2 are each contiguous on the host (attr_ptr relies on that to read
+     * in place), so one lookup per array is enough. */
+    uint32_t arrays_gen;
+    uint32_t key;                           /* names the format and the arrays */
+    const uint8_t *abase[12];
+    uint32_t astride[12];
 } VtxPlan;
 
-static VtxPlan s_vplan[8];
+/* The game goes round a handful of vertex formats, with other arrays for every
+ * model: a format is worked out once and found again by its registers. */
+#define VPLANS 32
+static VtxPlan s_vplan[VPLANS];
+static const VtxPlan *s_vat_plan[8];        /* the one of each VAT; NULL: to be looked up */
+static uint32_t s_arrays_gen = 1;
 
 /* pointer to attribute data: direct (in the stream) or indexed (array) */
 static const uint8_t *attr_ptr(const VtxPlan *pl, uint32_t type, const uint8_t **cur,
@@ -234,7 +240,7 @@ static const uint8_t *attr_ptr(const VtxPlan *pl, uint32_t type, const uint8_t *
      * the base this draw resolved once (see VtxPlan::abase). */
     return pl->abase[array] + index * pl->astride[array];
 }
-int g_gx_vtx_dirty = 1;
+uint32_t g_gx_vtx_dirty = ~0u;
 
 static struct {
     float P[6];
@@ -278,17 +284,16 @@ static void set_attr(Attr *at, uint32_t type, uint32_t fmt, int n, float scale, 
     at->rd = k_readers[fmt & 7];
 }
 
-static void build_vplan(int vat)
+/* which of the 12 arrays an attribute is in */
+static const Attr *array_attr(const VtxPlan *pl, int i)
 {
-    if (!s_c4[1])
-        color_tables();
-    VtxPlan *pl = &s_vplan[vat];
+    return i == 0 ? &pl->pos : i == 1 ? &pl->nrm : i < 4 ? &pl->col[i - 2] : &pl->tex[i - 4];
+}
+
+static void build_vplan(VtxPlan *pl, int vat)
+{
     uint32_t a = g_gx.cp_vat[0][vat], lo = g_gx.cp_vcd_lo, hi = g_gx.cp_vcd_hi;
     memset(pl, 0, sizeof *pl);
-    for (int i = 0; i < 16; i++) {
-        pl->abase[i] = (const uint8_t *)host_ptr(g_gx.cp_array_base[i] | 0x80000000u);
-        pl->astride[i] = g_gx.cp_array_stride[i];
-    }
     pl->pnmtx_direct = lo & 1;
     pl->texmtx_direct = (lo >> 1) & 0xFF;
     set_attr(&pl->pos, BITS(lo, 9, 2), BITS(a, 1, 3), BITS(a, 0, 1) ? 3 : 2,
@@ -333,14 +338,43 @@ static void build_vplan(int vat)
         uint32_t k = (lo * 0x9E3779B1u ^ hi) * 0x85EBCA77u;
         for (int i = 0; i < 3; i++)
             k = (k ^ g_gx.cp_vat[i][vat]) * 0x9E3779B1u;
-        for (int i = 0; i < 12; i++) {
-            const Attr *at = i == 0 ? &pl->pos : i == 1 ? &pl->nrm : i < 4 ? &pl->col[i - 2] : &pl->tex[i - 4];
-            if (at->type >= 2)
-                k = ((k ^ g_gx.cp_array_base[i]) * 0x85EBCA77u ^ g_gx.cp_array_stride[i] ^ (uint32_t)i << 16) * 0x9E3779B1u;
+        pl->format_key = k;
+        for (int i = 0; i < 12; i++)
+            if (array_attr(pl, i)->type >= 2)
+                pl->arrays |= 1u << i;
+    }
+    pl->id[0] = lo;
+    pl->id[1] = hi;
+    for (int i = 0; i < 3; i++)
+        pl->id[2 + i] = g_gx.cp_vat[i][vat];
+    pl->valid = 1;
+}
+
+static const VtxPlan *find_vplan(int vat)
+{
+    uint32_t lo = g_gx.cp_vcd_lo, hi = g_gx.cp_vcd_hi;
+    uint32_t a = g_gx.cp_vat[0][vat], b = g_gx.cp_vat[1][vat], c = g_gx.cp_vat[2][vat];
+    uint32_t h = (((lo * 0x9E3779B1u ^ hi) * 0x85EBCA77u ^ a) * 0x9E3779B1u ^ b) * 0x85EBCA77u ^ c * 0x9E3779B1u;
+    VtxPlan *pl = &s_vplan[(h >> 16) % VPLANS];
+    if (!pl->valid || pl->id[0] != lo || pl->id[1] != hi || pl->id[2] != a || pl->id[3] != b || pl->id[4] != c) {
+        for (int i = 0; i < 8; i++)
+            if (s_vat_plan[i] == pl)
+                s_vat_plan[i] = NULL;
+        build_vplan(pl, vat);
+    }
+    if (pl->arrays_gen != s_arrays_gen) {
+        uint32_t k = pl->format_key;
+        for (uint32_t i = 0, m = pl->arrays; m; i++, m >>= 1) {
+            if (!(m & 1))
+                continue;
+            pl->abase[i] = (const uint8_t *)host_ptr(g_gx.cp_array_base[i] | 0x80000000u);
+            pl->astride[i] = g_gx.cp_array_stride[i];
+            k = ((k ^ g_gx.cp_array_base[i]) * 0x85EBCA77u ^ g_gx.cp_array_stride[i] ^ i << 16) * 0x9E3779B1u;
         }
         pl->key = k;
+        pl->arrays_gen = s_arrays_gen;
     }
-    pl->valid = 1;
+    return s_vat_plan[vat] = pl;
 }
 
 #ifdef __3DS__
@@ -355,14 +389,24 @@ static int narrow_load(void)
 
 #define LIGHT_MASK 0x783Cu              /* the 8 light enables of a channel control */
 
-static void setup_xf(void)
+static int s_nolight = -1;
+
+static void setup_once(void)
 {
-    static int nolight = -1;
-    if (nolight < 0)
-        nolight = getenv("NSMBW_NOLIGHT") != NULL;
-    for (int i = 0; i < 6; i++)
-        s_xp.P[i] = xfr(XF_PROJECTION + i);
-    s_xp.persp = g_gx.xf_regs[XF_PROJECTION + 6] == 0;
+    color_tables();
+    s_nolight = getenv("NSMBW_NOLIGHT") != NULL;
+#ifdef __3DS__
+    s_xp.narrow = narrow_load();
+    s_vtx_stats = rt_debug_flag("vtx_stats") ? 1 : -1;
+    if (rt_debug_flag("no_rev_read")) {
+        k_readers = k_readers_slow;
+        rt_log("[vtx] using the byte-at-a-time component readers");
+    }
+#endif
+}
+
+static void setup_channels(void)
+{
     s_xp.nchan = g_gx.xf_regs[XF_NUM_COLORS] & 3;
     if (s_xp.nchan > 2)
         s_xp.nchan = 2;
@@ -370,7 +414,7 @@ static void setup_xf(void)
     for (int ch = 0; ch < 2; ch++) {
         s_xp.cc[ch][0] = g_gx.xf_regs[XF_COLOR0_CNTRL + ch];
         s_xp.cc[ch][1] = g_gx.xf_regs[XF_ALPHA0_CNTRL + ch];
-        if (nolight) {
+        if (s_nolight) {
             s_xp.cc[ch][0] &= ~2u;
             s_xp.cc[ch][1] &= ~2u;
         }
@@ -382,6 +426,10 @@ static void setup_xf(void)
             if (ch < s_xp.nchan && (s_xp.cc[ch][al] & 2) && (s_xp.cc[ch][al] & LIGHT_MASK))
                 s_xp.need_normal = 1;
     }
+}
+
+static void setup_texgens(void)
+{
     s_xp.ngen = g_gx.xf_regs[XF_NUM_TEXGENS] & 15;
     if (s_xp.ngen > 8)
         s_xp.ngen = 8;
@@ -390,11 +438,39 @@ static void setup_xf(void)
         s_xp.gen[i] = g_gx.xf_regs[XF_TEXGEN0 + i];
         s_xp.post[i] = g_gx.xf_regs[XF_POSTMTX0 + i];
     }
-    s_xp.pnmtx = BITS(g_gx.cp_matidx_a, 0, 6);
-    for (int i = 0; i < 4; i++)
-        s_xp.texmtx[i] = BITS(g_gx.cp_matidx_a, 6 + 6 * i, 6);
-    for (int i = 0; i < 4; i++)
-        s_xp.texmtx[4 + i] = BITS(g_gx.cp_matidx_b, 6 * i, 6);
+}
+
+/* the parts of the setup that registers written since the last draw go into */
+static void setup_again(void)
+{
+    uint32_t dirty = g_gx_vtx_dirty;
+    g_gx_vtx_dirty = 0;
+    if (s_nolight < 0)
+        setup_once();
+    if (dirty & (VD_FORMAT | VD_ARRAYS)) {
+        memset(s_vat_plan, 0, sizeof s_vat_plan);
+        if (dirty & VD_ARRAYS)
+            s_arrays_gen++;
+    }
+    if (dirty & VD_MTX) {
+        uint32_t a = g_gx.cp_matidx_a, b = g_gx.cp_matidx_b;
+        s_xp.pnmtx = a & 63;
+        for (int i = 0; i < 4; i++)
+            s_xp.texmtx[i] = BITS(a, 6 + 6 * i, 6);
+        for (int i = 0; i < 4; i++)
+            s_xp.texmtx[4 + i] = BITS(b, 6 * i, 6);
+    }
+    if (dirty & VD_PROJ) {
+        for (int i = 0; i < 6; i++)
+            s_xp.P[i] = xfr(XF_PROJECTION + i);
+        s_xp.persp = g_gx.xf_regs[XF_PROJECTION + 6] == 0;
+    }
+    if (!(dirty & (VD_CHAN | VD_TEXGEN)))
+        return;
+    if (dirty & VD_CHAN)
+        setup_channels();
+    if (dirty & VD_TEXGEN)
+        setup_texgens();
 
     /* What a backend will actually read of a loaded vertex. Only a regular
      * texgen reads a raw source; emboss and color texgens read outputs that
@@ -429,29 +505,14 @@ static void setup_xf(void)
         else if (row == 2)
             s_xp.src_col |= 1u;      /* texgen row 2 reads col[0] as a coord */
     }
-#ifdef __3DS__
-    s_xp.narrow = narrow_load();
-    if (!s_vtx_stats) {
-        s_vtx_stats = rt_debug_flag("vtx_stats") ? 1 : -1;
-        if (rt_debug_flag("no_rev_read")) {
-            k_readers = k_readers_slow;
-            rt_log("[vtx] using the byte-at-a-time component readers");
-        }
-    }
-#endif
 }
 
-static const VtxPlan *draw_setup(int vat)
+static inline const VtxPlan *draw_setup(int vat)
 {
-    if (g_gx_vtx_dirty) {
-        for (int i = 0; i < 8; i++)
-            s_vplan[i].valid = 0;
-        setup_xf();
-        g_gx_vtx_dirty = 0;
-    }
-    if (!s_vplan[vat].valid)
-        build_vplan(vat);
-    return &s_vplan[vat];
+    if (g_gx_vtx_dirty)
+        setup_again();
+    const VtxPlan *pl = s_vat_plan[vat];
+    return pl ? pl : find_vplan(vat);
 }
 
 uint32_t gx_vertex_size(int vat) { return draw_setup(vat)->vsize; }
@@ -568,10 +629,10 @@ static void normalize3(float *v)
 
 static void unpack_rgba(uint32_t c, float *out)
 {
-    out[0] = (c >> 24) / 255.0f;
-    out[1] = ((c >> 16) & 255) / 255.0f;
-    out[2] = ((c >> 8) & 255) / 255.0f;
-    out[3] = (c & 255) / 255.0f;
+    out[0] = s_f255[c >> 24];
+    out[1] = s_f255[(c >> 16) & 255];
+    out[2] = s_f255[(c >> 8) & 255];
+    out[3] = s_f255[c & 255];
 }
 
 static float clamp01(float x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
@@ -1441,7 +1502,7 @@ int gx_list_scan(uint32_t addr, const uint8_t *src, uint32_t size, GXList *li, i
         li->nverts += n;
         li->nidx += ntri * 3;
         for (int i = 0; ranges && i < 12; i++) {
-            const Attr *at = i == 0 ? &pl->pos : i == 1 ? &pl->nrm : i < 4 ? &pl->col[i - 2] : &pl->tex[i - 4];
+            const Attr *at = array_attr(pl, i);
             uint32_t off = i == 0 ? pl->off_pos : i == 1 ? pl->off_nrm : i < 4 ? pl->off_col[i - 2] : pl->off_tex[i - 4];
             if (at->type < 2)
                 continue;
@@ -1458,7 +1519,7 @@ int gx_list_scan(uint32_t addr, const uint8_t *src, uint32_t size, GXList *li, i
         li->range[0].len = size;
         li->nranges = 1;
         for (int i = 0; i < 12; i++) {
-            const Attr *at = i == 0 ? &pl->pos : i == 1 ? &pl->nrm : i < 4 ? &pl->col[i - 2] : &pl->tex[i - 4];
+            const Attr *at = array_attr(pl, i);
             if (lo[i] > hi[i])
                 continue;
             li->range[li->nranges].addr = g_gx.cp_array_base[i] + lo[i] * pl->astride[i];

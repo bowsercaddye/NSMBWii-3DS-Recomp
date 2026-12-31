@@ -147,7 +147,7 @@ int main(void)
         randomize_state();
         g_gx_state_gen++;
         g_gx_xfmem_gen++;
-        g_gx_vtx_dirty = 1;
+        g_gx_vtx_dirty = ~0u;
 
         g_need_tex = rnd() & 0xFF;
         g_need_chan = 1u << (rnd() & 1);

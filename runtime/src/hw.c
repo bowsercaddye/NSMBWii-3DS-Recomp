@@ -257,7 +257,12 @@ static void gx_thread(void *arg)
             n = 65536;
         uint64_t t0 = plat_time_us();
         PROF_BEGIN(gx);
+#ifdef RT_GXCAP
+        void gxcap_feed(const uint8_t *p, uint32_t n);
+        gxcap_feed(s_ring + off, n);       /* gx_capture.c */
+#else
         gx_feed(s_ring + off, n);
+#endif
         s_gx_busy_us += plat_time_us() - t0;
         PROF_END(gx, PROF_GX);
         full_fence();
@@ -338,8 +343,28 @@ int gx_busy(void)
  * still going to be drawn from. */
 static uint32_t s_picture_end[2];              /* ring position after the last two */
 
+#ifdef RT_GXCAP
+/* gx_capture.c: a whole picture into the ring, published only when it is all there */
+void gx_put_whole(const uint8_t *b, uint32_t n)
+{
+    static const uint8_t nop[1];
+    if (!s_ring)
+        gx_put(nop, 1);
+    gx_sync();
+    for (uint32_t i = 0; i < n; i++)
+        s_ring[(s_ring_wl + i) % RING_SIZE] = b[i];
+    s_ring_wl += n;
+    gx_sync();
+}
+#endif
+
 void gx_picture_mark(void)
 {
+#ifdef RT_GXCAP
+    void gxcap_picture(void);
+    gx_sync();
+    gxcap_picture();
+#endif
     gx_publish();
     s_picture_end[0] = s_picture_end[1];
     s_picture_end[1] = s_ring_wl;

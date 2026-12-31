@@ -17,6 +17,10 @@ include $(DEVKITARM)/3ds_rules
 ifeq ($(TRACE),1)
 TARGET      := nsmbw3ds_trace
 BUILD       := build/3ds-trace
+else ifeq ($(GXCAP),1)
+# make GXCAP=1: the drawing of a scene into a file, and from it (gx_capture.c)
+TARGET      := nsmbw3ds_cap
+BUILD       := build/3ds-cap
 else
 TARGET      := nsmbw3ds
 BUILD       := build/3ds
@@ -43,6 +47,9 @@ CFLAGS  := -g -Wall -Wno-unused-label -Wno-unused-but-set-variable $(OPT) -std=g
 CFLAGS  += $(INCLUDE) -D__3DS__
 ifeq ($(TRACE),1)
 CFLAGS  += -DRT_TRACE_ENABLED
+endif
+ifeq ($(GXCAP),1)
+CFLAGS  += -DRT_GXCAP
 endif
 # The function-entry trace ring costs +12.5 % instructions across the generated
 # code (see RT_TRACE in ppc_context.h). It adds a guest backtrace to crash
