@@ -91,10 +91,8 @@ One `.cia` for every model: it sees at start which console it is on.
 
 | | Pictures per second | Speed of the game |
 |---|---|---|
-| Course 1-1 | about 14 | about 72% |
-| Course 1-2 | about 15 | about 88% |
-| Bowser's castle | about 11 | about 49% |
-| Map of world 1 | 6 to 9 | 42 to 67% |
+| Course 1-1 | about 14 | about 75% |
+| Map of world 1 | about 11 | 64 to 74% |
 
 It is in slow motion, but it can be played through to the end. There are no figures from a real
 New 3DS yet. Where the time goes is in the [performance report](docs/3DS_PERFORMANCE_REPORT.md).

@@ -84,7 +84,7 @@ at most one ahead. **Graphics is still the limit there in Azahar.** On a console
 code suffers more from the small caches than graphics does, so the two should be closer.
 
 Azahar shows the GPU as nearly idle, but it does not count the GPU's time. On a real Old 3DS
-drawing takes about 26 ms a picture, most of it for pixels: see
+drawing takes about 28 ms a picture, and fewer pixels do not make it shorter: see
 [31 December](#31-december-2026). The game's own time is
 spread over thousands of small functions with no hot spot.
 
@@ -588,7 +588,8 @@ gain from it is not measured yet; the log now says how long the calls take.
 ### The picture at the screen's own size, and less work for the graphics thread
 
 A console's log (1.2.0, Old 3DS) says what no emulator does: the GPU needs a median of 26.3 ms a
-picture, and about 5 ms with next to nothing on it. The other 21 go with the pixels. The picture was
+picture, and about 5 ms with next to nothing on it. The other 21 were taken to go with the pixels, which
+was wrong (see "On the console" below). The picture was
 drawn at 480x342, and then the whole screen once more to scale it down.
 
 - **The picture has the screen's own size** (400x240), lies on its side as the screen's memory has it,
@@ -618,8 +619,21 @@ two changes together took it from 53 to 46.
 
 The whole game in the same simulator, as an Old 3DS, pictures a second: 1-1 17.6 to 19.3, 8-Castle 14.2
 to 16.4, map of world 1 11.0 to 13.4. In the courses the limit is now the game's own core, which has no
-hot spot left. **None of this has been measured on a console yet**, and the GPU's part, the largest one
-expected on a New 3DS, can only be seen there.
+hot spot left.
+
+**On the console** (Old 3DS, 1.2.5, medians of five-second windows) next to nothing of it shows:
+
+| | windows | pictures/s | speed | graphics thread | GPU |
+|---|---|---|---|---|---|
+| 1-1 | 20 | 14.5 | 74% | 40.6 ms | 28.0 ms |
+| map of world 1, first visit | 5 | 10.9 | 64% | 75.7 ms | 28.3 ms |
+| map of world 1, second visit | 7 | 11.1 | 74% | 71.2 ms | 29.8 ms |
+
+1-1 had 14.1 pictures a second and 72% in 1.2.0. **The GPU takes as long as before with 96,000 pixels
+instead of 260,000**, so pixels are not what it spends its time on. A picture with 7 draws and 31
+vertices takes 16.8 ms, against 16.4 and 18.0 in older logs. A guess, not tested: the textures. They are
+made for 640x456, have no smaller versions (mipmaps) and lie in main memory, so a smaller picture reads
+the same blocks of them as a large one. New 3DS: not measured.
 
 Checked: apart from the change of size, which moves edges, the pictures of the recorded scenes are the
 same pixel for pixel after each change. The game's memory over 11,000 frames, with 1-1, 4-2 and
